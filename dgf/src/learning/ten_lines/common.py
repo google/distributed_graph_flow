@@ -694,8 +694,11 @@ class Model(abc.ABC):
 
   def _extract_serving_schemata(
       self,
+      *,
+      model_encoder: str | None = None,
   ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Extracts (instance_schema, prediction_schema) dicts for Vertex AI serving."""
+    del model_encoder
     raise NotImplementedError(
         f"Model of type {type(self).__name__} does not support Vertex AI"
         " serving schema extraction."

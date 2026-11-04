@@ -290,16 +290,21 @@ class FakeGNNModel(common.Model):
 
   def to_tensorflow_function(
       self,
+      encoder: str | None = None,
       *,
       input_format: Any = None,
       consume_tf_graph_dict: Optional[bool] = None,
   ) -> Any:
     del input_format, consume_tf_graph_dict
+    self.last_tf_function_encoder = encoder
     return mock.MagicMock()
 
   def _extract_serving_schemata(
       self,
+      *,
+      model_encoder: str | None = None,
   ) -> tuple[dict[str, Any], dict[str, Any]]:
+    self.last_schemata_model_encoder = model_encoder
     sig = {
         "title": f"NodePrediction_TestGraph_user_{self.metadata.uuid}",
         "type": "object",
@@ -414,8 +419,10 @@ class VertexDeployTest(absltest.TestCase):
 
     class UnsupportedModel(FakeGNNModel):
 
-      def _extract_serving_schemata(self):
-        return super(FakeGNNModel, self)._extract_serving_schemata()
+      def _extract_serving_schemata(self, *, model_encoder=None):
+        return super(FakeGNNModel, self)._extract_serving_schemata(
+            model_encoder=model_encoder
+        )
 
     model_no_sig = UnsupportedModel("uuid-1")
     with self.assertRaisesRegex(
@@ -943,6 +950,149 @@ class VertexDeployTest(absltest.TestCase):
     )
     self.assertEqual(out["predictions"].shape.as_list(), [1])
     self.assertSequenceAlmostEqual(out["predictions"].numpy().tolist(), [7.0])
+
+  def test_to_vertex_ai_forwards_model_encoder(self):
+    """Verifies model_encoder is forwarded, partitioned in GCS, and labeled."""
+    model = FakeGNNModel("uuid-encoder")
+    ep1 = vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-encoder",
+        location="us-central1",
+        model_encoder="source",
+    )
+    self.assertEqual(model.last_schemata_model_encoder, "source")
+    self.assertEqual(model.last_tf_function_encoder, "source")
+    self.assertIn(
+        ("test-bucket", "dir1/uuid-encoder_source/DONE"), self.gcp.gcs_blobs
+    )
+    self.mock_model_upload.assert_called_once()
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["artifact_uri"],
+        "gs://test-bucket/dir1/uuid-encoder_source",
+    )
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["labels"],
+        {"uuid": "uuid-encoder", "model_encoder": "source"},
+    )
+
+    # Idempotency check with same model_encoder -> all steps skip.
+    self._reset_api_mocks()
+    ep2 = vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-encoder",
+        location="us-central1",
+        model_encoder="source",
+    )
+    self.assertEqual(ep2.resource_name, ep1.resource_name)
+    self.mock_tf_saved_model_save.assert_not_called()
+    self.mock_model_upload.assert_not_called()
+    self.mock_endpoint_create.assert_not_called()
+    self.assertLen(self.gcp.deploy_calls, 1)
+
+  def test_to_vertex_ai_multi_encoder_same_uuid_no_collision(self):
+    """Verifies distinct encoders for the same UUID do not collide in GCS or Vertex."""
+    model = FakeGNNModel("uuid-link")
+
+    # 1. Deploy "source" encoder.
+    vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-src",
+        location="us-central1",
+        model_encoder="source",
+    )
+    self.mock_tf_saved_model_save.assert_called_once()
+    self.mock_model_upload.assert_called_once()
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["artifact_uri"],
+        "gs://test-bucket/dir1/uuid-link_source",
+    )
+
+    # 2. Deploy "target" encoder of the same model under the same GCS dir.
+    self._reset_api_mocks()
+    vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-dst",
+        location="us-central1",
+        model_encoder="target",
+    )
+    self.assertEqual(model.last_tf_function_encoder, "target")
+    self.mock_tf_saved_model_save.assert_called_once()
+    self.mock_model_upload.assert_called_once()
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["artifact_uri"],
+        "gs://test-bucket/dir1/uuid-link_target",
+    )
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["labels"],
+        {"uuid": "uuid-link", "model_encoder": "target"},
+    )
+
+    # 3. Deploy with model_encoder=None under the same GCS dir (no false
+    # corrupted-dir error from sibling _source/_target dirs).
+    self._reset_api_mocks()
+    vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-default",
+        location="us-central1",
+        model_encoder=None,
+    )
+    self.assertIsNone(model.last_tf_function_encoder)
+    self.mock_tf_saved_model_save.assert_called_once()
+    self.mock_model_upload.assert_called_once()
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["artifact_uri"],
+        "gs://test-bucket/dir1/uuid-link",
+    )
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["labels"],
+        {"uuid": "uuid-link"},
+    )
+
+    # 4. Switch an existing endpoint's display_name from "source" to "both".
+    self._reset_api_mocks()
+    vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-link-src",
+        location="us-central1",
+        model_encoder="both",
+    )
+    self.assertEqual(model.last_tf_function_encoder, "both")
+    self.mock_tf_saved_model_save.assert_called_once()
+    self.mock_model_upload.assert_called_once()
+    self.assertIsNotNone(
+        self.mock_model_upload.call_args.kwargs.get("parent_model")
+    )
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["artifact_uri"],
+        "gs://test-bucket/dir1/uuid-link_both",
+    )
+    self.assertEqual(
+        self.mock_model_upload.call_args.kwargs["labels"],
+        {"uuid": "uuid-link", "model_encoder": "both"},
+    )
+    self.assertEqual(self.gcp.deploy_calls[-1]["version_id"], "2")
+    self.assertLen(self.gcp.undeploy_calls, 1)
+
+  def test_to_vertex_ai_invalid_model_encoder_raises_value_error(self):
+    """Verifies invalid model_encoder is rejected before touching GCS/Vertex."""
+    model = FakeGNNModel("uuid-invalid")
+    for bad_encoder in ("invalid", "../escape", "source/nested"):
+      with self.assertRaisesRegex(ValueError, "Invalid model_encoder"):
+        vertex.to_vertex_ai(
+            model=model,
+            model_dir_on_gcs="gs://test-bucket/dir1",
+            display_name="gnn-invalid",
+            location="us-central1",
+            model_encoder=bad_encoder,
+        )
+    self.mock_tf_saved_model_save.assert_not_called()
+    self.mock_model_upload.assert_not_called()
 
 
 def _make_node_raw_model(feature_shape: list[int | None]) -> tf.Module:

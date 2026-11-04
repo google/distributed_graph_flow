@@ -986,6 +986,11 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
     self.assertIn("seed_node_idxs", signature["required"])
     self.assertIn("seed_node_idxs", signature["properties"])
 
+    with self.assertRaisesRegex(
+        ValueError, "model_encoder is not supported for NodeEmbeddingModel"
+    ):
+      self.model._extract_serving_schemata(model_encoder="source")
+
   def test_describe(self):
     with unittest.mock.patch.object(
         node_embedding_model.report,

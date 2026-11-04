@@ -222,8 +222,14 @@ class NodePredictionModel(common.Model):
 
   def _extract_serving_schemata(
       self,
+      *,
+      model_encoder: str | None = None,
   ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Extracts (instance_schema, prediction_schema) dicts for Vertex AI serving."""
+    if model_encoder is not None:
+      raise ValueError(
+          f"model_encoder is not supported for {type(self).__name__}."
+      )
     if not self.metadata.uuid:
       raise ValueError("Model UUID is not set.")
     model_uuid = self.metadata.uuid

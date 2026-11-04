@@ -40,6 +40,7 @@ _SERVING_CONTAINER_URIS = {
 _GPU_ACCELERATOR_TYPE = "NVIDIA_TESLA_T4"
 _MAX_UPLOAD_WAIT_SECONDS = 2 * 60 * 60
 _UPLOAD_POLL_INTERVAL_SECONDS = 30
+_VALID_MODEL_ENCODERS = frozenset({"source", "target", "both"})
 
 
 def _create_batched_serving_model(tf_model: Any, input_names: set[str]) -> Any:
@@ -136,6 +137,7 @@ def _save_model_to_gcs(
     instance_schema: dict[str, Any],
     prediction_schema: dict[str, Any],
     project: Optional[str] = None,
+    model_encoder: Literal["source", "target", "both"] | str | None = None,
 ) -> None:
   """Saves the model and serving schemas to GCS if not already present."""
   done_path = f"{target_gcs_dir}/DONE"
@@ -168,7 +170,10 @@ def _save_model_to_gcs(
       previous_version = jax.config.jax_export_calling_convention_version
       jax.config.update("jax_export_calling_convention_version", 9)
       try:
-        tf_model = model.to_tensorflow_function(input_format="TF_GRAPH_DICT")
+        tf_fn_kwargs: dict[str, Any] = {"input_format": "TF_GRAPH_DICT"}
+        if model_encoder is not None:
+          tf_fn_kwargs["encoder"] = model_encoder
+        tf_model = model.to_tensorflow_function(**tf_fn_kwargs)
         batched_model = _create_batched_serving_model(
             tf_model, set(instance_schema["properties"])
         )
@@ -204,8 +209,9 @@ def _find_uploaded_model(
     model_uuid: str | None,
     target_gcs_dir: str,
     serving_container_image_uri: str,
+    model_encoder: Literal["source", "target", "both"] | str | None = None,
 ) -> tuple[Any, str | None]:
-  """Finds an uploaded model matching the UUID, GCS URI, and serving container."""
+  """Finds an uploaded model matching UUID, encoder, GCS URI, and container."""
   existing_models = aiplatform.Model.list(
       filter=f'display_name="{display_name}"', order_by="create_time desc"
   )
@@ -217,6 +223,7 @@ def _find_uploaded_model(
     if (
         existing_model.labels
         and existing_model.labels.get("uuid") == model_uuid
+        and existing_model.labels.get("model_encoder") == model_encoder
         and existing_uri == target_gcs_dir.rstrip("/")
         and container_spec is not None
         and container_spec.image_uri == serving_container_image_uri
@@ -230,29 +237,38 @@ def _upload_to_vertex_ai(
     target_gcs_dir: str,
     display_name: str,
     serving_container_image_uri: str,
+    model_encoder: Literal["source", "target", "both"] | str | None = None,
 ) -> Any:
   """Uploads the model to Vertex AI Model Registry or reuses an existing version."""
   model_uuid = model.metadata.uuid
   log.info("Step 2 (Upload to Vertex): Checking existing models...")
   vertex_model, parent_model_name = _find_uploaded_model(
-      display_name, model_uuid, target_gcs_dir, serving_container_image_uri
+      display_name,
+      model_uuid,
+      target_gcs_dir,
+      serving_container_image_uri,
+      model_encoder=model_encoder,
   )
   if vertex_model:
     log.info(
-        "Step 2 (Upload to Vertex): SKIP - Model UUID (%s), GCS URI and"
-        " serving container match.",
+        "Step 2 (Upload to Vertex): SKIP - Model UUID (%s), encoder (%s), GCS"
+        " URI and serving container match.",
         model_uuid,
+        model_encoder,
     )
     return vertex_model
 
   log.info(
       "Step 2 (Upload to Vertex): EXECUTE - Uploading new model version..."
   )
+  labels = {"uuid": model_uuid}
+  if model_encoder is not None:
+    labels["model_encoder"] = model_encoder
   upload_kwargs = {
       "display_name": display_name,
       "artifact_uri": target_gcs_dir,
       "serving_container_image_uri": serving_container_image_uri,
-      "labels": {"uuid": model_uuid},
+      "labels": labels,
       "sync": True,
   }
   if parent_model_name:
@@ -279,7 +295,11 @@ def _upload_to_vertex_ai(
   while time.time() < deadline:
     time.sleep(_UPLOAD_POLL_INTERVAL_SECONDS)
     vertex_model, _ = _find_uploaded_model(
-        display_name, model_uuid, target_gcs_dir, serving_container_image_uri
+        display_name,
+        model_uuid,
+        target_gcs_dir,
+        serving_container_image_uri,
+        model_encoder=model_encoder,
     )
     if vertex_model:
       return vertex_model
@@ -460,6 +480,7 @@ def to_vertex_ai(
     serving_container_image_uri: Optional[str] = None,
     endpoint_id: Optional[str] = None,
     blocking: bool = True,
+    model_encoder: Literal["source", "target", "both"] | str | None = None,
 ) -> Any:
   """Deploy a GraphFlow GNN model as an inference endpoint on Vertex AI.
 
@@ -502,14 +523,17 @@ def to_vertex_ai(
     endpoint_id: If provided, deploy to this existing endpoint ID.
     blocking: If True, waits for endpoint creation and model deployment to
       finish.
+    model_encoder: Optional encoder selection for link prediction models
+      ("source", "target", or "both"). Defaults to "both" for
+      LinkPredictionModel, and must be None for node models.
 
   Returns:
     The Vertex AI Endpoint object.
 
   Raises:
-    ValueError: If the model does not have a UUID in its metadata, or if an
-      existing endpoint named display_name does not match
-      use_dedicated_endpoint.
+    ValueError: If the model does not have a UUID in its metadata, if
+      `model_encoder` is invalid or unsupported by the model, or if an existing
+      endpoint named display_name does not match use_dedicated_endpoint.
     NotImplementedError: If the model does not support Vertex AI serving schema
       extraction.
     RuntimeError: If GCS state is corrupted or explicit endpoint lookup fails.
@@ -525,8 +549,15 @@ def to_vertex_ai(
         "Model does not have a UUID in its metadata. A UUID must be assigned"
         " during training to ensure proper lineage tracking."
     )
+  if model_encoder is not None and model_encoder not in _VALID_MODEL_ENCODERS:
+    raise ValueError(
+        f"Invalid model_encoder: {model_encoder!r}. Must be 'source',"
+        " 'target', or 'both'."
+    )
 
-  instance_schema, prediction_schema = model._extract_serving_schemata()  # pylint: disable=protected-access
+  instance_schema, prediction_schema = model._extract_serving_schemata(  # pylint: disable=protected-access
+      model_encoder=model_encoder
+  )
   # Checked before Step 1 so that a mismatch fails before any save or upload.
   if not endpoint_id:
     log.info("Pre-flight: Checking existing endpoints...")
@@ -538,9 +569,15 @@ def to_vertex_ai(
   )
 
   # Step 1: Save Model to GCS
-  # Construct target GCS directory using UUID to prevent overwrites
+  # Construct target GCS directory using UUID (and encoder when specified) to
+  # prevent overwrites and collisions across encoders of the same model.
   model_dir_on_gcs = model_dir_on_gcs.rstrip("/")
-  target_gcs_dir = f"{model_dir_on_gcs}/{model.metadata.uuid}"
+  gcs_subdir = (
+      f"{model.metadata.uuid}_{model_encoder}"
+      if model_encoder is not None
+      else model.metadata.uuid
+  )
+  target_gcs_dir = f"{model_dir_on_gcs}/{gcs_subdir}"
 
   _save_model_to_gcs(
       model,
@@ -548,6 +585,7 @@ def to_vertex_ai(
       instance_schema=instance_schema,
       prediction_schema=prediction_schema,
       project=project,
+      model_encoder=model_encoder,
   )
 
   # Step 2: Upload to Vertex AI
@@ -556,6 +594,7 @@ def to_vertex_ai(
       target_gcs_dir,
       display_name,
       serving_container_image_uri,
+      model_encoder=model_encoder,
   )
 
   # Step 3: Create Endpoint
