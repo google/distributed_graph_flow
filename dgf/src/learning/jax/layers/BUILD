@@ -17,6 +17,7 @@ py_library(
     deps = [
         ":classification",
         ":graph_attention",
+        ":graphdae",
         ":graphmae",
         ":hetero_gnn",
         ":hetero_graph_attention_network",
@@ -126,6 +127,7 @@ py_library(
     name = "graph_masking",
     srcs = ["graph_masking.py"],
     deps = [
+        ":registry",
         # dataclasses_json dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
@@ -171,6 +173,25 @@ py_library(
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/learning/jax:common",
+        # flax:core dep,
+        # jax dep,
+    ],
+)
+
+py_library(
+    name = "graphdae",
+    srcs = ["graphdae.py"],
+    deps = [
+        ":graph_masking",
+        ":graphmae",
+        ":hetero_gnn",
+        ":registry",
+        # dataclasses_json dep,
+        "//dgf/src/analyse:schema",
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/learning/jax:common",
+        "//dgf/src/util:log",
         # flax:core dep,
         # jax dep,
     ],
@@ -357,6 +378,26 @@ py_test(
         # absl/testing:parameterized dep,
         # jax dep,
         # numpy dep,
+    ],
+)
+
+py_test(
+    name = "graphdae_test",
+    srcs = ["graphdae_test.py"],
+    deps = [
+        ":graphdae",
+        ":graphmae",
+        ":hetero_gnn",
+        ":preprocess",
+        # absl/testing:absltest dep,
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:log",
+        "//dgf/src/util:test_util",
+        # jax dep,
+        # numpy dep,
+        # optax dep,
     ],
 )
 

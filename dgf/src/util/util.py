@@ -196,22 +196,15 @@ class RichDisplay:
 def _truncate_num_valid(
     num_valid: int, max_num_valid_examples: int | None
 ) -> int:
-  """Caps the number of validation examples to `max_num_valid_examples`.
-
-  Args:
-    num_valid: The requested number of validation examples.
-    max_num_valid_examples: Optional maximum number of validation examples.
-
-  Returns:
-    The number of validation examples.
-  """
+  """Caps the number of validation examples to max_num_valid_examples."""
   if max_num_valid_examples is None or num_valid <= max_num_valid_examples:
     return num_valid
   log.warning(
-      "Validation set truncated from %d to %d nodes due to caching limits. The"
-      " extra nodes are used for training instead. To use more validation"
-      " nodes, either increase `num_valid_steps` or set"
-      " `cache_valid_dataset=False`.",
+      "Validation set truncated from %d to %d examples"
+      " (max_num_valid_examples). The extra examples are used for training"
+      " instead. In the train functions, this limit is the size of the cached"
+      " validation dataset: to use more validation examples, either increase"
+      " num_valid_steps or set cache_valid_dataset=False.",
       num_valid,
       max_num_valid_examples,
   )
@@ -224,23 +217,45 @@ def split_train_valid(
     random_seed: int,
     batch_size: int = 1,
     max_num_valid_examples: int | None = None,
-):
-  """Splits indices into training and validation sets.
+) -> tuple[np.ndarray, np.ndarray]:
+  """Splits indices randomly into training and validation sets.
+
+  Usage example:
+
+  ```python
+  # Train on 80% of the nodes, and validate on the other 20%.
+  num_nodes = graph.node_sets["paper"].num_nodes
+  train_idxs, valid_idxs = dgf.util.split_train_valid(
+      num_nodes, validation_ratio=0.2, random_seed=42
+  )
+  model = dgf.learning.train_node_model(
+      graph,
+      schema,
+      target_nodeset="paper",
+      target_column="label",
+      train_seed_nodes=train_idxs,
+      valid_seed_nodes=valid_idxs,
+  )
+  ```
 
   Args:
     num_values: The total number of values to split.
-    validation_ratio: The ratio of values to use for validation.
+    validation_ratio: The ratio of values to use for validation, in [0, 1].
     random_seed: The random seed for reproducibility.
-    batch_size: Batch size.
-    max_num_valid_examples: Optional maximum number of valid examples.
+    batch_size: Batch size of the training. If validation_ratio is positive,
+      num_values must be at least 2 * batch_size, and at least batch_size values
+      are used for validation, unless max_num_valid_examples is smaller.
+    max_num_valid_examples: Optional maximum number of validation values. The
+      validation values over this limit are used for training instead.
 
   Returns:
     A tuple of (train_idxs, valid_idxs) containing the indices for each set.
-
-  Raises:
-    ValueError: If validation_ratio is between 0 and 1 and num_values < 2.
   """
 
+  if not 0 <= validation_ratio <= 1:
+    raise ValueError(
+        f"validation_ratio ({validation_ratio}) must be between 0 and 1."
+    )
   if num_values < batch_size:
     raise ValueError(
         f"`num_values` ({num_values}) must be at least `batch_size`"
@@ -275,25 +290,51 @@ def split_train_valid_temporal(
     max_num_valid_examples: int | None = None,
     verbose: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Splits indices into training (past) and validation (future) sets chronologically.
+  """Splits indices chronologically into training and validation sets.
 
-  The entities are sorted by `creation_times` in ascending order. The earlier
+  The entities are sorted by creation_times in ascending order. The earlier
   entities are assigned to the training set, while the later entities are
   assigned to the validation set.
 
+  Usage example:
+
+  ```python
+  # Train on the oldest 80% of the nodes, and validate on the latest 20%.
+  creation_times = graph.node_sets["paper"].features["timestamp"]
+  train_idxs, valid_idxs = dgf.util.split_train_valid_temporal(
+      creation_times, validation_ratio=0.2
+  )
+  ```
+
   Args:
-    creation_times: A 1D array of creation timestamps.
-    validation_ratio: The ratio of values to use for validation.
-    batch_size: Batch size.
-    max_num_valid_examples: Optional maximum number of valid examples.
+    creation_times: The creation timestamps, of shape [N] or [N, 1].
+    validation_ratio: The ratio of values to use for validation, in [0, 1].
+    batch_size: Batch size of the training. If validation_ratio is positive, N
+      must be at least 2 * batch_size, and at least batch_size values are used
+      for validation, unless max_num_valid_examples is smaller.
+    max_num_valid_examples: Optional maximum number of validation values. The
+      validation values over this limit are used for training instead.
     verbose: If True, logs the number of training/validation items and the split
       timestamp.
 
   Returns:
     A tuple of (train_idxs, valid_idxs) containing the indices for each set.
   """
+  creation_times = np.asarray(creation_times)
+  if creation_times.ndim == 2 and creation_times.shape[1] == 1:
+    # Single-value features are sometimes stored with shape [N, 1].
+    creation_times = creation_times.reshape(-1)
+  if creation_times.ndim != 1:
+    raise ValueError(
+        "creation_times must be of shape [N] or [N, 1], got"
+        f" {creation_times.shape}."
+    )
   num_values = len(creation_times)
 
+  if not 0 <= validation_ratio <= 1:
+    raise ValueError(
+        f"validation_ratio ({validation_ratio}) must be between 0 and 1."
+    )
   if num_values < batch_size:
     raise ValueError(
         f"`num_values` ({num_values}) must be at least `batch_size`"

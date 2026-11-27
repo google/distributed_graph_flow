@@ -16,6 +16,7 @@ All the Apache Beam distributed functions / classes are defined in `dgf.beam.*`.
 *   [`dgf.sampling.*`](#section-dgf-sampling): Functions and classes to extract subsets of graphs for GNN training.
 *   [`dgf.train.*`](#section-dgf-train): Functions and classes to train core GNN models.
 *   [`dgf.transform.*`](#section-dgf-transform): Transforms graph data into other graph structures or formats.
+*   [`dgf.util.*`](#section-dgf-util): Utility functions, e.g., to split data into training and validation sets.
 *   [`dgf.validate.*`](#section-dgf-validate): Functions to validate graph data.
 *   [`dgf.beam.*`](#section-dgf-beam): Apache Beam-related functions and classes.
 
@@ -241,6 +242,9 @@ Top-level learning module.
 
 *   [`dgf.learning.LinkPredictionModel`](api/dgf-learning.md#section-linkpredictionmodel): The user-visible returned model object for edge prediction.
 *   [`dgf.learning.Model`](api/dgf-learning.md#section-model): A generic model from the 10-lines of code API.
+*   [`dgf.learning.NodeEmbeddingDAEHParam`](api/dgf-learning.md#section-nodeembeddingdaehparam): Hyper-parameters of the "DAE" mode of train_node_embedding_model.
+*   [`dgf.learning.NodeEmbeddingMAEHParam`](api/dgf-learning.md#section-nodeembeddingmaehparam): Hyper-parameters of the "MAE" mode of train_node_embedding_model.
+*   [`dgf.learning.NodeEmbeddingMode`](api/dgf-learning.md#section-nodeembeddingmode): Self-supervised algorithm of train_node_embedding_model.
 *   [`dgf.learning.NodeEmbeddingModel`](api/dgf-learning.md#section-nodeembeddingmodel): The user-visible returned model object for node embedding.
 *   [`dgf.learning.NodePredictionModel`](api/dgf-learning.md#section-nodepredictionmodel): The user-visible returned model object.
 *   [`dgf.learning.TFFunctionInputFormat`](api/dgf-learning.md#section-tffunctioninputformat): Input format of a model exported with `to_tensorflow_function`.
@@ -340,6 +344,15 @@ Transforms graph data into other graph structures or formats.
 *   [`dgf.transform.remove_padding_sentinels`](api/dgf-transform.md#section-remove-padding-sentinels): Removes the sentinel nodes and edges added by `GraphMerger`.
 *   [`dgf.transform.table2graph`](api/dgf-transform.md#section-table2graph): Converts a table (dict of arrays or DataFrame) into an InMemoryGraph and Schema.
 
+
+
+
+### Module `dgf.util`    # {: #section-dgf-util}
+
+Utility functions, e.g., to split data into training and validation sets.
+
+*   [`dgf.util.split_train_valid`](api/dgf-util.md#section-split-train-valid): Splits indices randomly into training and validation sets.
+*   [`dgf.util.split_train_valid_temporal`](api/dgf-util.md#section-split-train-valid-temporal): Splits indices chronologically into training and validation sets.
 
 
 

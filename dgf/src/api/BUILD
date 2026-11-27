@@ -26,6 +26,7 @@ py_library(
         ":sampling",
         ":train",
         ":transform",
+        ":util",
         ":validate",
         "//dgf/src/api/beam",
         "//dgf/src/api/jax",
@@ -188,6 +189,12 @@ py_library(
     name = "filesystem",
     srcs = ["filesystem.py"],
     deps = ["//dgf/src/util:filesystem"],
+)
+
+py_library(
+    name = "util",
+    srcs = ["util.py"],
+    deps = ["//dgf/src/util:util_py"],
 )
 
 py_library(

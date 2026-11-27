@@ -189,8 +189,10 @@ def effective_rank_ratio(z: jax.Array) -> jax.Array:
   """
   num_nodes, dims = z.shape
   z_centered = z - z.mean(axis=0, keepdims=True)
-  cov = (z_centered.T @ z_centered) / max(num_nodes, 1)
-  eigvals = jnp.maximum(jnp.linalg.eigvalsh(cov), 0.0)
+  # Squared singular values instead of the eigenvalues of the covariance matrix:
+  # the eigen-decomposition can return NaN on GPU.
+  singular_values = jnp.linalg.svd(z_centered, compute_uv=False)
+  eigvals = singular_values**2 / max(num_nodes, 1)
   probs = eigvals / jnp.maximum(eigvals.sum(), 1e-12)
   # 0 * log(0) = 0.
   entropy = -jnp.sum(probs * jnp.log(jnp.where(probs > 0, probs, 1.0)))
@@ -364,6 +366,88 @@ def compute_metrics(output: GraphMAEOutput, eps: float = 1e-6) -> Metrics:
   )
 
 
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GraphMAEEncoderConfig(common.ArchitectureProvider):
+  """Configuration of the GraphMAEEncoder layer.
+
+  The encoder applies num_layers GNN layers to the embedded graph, then norm to
+  each nodeset, and returns the representations of the target nodeset.
+
+  Usage example:
+
+    ```python
+    config = GraphMAEEncoderConfig(
+        conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(dims=64),
+        num_layers=2,
+        norm="layer_norm",
+        target_nodeset="paper",
+    )
+    enc_rep, enc_graph = config.make(embedded_schema)(graph, training=True)
+    ```
+
+  Attributes:
+    conv: Configuration of the GNN layers. Its embedding_feature must be
+      "embedding".
+    num_layers: Number of GNN layers.
+    norm: Normalization applied to the output of each nodeset. See
+      GraphMAEConfig.norm.
+    target_nodeset: The nodeset whose representations are returned.
+  """
+
+  conv: hetero_gnn.HeterogeneousGraphConvolutionConfig = layer_registry.field()
+  num_layers: int
+  norm: str | None
+  target_nodeset: str
+
+  def make(
+      self, schema: schema_lib.GraphSchema, name: str | None = None
+  ) -> "GraphMAEEncoder":
+    """Checks the config against schema and builds the GraphMAEEncoder layer."""
+    self.check_schema(schema)
+    return GraphMAEEncoder(config=self, schema=schema, name=name)
+
+  def check_schema(self, schema: schema_lib.GraphSchema) -> None:
+    """Checks that schema is an embedded schema usable by the encoder."""
+    if self.conv.embedding_feature != EMBEDDING_FEATURE:
+      raise ValueError(
+          "The embedding_feature of the encoder convolution must be"
+          f" {EMBEDDING_FEATURE!r}. Got {self.conv.embedding_feature!r}."
+      )
+    if self.target_nodeset not in schema.node_sets:
+      raise ValueError(
+          f"Target nodeset {self.target_nodeset!r} not found in the schema."
+          f" Available: {sorted(schema.node_sets)}."
+      )
+    # The encoder reads the embedding of every nodeset, and its residual
+    # connections require the embedding dimension to be conv.dims.
+    expected_shape = (self.conv.dims,)
+    for nodeset_name, nodeset_schema in schema.node_sets.items():
+      feature_schema = nodeset_schema.features.get(EMBEDDING_FEATURE)
+      if feature_schema is None:
+        raise ValueError(
+            f"Nodeset {nodeset_name!r} must have an {EMBEDDING_FEATURE!r}"
+            " feature in the embedded schema. Available:"
+            f" {sorted(nodeset_schema.features)}."
+        )
+      shape = feature_schema.shape
+      if shape is None or tuple(shape) != expected_shape:
+        raise ValueError(
+            f"The {EMBEDDING_FEATURE!r} feature of nodeset {nodeset_name!r}"
+            f" must have shape {expected_shape} to match the dims of the"
+            f" encoder convolution. Got {shape}."
+        )
+
+  def architecture(self) -> str:
+    parts = [
+        f"Encoder GNN Block x{self.num_layers}:",
+        textwrap.indent(self.conv.architecture(), "    "),
+    ]
+    if self.norm:
+      parts.append(f"Norm({self.norm})")
+    return "\n".join(parts)
+
+
 @layer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -454,9 +538,24 @@ class GraphMAEConfig(common.ArchitectureProvider):
   regularize_input_embeddings: bool = True
 
   def make(
-      self, schema: schema_lib.GraphSchema, name: str | None = None
+      self,
+      schema: schema_lib.GraphSchema,
+      name: str | None = None,
+      *,
+      feature_schema: schema_lib.GraphSchema | None = None,
   ) -> "GraphMAE":
-    """Checks the config against `schema` and builds the `GraphMAE` layer."""
+    """Checks the config against schema and builds the GraphMAE layer.
+
+    Args:
+      schema: The schema of the embedded graph.
+      name: The name of the layer.
+      feature_schema: Unused. The schema of the graph with the input features,
+        given to all the node embedding layers.
+
+    Returns:
+      The GraphMAE layer.
+    """
+    del feature_schema  # Unused.
     if self.encoder_conv.dims < 2:
       raise ValueError(
           "`encoder_conv.dims` must be at least 2, since the reconstruction"
@@ -473,40 +572,29 @@ class GraphMAEConfig(common.ArchitectureProvider):
           f" encoder output: `decoder_conv.dims` ({self.decoder_conv.dims})"
           f" must be equal to `encoder_conv.dims` ({self.encoder_conv.dims})."
       )
-    if self.encoder_conv.embedding_feature != EMBEDDING_FEATURE:
-      raise ValueError(
-          "`encoder_conv.embedding_feature` must be"
-          f" {EMBEDDING_FEATURE!r}. Got"
-          f" {self.encoder_conv.embedding_feature!r}."
-      )
-    if self.target_nodeset not in schema.node_sets:
-      raise ValueError(
-          f"Target nodeset {self.target_nodeset!r} not found in the schema."
-          f" Available: {sorted(schema.node_sets)}."
-      )
-    # The encoder reads the embedding of every nodeset, and its residual
-    # connections require the embedding dimension to be `encoder_conv.dims`.
-    expected_shape = (self.encoder_conv.dims,)
-    for nodeset_name, nodeset_schema in schema.node_sets.items():
-      feature_schema = nodeset_schema.features.get(EMBEDDING_FEATURE)
-      if feature_schema is None:
-        raise ValueError(
-            f"Nodeset {nodeset_name!r} must have an {EMBEDDING_FEATURE!r}"
-            " feature in the embedded schema. Available:"
-            f" {sorted(nodeset_schema.features)}."
-        )
-      shape = feature_schema.shape
-      if shape is None or tuple(shape) != expected_shape:
-        raise ValueError(
-            f"The {EMBEDDING_FEATURE!r} feature of nodeset {nodeset_name!r}"
-            f" must have shape {expected_shape} to match `encoder_conv.dims`."
-            f" Got {shape}."
-        )
+    self.encoder_config().check_schema(schema)
     return GraphMAE(config=self, schema=schema, name=name)
 
   def get_gnn_dims(self) -> int:
     """Returns the hidden dimension of the configured GNN encoder."""
     return self.encoder_conv.dims
+
+  def encoder_config(self) -> GraphMAEEncoderConfig:
+    """Gets the configuration of the encoder."""
+    return GraphMAEEncoderConfig(
+        conv=self.encoder_conv,
+        num_layers=self.num_encoder_layers,
+        norm=self.norm,
+        target_nodeset=self.target_nodeset,
+    )
+
+  def compute_losses(self, output: GraphMAEOutput) -> Losses:
+    """Computes the losses of an output of the layer. See compute_losses."""
+    return compute_losses(output, self)
+
+  def compute_metrics(self, output: GraphMAEOutput) -> Metrics:
+    """Computes the metrics of an output of the layer. See compute_metrics."""
+    return compute_metrics(output)
 
   def mask_node_features_config(self) -> graph_masking.MaskNodeFeaturesConfig:
     """Configuration of the layer masking the target nodes."""
@@ -525,11 +613,8 @@ class GraphMAEConfig(common.ArchitectureProvider):
     parts = [
         self.mask_node_features_config().architecture(),
         self.drop_edges_config().architecture(),
-        f"Encoder GNN Block x{self.num_encoder_layers}:",
-        textwrap.indent(self.encoder_conv.architecture(), "    "),
+        self.encoder_config().architecture(),
     ]
-    if self.norm:
-      parts.append(f"Norm({self.norm})")
     if self.use_encoder_to_decoder:
       parts.append(f"Dense({self.decoder_conv.dims}, use_bias=False)")
     parts.append(f"Decoder GNN Block x{self.num_decoder_layers}:")
@@ -543,7 +628,7 @@ class GraphMAEConfig(common.ArchitectureProvider):
 class GraphMAEEncoder(nn.Module):
   """Shared GraphMAE encoder: GNN layers followed by a norm on each nodeset."""
 
-  config: GraphMAEConfig
+  config: GraphMAEEncoderConfig
   schema: schema_lib.GraphSchema
 
   @nn.compact
@@ -564,10 +649,8 @@ class GraphMAEEncoder(nn.Module):
       the ones of the target nodeset.
     """
     enc_graph = graph
-    for i in range(self.config.num_encoder_layers):
-      layer = self.config.encoder_conv.make(
-          self.schema, name=f"encoder_layer_{i:02d}"
-      )
+    for i in range(self.config.num_layers):
+      layer = self.config.conv.make(self.schema, name=f"encoder_layer_{i:02d}")
       enc_graph = layer(enc_graph, training=training)
 
     # All the nodesets are normalized, since the decoder takes the
@@ -611,6 +694,7 @@ class GraphMAE(nn.Module):
       graph_or_batch: jax_in_memory_graph_lib.JaxInMemoryGraph | Batch,
       seed_idxs: jax.Array | None = None,
       *,
+      feature_graph: jax_in_memory_graph_lib.JaxInMemoryGraph | None = None,
       training: bool,
   ) -> GraphMAEOutput:
     """Full encode-decode forward pass for training and evaluation.
@@ -626,17 +710,16 @@ class GraphMAE(nn.Module):
         must be real, non-padding nodes). If None (and `graph_or_batch` is a
         graph), all nodes except the last (sentinel padding) node are treated as
         seed nodes. Must be None if `graph_or_batch` is a tuple.
+      feature_graph: Unused. The graph with the input features, given to all the
+        node embedding layers.
       training: Whether the model is in training mode, e.g., drops edges and
         applies dropout.
 
     Returns:
       `GraphMAEOutput` containing the reconstructed embeddings, target
       embeddings, loss mask, and encoder representations of the seed nodes.
-
-    Raises:
-      ValueError: If `graph_or_batch` is a tuple and `seed_idxs` is also given,
-        or if the number of target nodes is unknown.
     """
+    del feature_graph  # Unused.
     if isinstance(graph_or_batch, tuple):
       if seed_idxs is not None:
         raise ValueError(
@@ -676,9 +759,7 @@ class GraphMAE(nn.Module):
       The encoder representations of the target nodeset if `embed_only`, and
       the `GraphMAEOutput` of the full forward pass otherwise.
     """
-    encoder = GraphMAEEncoder(
-        config=self.config, schema=self.schema, name="encoder"
-    )
+    encoder = self.config.encoder_config().make(self.schema, name="encoder")
     if embed_only:
       enc_rep, _ = encoder(graph, training)
       return enc_rep

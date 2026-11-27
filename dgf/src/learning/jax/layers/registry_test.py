@@ -27,10 +27,12 @@ class RegistryTest(absltest.TestCase):
         [
             "layers.ClassificationHeadConfig",
             "layers.DotProductAttentionConfig",
+            "layers.DropNodeFeatureValuesConfig",
             "layers.EmbedGraphConfig",
             "layers.GatAttentionConfig",
             "layers.Gatv2AttentionConfig",
             "layers.GenericBlockConfig",
+            "layers.GraphDAEConfig",
             "layers.GraphMAEConfig",
             "layers.HeterogeneousGraphAttentionNetworkConfig",
             "layers.HeterogeneousGraphConvolutionConfig",

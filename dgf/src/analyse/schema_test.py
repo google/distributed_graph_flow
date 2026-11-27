@@ -561,6 +561,49 @@ class SchemaTest(absltest.TestCase):
         FeatureSemantic.CATEGORICAL,
     )
 
+  def test_undirected_adjacency_list_and_nodeset_distances(self):
+    schema = GraphSchema(
+        node_sets={
+            "a": NodeSchema(),
+            "b": NodeSchema(),
+            "c": NodeSchema(),
+            "island": NodeSchema(),
+        },
+        edge_sets={
+            "ab": EdgeSchema(source="a", target="b"),
+            "cb": EdgeSchema(source="c", target="b"),
+            "aa": EdgeSchema(source="a", target="a"),
+        },
+    )
+    self.assertEqual(
+        schema_lib.undirected_adjacency_list(schema),
+        {
+            "a": {"a", "b"},
+            "b": {"a", "c"},
+            "c": {"b"},
+            "island": set(),
+        },
+    )
+    self.assertEqual(
+        schema_lib.nodeset_distances(schema, "a", max_hops=0), {"a": 0}
+    )
+    self.assertEqual(
+        schema_lib.nodeset_distances(schema, "a", max_hops=1),
+        {"a": 0, "b": 1},
+    )
+    self.assertEqual(
+        schema_lib.nodeset_distances(schema, "a", max_hops=2),
+        {"a": 0, "b": 1, "c": 2},
+    )
+    self.assertEqual(
+        schema_lib.nodeset_distances(schema, "island", max_hops=3),
+        {"island": 0},
+    )
+    with self.assertRaisesRegex(ValueError, "'unknown' not found"):
+      schema_lib.nodeset_distances(schema, "unknown", max_hops=1)
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      schema_lib.nodeset_distances(schema, "a", max_hops=-1)
+
 
 if __name__ == "__main__":
   absltest.main()

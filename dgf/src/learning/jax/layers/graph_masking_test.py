@@ -352,5 +352,68 @@ class MaskNodeFeaturesTest(absltest.TestCase):
     )
 
 
+class DropNodeFeatureValuesTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.graph, _ = _make_graph(num_nodes=50, feat_dim=4)
+    self.reference_idxs = jnp.arange(10)
+    self.rngs = {"dropout": jax.random.PRNGKey(0)}
+
+  def _apply(
+      self, drop_rate: float, training: bool
+  ) -> jax_graph_lib.JaxInMemoryGraph:
+    layer = graph_masking.DropNodeFeatureValuesConfig(
+        nodeset="nodes", drop_rate=drop_rate
+    ).make()
+    return layer.apply(
+        {},
+        self.graph,
+        self.reference_idxs,
+        training=training,
+        rngs=self.rngs,
+    )
+
+  def test_no_op(self):
+    self.assertIs(self._apply(drop_rate=0.0, training=True), self.graph)
+    self.assertIs(self._apply(drop_rate=0.5, training=False), self.graph)
+
+  def test_dropped_values_are_replaced_by_column_mean(self):
+    x = self.graph.node_sets["nodes"].features["embedding"]
+    out_graph = self._apply(drop_rate=0.5, training=True)
+    out_x = out_graph.node_sets["nodes"].features["embedding"]
+    # The mean is only computed on the reference nodes.
+    column_mean = np.asarray(x[:10]).mean(axis=0, keepdims=True)
+    is_kept = np.isclose(out_x, x)
+    is_dropped = np.isclose(out_x, column_mean, atol=1e-6)
+    self.assertTrue(np.all(is_kept | is_dropped))
+    # About half of the values are dropped.
+    self.assertBetween(1.0 - is_kept.mean(), 0.4, 0.6)
+    # The rest of the graph is unchanged.
+    self.assertIs(out_graph.edge_sets, self.graph.edge_sets)
+    self.assertEqual(
+        out_graph.node_sets["nodes"].num_nodes,
+        self.graph.node_sets["nodes"].num_nodes,
+    )
+
+  def test_drop_all_values(self):
+    x = self.graph.node_sets["nodes"].features["embedding"]
+    out_graph = self._apply(drop_rate=1.0, training=True)
+    np.testing.assert_allclose(
+        out_graph.node_sets["nodes"].features["embedding"],
+        np.broadcast_to(np.asarray(x[:10]).mean(axis=0), x.shape),
+        rtol=1e-5,
+    )
+
+  def test_architecture(self):
+    config = graph_masking.DropNodeFeatureValuesConfig(
+        nodeset="nodes", drop_rate=0.2
+    )
+    self.assertEqual(
+        config.architecture(),
+        "DropNodeFeatureValues(nodeset='nodes', drop_rate=0.2)",
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

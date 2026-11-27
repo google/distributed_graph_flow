@@ -171,6 +171,50 @@ def parse_timeseries_encoder(
     ) from exc
 
 
+class NodeEmbeddingMode(enum.Enum):
+  """Self-supervised algorithm of train_node_embedding_model.
+
+  Usage example:
+
+    ```python
+    model = dgf.learning.train_node_embedding_model(
+        graph,
+        schema,
+        target_nodeset="paper",
+        mode=dgf.learning.NodeEmbeddingMode.DAE,
+    )
+    ```
+
+  Attributes:
+    MAE: Masked graph auto-encoder (GraphMAE). The features of masked nodes are
+      reconstructed from their neighbors with a GNN decoder.
+    DAE: Graph denoising auto-encoder predicting, from the embedding of a node
+      and with linear models, the features of the node and of its neighbors.
+  """
+
+  MAE = "MAE"
+  DAE = "DAE"
+
+
+def parse_node_embedding_mode(
+    mode: NodeEmbeddingMode | str,
+) -> NodeEmbeddingMode:
+  """Parses a string or NodeEmbeddingMode enum into a NodeEmbeddingMode enum."""
+  if isinstance(mode, NodeEmbeddingMode):
+    return mode
+  if not isinstance(mode, str):
+    raise TypeError(
+        f"Expected NodeEmbeddingMode or str, got {type(mode)}: {mode}"
+    )
+  try:
+    return NodeEmbeddingMode[mode.upper()]
+  except KeyError as exc:
+    raise ValueError(
+        f"Unknown node embedding mode: {mode}. The supported values are:"
+        f" {[item.value for item in NodeEmbeddingMode]}."
+    ) from exc
+
+
 def enable_fast_compile() -> None:
   """Configures XLA for fast compilation during development and testing.
 
@@ -181,6 +225,18 @@ def enable_fast_compile() -> None:
     os.environ["XLA_FLAGS"] = (
         xla_flags + " --xla_gpu_autotune_level=0"
     ).strip()
+
+
+def check_random_seed(random_seed: int) -> None:
+  """Checks that random_seed is an integer in [0, 2**63)."""
+  if (
+      isinstance(random_seed, bool)
+      or not isinstance(random_seed, int)
+      or not 0 <= random_seed < 2**63
+  ):
+    raise ValueError(
+        f"random_seed must be an integer in [0, 2**63). Got {random_seed!r}."
+    )
 
 
 class TFFunctionInputFormat(enum.Enum):

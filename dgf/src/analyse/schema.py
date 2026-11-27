@@ -401,3 +401,52 @@ def _infer_features_semantic(
         )
       else:
         log.warning(msg)
+
+
+def undirected_adjacency_list(
+    schema: schema_lib.GraphSchema,
+) -> dict[str, set[str]]:
+  """Builds the undirected adjacency list between nodesets in schema."""
+  adjacency_list: dict[str, set[str]] = {
+      nodeset_name: set() for nodeset_name in schema.node_sets
+  }
+  for edgeset_schema in schema.edge_sets.values():
+    adjacency_list[edgeset_schema.source].add(edgeset_schema.target)
+    adjacency_list[edgeset_schema.target].add(edgeset_schema.source)
+  return adjacency_list
+
+
+def nodeset_distances(
+    schema: schema_lib.GraphSchema, start_nodeset: str, max_hops: int
+) -> dict[str, int]:
+  """Computes the shortest undirected edge distance from start_nodeset.
+
+  Args:
+    schema: The graph schema.
+    start_nodeset: Name of the starting nodeset.
+    max_hops: Maximum number of edges to traverse.
+
+  Returns:
+    Mapping from each reachable nodeset name to its shortest edge distance from
+    start_nodeset, up to max_hops. Nodesets that are unreachable within
+    max_hops are omitted from the returned dict.
+  """
+  if start_nodeset not in schema.node_sets:
+    raise ValueError(
+        f"Nodeset {start_nodeset!r} not found in schema. Available nodesets:"
+        f" {sorted(schema.node_sets)}."
+    )
+  if max_hops < 0:
+    raise ValueError(f"max_hops must be non-negative. Got {max_hops}.")
+  adjacency_list = undirected_adjacency_list(schema)
+  distances = {start_nodeset: 0}
+  frontier = [start_nodeset]
+  for distance in range(1, max_hops + 1):
+    next_frontier = []
+    for nodeset_name in frontier:
+      for neighbor in adjacency_list[nodeset_name]:
+        if neighbor not in distances:
+          distances[neighbor] = distance
+          next_frontier.append(neighbor)
+    frontier = next_frontier
+  return distances

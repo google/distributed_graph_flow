@@ -26,12 +26,15 @@ import textwrap
 import time
 from typing import Literal
 from dgf.src.analyse import print_schema as print_schema_lib
+from dgf.src.analyse import schema as analyse_schema
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import jax as jax_lib
 from dgf.src.learning import early_stopping_monitor
 from dgf.src.learning.jax import flax_train
+from dgf.src.learning.jax.layers import graph_masking
+from dgf.src.learning.jax.layers import graphdae
 from dgf.src.learning.jax.layers import graphmae
 from dgf.src.learning.jax.layers import hetero_gnn
 from dgf.src.learning.jax.layers import preprocess
@@ -103,37 +106,59 @@ def create_core_model_config(
         f"Architecture {hparams.architecture} is not supported by the node"
         " embedding model."
     )
+  embed_graph = preprocess.EmbedGraphConfig(
+      feature_embedder=preprocess.EmbedFeatureSetConfig(
+          timeseries_encoder=common.build_timeseries_encoder_config(
+              hparams,
+              max_timeseries_len=max_timeseries_len,
+          ),
+      )
+  )
+  mode = hparams.mode
+  if isinstance(mode, node_embedding_model.NodeEmbeddingMAEHParam):
+    feature_drop_rate = 0.0
+    algorithm = graphmae.GraphMAEConfig(
+        encoder_conv=encoder_conv,
+        num_encoder_layers=hparams.num_layers,
+        decoder_conv=dataclasses.replace(
+            encoder_conv, embedding_feature="latent_embedding"
+        ),
+        num_decoder_layers=mode.num_decoder_layers,
+        use_encoder_to_decoder=mode.use_encoder_to_decoder,
+        norm=hparams.norm,
+        target_nodeset=target_nodeset,
+        mask_rate=mode.mask_rate,
+        drop_edge_rate=mode.drop_edge_rate,
+        replace_rate=mode.replace_rate,
+        scaled_cosine_error_alpha=mode.scaled_cosine_error_alpha,
+        variance_regularization_weight=mode.variance_regularization_weight,
+        covariance_regularization_weight=mode.covariance_regularization_weight,
+        stop_gradient_target=mode.stop_gradient_target,
+        regularize_input_embeddings=mode.regularize_input_embeddings,
+    )
+  elif isinstance(mode, node_embedding_model.NodeEmbeddingDAEHParam):
+    feature_drop_rate = mode.feature_drop_rate
+    algorithm = graphdae.GraphDAEConfig(
+        encoder_conv=encoder_conv,
+        num_encoder_layers=hparams.num_layers,
+        norm=hparams.norm,
+        target_nodeset=target_nodeset,
+        clean_rate=mode.clean_rate,
+        full_mask_rate=mode.full_mask_rate,
+        drop_edge_rate=mode.drop_edge_rate,
+        neighbor_hop_weights=list(mode.neighbor_hop_weights),
+        variance_regularization_weight=mode.variance_regularization_weight,
+        covariance_regularization_weight=mode.covariance_regularization_weight,
+    )
+  else:
+    raise ValueError(f"Unknown node embedding mode configuration: {mode}")
   return CoreModelConfig(
-      embed_graph=preprocess.EmbedGraphConfig(
-          feature_embedder=preprocess.EmbedFeatureSetConfig(
-              timeseries_encoder=common.build_timeseries_encoder_config(
-                  hparams,
-                  max_timeseries_len=max_timeseries_len,
-              ),
-          )
+      embed_graph=embed_graph,
+      drop_feature_values=graph_masking.DropNodeFeatureValuesConfig(
+          nodeset=target_nodeset, drop_rate=feature_drop_rate
       ),
       pre_mlp=standard.ingest_feature(hparams.node_embedding_dim),
-      graphmae=graphmae.GraphMAEConfig(
-          encoder_conv=encoder_conv,
-          num_encoder_layers=hparams.num_layers,
-          decoder_conv=dataclasses.replace(
-              encoder_conv, embedding_feature="latent_embedding"
-          ),
-          num_decoder_layers=hparams.num_decoder_layers,
-          use_encoder_to_decoder=hparams.use_encoder_to_decoder,
-          norm=hparams.norm,
-          target_nodeset=target_nodeset,
-          mask_rate=hparams.mask_rate,
-          drop_edge_rate=hparams.drop_edge_rate,
-          replace_rate=hparams.replace_rate,
-          scaled_cosine_error_alpha=hparams.scaled_cosine_error_alpha,
-          variance_regularization_weight=hparams.variance_regularization_weight,
-          covariance_regularization_weight=(
-              hparams.covariance_regularization_weight
-          ),
-          stop_gradient_target=hparams.stop_gradient_target,
-          regularize_input_embeddings=hparams.regularize_input_embeddings,
-      ),
+      algorithm=algorithm,
   )
 
 
@@ -254,22 +279,17 @@ def train_node_embedding_model(
     num_sampling_hops: int = 2,
     sampling_width: int = 15,
     num_layers: int = 2,
-    num_decoder_layers: int = 1,
+    mode: (
+        common.NodeEmbeddingMode
+        | str
+        | node_embedding_model.NodeEmbeddingModeHParam
+    ) = "MAE",
     batch_size: int | None = None,
     node_embedding_dim: int = 128,
     learning_rate: float | None = None,
     weight_decay: float = 1e-4,
     warmup_steps: int | None = None,
     gradient_clip_norm: float | None = 1.0,
-    mask_rate: float = 0.5,
-    drop_edge_rate: float = 0.5,
-    replace_rate: float = 0.0,
-    scaled_cosine_error_alpha: float = 3.0,
-    variance_regularization_weight: float = 0.5,
-    covariance_regularization_weight: float = 0.01,
-    stop_gradient_target: bool = True,
-    regularize_input_embeddings: bool = True,
-    use_encoder_to_decoder: bool = True,
     norm: str | None = "layer_norm",
     cache_valid_dataset: bool = True,
     time_aware: bool = False,
@@ -293,15 +313,16 @@ def train_node_embedding_model(
     evaluate_final_model: bool = True,
     padding_margin: float = 0.1,
     fast_compile: bool = False,
+    random_seed: int = 42,
     text_embedder: str | normalize_text_lib.TextEmbedderConfig = (
         "nnlm-en-dim128"
     ),
 ) -> NodeEmbeddingModel:
   """Trains an unsupervised Graph Neural Network model for node embedding.
 
-  This function trains a self-supervised masked graph auto-encoder (GraphMAE)
-  to learn fixed-dimension embeddings for the nodes of a designated nodeset,
-  without requiring node labels.
+  This function trains a self-supervised model to learn fixed-dimension
+  embeddings for the nodes of a designated nodeset, without requiring node
+  labels. The self-supervised algorithm is selected with mode.
 
   Usage example:
 
@@ -365,7 +386,12 @@ def train_node_embedding_model(
     num_sampling_hops: The number of hops to sample around the seed nodes.
     sampling_width: The number of nodes to sample at each hop.
     num_layers: The number of message passing layers in the GNN encoder.
-    num_decoder_layers: The number of message passing layers in the GNN decoder.
+    mode: The self-supervised algorithm. Either the name of the algorithm, to
+      use its default hyper-parameters, or its hyper-parameters. The algorithms
+      are "MAE" (dgf.learning.NodeEmbeddingMAEHParam), a masked graph
+      auto-encoder (GraphMAE), and "DAE" (dgf.learning.NodeEmbeddingDAEHParam),
+      a graph denoising auto-encoder predicting the features of each node and
+      of its neighbors with linear models.
     batch_size: The batch size to use for training. If None, it is selected
       automatically: 256, or 128 for small training sets (see
         `common.select_batch_size`). Large batches make the VICReg
@@ -379,24 +405,7 @@ def train_node_embedding_model(
       `min(200, 1 + num_train_steps // 5)`. If 0, there is no warmup.
     gradient_clip_norm: The maximum global norm of the gradients. If None, the
       gradients are not clipped.
-    mask_rate: Fraction of the target nodes masked in each batch.
-    drop_edge_rate: Fraction of the edges dropped in each training batch.
-    replace_rate: Fraction of the masked nodes replaced with the embedding of a
-      random node instead of the mask token.
-    scaled_cosine_error_alpha: Scaling exponent of the scaled cosine error
-      reconstruction loss.
-    variance_regularization_weight: Weight of the VICReg variance
-      regularization.
-    covariance_regularization_weight: Weight of the VICReg covariance
-      regularization.
-    stop_gradient_target: Whether to stop the gradient of the reconstruction
-      loss through the reconstruction target.
-    regularize_input_embeddings: Whether to also apply the VICReg regularization
-      to the input feature embeddings (the reconstruction targets), in addition
-      to the node embeddings.
-    use_encoder_to_decoder: Whether to project the encoder representations
-      before the decoder.
-    norm: Normalization applied after the encoder and the decoder. One of
+    norm: Normalization applied after the GNN encoder (and decoder). One of
       "layer_norm", "rms_norm", "batch_norm", or None.
     cache_valid_dataset: Whether to cache the validation dataset in memory. This
       can speed up validation if sample generation and normalization are
@@ -456,6 +465,11 @@ def train_node_embedding_model(
       runtime execution speed. Useful for fast iteration, interactive debugging,
       and unit tests. Specifically, this disables expensive XLA GEMM autotuning
       (--xla_gpu_autotune_level=0).
+    random_seed: Seed of the random split between the training and validation
+      sets, of the initialization of the model weights, and of the random
+      operations of the model (e.g. dropout). Must be an integer in
+      [0, 2**63). The sampling of the graph is not seeded: two trainings with
+      the same seed can give slightly different models.
     text_embedder: Pre-trained frozen text embedding model used to normalize
       `TEXT` features. Can be a built-in name (e.g. `"nnlm-en-dim128"`,
       `"use-en-dim512"`, `"bert-tiny-en-dim128"`, `"bge-base-en-dim768"`), a
@@ -466,6 +480,8 @@ def train_node_embedding_model(
   """
 
   with log.capture_logs() as captured_logs:
+
+    common.check_random_seed(random_seed)
 
     if fast_compile:
       common.enable_fast_compile()
@@ -501,12 +517,29 @@ def train_node_embedding_model(
     )
     schema = _apply_exclude_features(schema, excluded_features)
     _warn_on_suspicious_features(schema)
-    if not _nodeset_has_input_features(schema.node_sets[target_nodeset]):
-      raise ValueError(
-          f"The target nodeset {target_nodeset!r} has no input features (after"
-          " applying `exclude_features`). The node embedding model reconstructs"
-          " the features of the target nodes."
+    resolved_mode = node_embedding_model.resolve_mode(mode)
+    if isinstance(resolved_mode, node_embedding_model.NodeEmbeddingMAEHParam):
+      if not _nodeset_has_input_features(schema.node_sets[target_nodeset]):
+        raise ValueError(
+            f"The target nodeset {target_nodeset!r} has no input features"
+            " (after applying exclude_features). The MAE node embedding model"
+            " reconstructs the features of the target nodes."
+        )
+    elif isinstance(resolved_mode, node_embedding_model.NodeEmbeddingDAEHParam):
+      reachable_nodesets = analyse_schema.nodeset_distances(
+          schema, target_nodeset, len(resolved_mode.neighbor_hop_weights)
       )
+      if not any(
+          _nodeset_has_input_features(schema.node_sets[nodeset_name])
+          for nodeset_name in reachable_nodesets
+      ):
+        raise ValueError(
+            f"Neither the target nodeset {target_nodeset!r} nor any nodeset"
+            f" reachable within {len(resolved_mode.neighbor_hop_weights)} hops"
+            " has input features (after applying exclude_features)."
+        )
+    else:
+      raise ValueError(f"Unsupported node embedding mode: {resolved_mode}")
 
     if (
         sampling_plan is not None
@@ -582,6 +615,7 @@ def train_node_embedding_model(
     )
 
     hparams = HParam(
+        random_seed=random_seed,
         max_training_time_seconds=max_training_time_seconds,
         num_train_steps=num_train_steps,
         num_sampling_hops=num_sampling_hops,
@@ -601,18 +635,24 @@ def train_node_embedding_model(
             early_stopping
         ),
         padding_margin=padding_margin,
-        num_decoder_layers=num_decoder_layers,
-        mask_rate=mask_rate,
-        drop_edge_rate=drop_edge_rate,
-        replace_rate=replace_rate,
-        scaled_cosine_error_alpha=scaled_cosine_error_alpha,
-        variance_regularization_weight=variance_regularization_weight,
-        covariance_regularization_weight=covariance_regularization_weight,
-        stop_gradient_target=stop_gradient_target,
-        regularize_input_embeddings=regularize_input_embeddings,
-        use_encoder_to_decoder=use_encoder_to_decoder,
+        mode=resolved_mode,
         norm=norm,
     )
+    if (
+        isinstance(hparams.mode, node_embedding_model.NodeEmbeddingDAEHParam)
+        and sampling_plan is None
+        and not graph_is_pre_sampled
+        and len(hparams.mode.neighbor_hop_weights) > num_sampling_hops
+    ):
+      # The last hops are computed on neighborhoods cut by the sampling.
+      log.warning(
+          "The reconstruction of the neighbors at %d hops (see"
+          " neighbor_hop_weights) needs %d sampled hops, but only %d hops"
+          " are sampled. Increase num_sampling_hops.",
+          len(hparams.mode.neighbor_hop_weights),
+          len(hparams.mode.neighbor_hop_weights),
+          num_sampling_hops,
+      )
 
     with util.print_timer("Preparing dataset", verbose >= 1):
       with jax.profiler.TraceAnnotation("prepare dataset"):

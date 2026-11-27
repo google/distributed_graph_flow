@@ -1017,14 +1017,20 @@ class LinkPredictionToyStandaloneTest(absltest.TestCase):
     target_config = sampling_config_lib.SimpleSamplingConfig(
         seed_nodeset="B", num_hops=1, hop_width=3, reverse=True
     )
-    model = link_prediction_train.train_link_model(
-        graph=graph,
-        schema=schema,
-        target_edgeset="A_to_B",
-        source_sampling_plan=source_config,
-        target_sampling_plan=target_config,
-        **RAPID_TRAINING_KWARGS,
-    )
+    with unittest.mock.patch.object(
+        jax.random, "PRNGKey", wraps=jax.random.PRNGKey
+    ) as prng_key:
+      model = link_prediction_train.train_link_model(
+          graph=graph,
+          schema=schema,
+          target_edgeset="A_to_B",
+          source_sampling_plan=source_config,
+          target_sampling_plan=target_config,
+          random_seed=7,
+          **RAPID_TRAINING_KWARGS,
+      )
+    # The seed initializes the random generator of the training.
+    prng_key.assert_any_call(7)
     test_util.assert_are_equal(
         self,
         model.data().source_sampling_plan,
@@ -1039,10 +1045,27 @@ class LinkPredictionToyStandaloneTest(absltest.TestCase):
             target_config, schema
         ),
     )
+    self.assertEqual(model.data().hparams.random_seed, 7)
     predictions = model.predict(
         graph, source_node_idxs=[0, 1], target_node_idxs=[0, 1]
     )
     self.assertEqual(predictions.shape, (2,))
+
+  def test_invalid_random_seed_fails_before_dataset_preparation(self):
+    graph, schema = gen_toy_graph()
+    for random_seed in (-1, 2**63):
+      with unittest.mock.patch.object(
+          link_prediction_train, "prepare_datasets"
+      ) as prepare_datasets:
+        with self.assertRaisesRegex(ValueError, "random_seed"):
+          link_prediction_train.train_link_model(
+              graph=graph,
+              schema=schema,
+              target_edgeset="A_to_B",
+              random_seed=random_seed,
+              **RAPID_TRAINING_KWARGS,
+          )
+      prepare_datasets.assert_not_called()
 
 
 class LinkPredictionGraphAttentionNetworkToyTest(absltest.TestCase):

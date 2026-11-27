@@ -21,7 +21,7 @@ import dataclasses
 import html
 import itertools
 import textwrap
-from typing import Any
+from typing import Any, ClassVar
 
 import dataclasses_json
 from dgf.src.data import in_memory_graph
@@ -42,6 +42,7 @@ from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import schema as schema_transform_lib
+from dgf.src.util import dataclass_registry
 from dgf.src.util import log
 from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
@@ -57,6 +58,9 @@ import numpy as np
 Batch = node_embedding_core_model.Batch
 CoreModel = node_embedding_core_model.CoreModel
 CoreModelConfig = node_embedding_core_model.CoreModelConfig
+
+# Registry of the configurations of the self-supervised algorithms.
+mode_registry = dataclass_registry.create_registry("node_embedding_mode")
 
 # Number of batches sampled and normalized in advance during inference.
 _PREDICT_PREFETCH_SIZE = 2
@@ -92,12 +96,50 @@ class BatchEmbedding:
   embeddings: np.ndarray | jax.Array
 
 
+@mode_registry.register
 @dataclasses_json.dataclass_json
-@dataclasses.dataclass
-class HParam(common.HParam):
-  """Hyperparameters for the `NodeEmbeddingModel`."""
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NodeEmbeddingMAEHParam:
+  """Hyper-parameters of the "MAE" mode of train_node_embedding_model.
 
-  architecture: common.Architecture = common.DEFAULT_NODE_EMBEDDING_ARCHITECTURE
+  Masked graph auto-encoder (GraphMAE): the features of a random subset of the
+  target nodes are masked, and reconstructed from their neighbors with a GNN
+  encoder and a GNN decoder.
+
+  Usage example:
+
+    ```python
+    model = dgf.learning.train_node_embedding_model(
+        graph,
+        schema,
+        mode=dgf.learning.NodeEmbeddingMAEHParam(mask_rate=0.75),
+    )
+    ```
+
+  Attributes:
+    MODE: The mode configured by these hyper-parameters.
+    num_decoder_layers: The number of message passing layers in the GNN decoder.
+    mask_rate: Fraction of the target nodes masked in each batch.
+    drop_edge_rate: Fraction of the edges dropped in each training batch.
+    replace_rate: Fraction of the masked nodes replaced with the embedding of a
+      random node instead of the mask token.
+    scaled_cosine_error_alpha: Scaling exponent of the scaled cosine error
+      reconstruction loss.
+    variance_regularization_weight: Weight of the VICReg variance
+      regularization.
+    covariance_regularization_weight: Weight of the VICReg covariance
+      regularization.
+    stop_gradient_target: Whether to stop the gradient of the reconstruction
+      loss through the reconstruction target.
+    regularize_input_embeddings: Whether to also apply the VICReg regularization
+      to the input feature embeddings (the reconstruction targets), in addition
+      to the node embeddings.
+    use_encoder_to_decoder: Whether to project the encoder representations
+      before the decoder.
+  """
+
+  MODE: ClassVar[common.NodeEmbeddingMode] = common.NodeEmbeddingMode.MAE
+
   num_decoder_layers: int = 1
   mask_rate: float = 0.5
   drop_edge_rate: float = 0.5
@@ -108,6 +150,91 @@ class HParam(common.HParam):
   stop_gradient_target: bool = True
   regularize_input_embeddings: bool = True
   use_encoder_to_decoder: bool = True
+
+
+@mode_registry.register
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NodeEmbeddingDAEHParam:
+  """Hyper-parameters of the "DAE" mode of train_node_embedding_model.
+
+  Graph denoising auto-encoder: the target nodes and edges are corrupted, and
+  linear models predict, from the embedding of each node, the features of the
+  node and the mean of the features of its neighbors at each hop. Only the
+  numerical and categorical non-timeseries features are reconstructed.
+
+  Usage example:
+
+    ```python
+    model = dgf.learning.train_node_embedding_model(
+        graph,
+        schema,
+        mode=dgf.learning.NodeEmbeddingDAEHParam(
+            neighbor_hop_weights=[1.0, 0.5]
+        ),
+    )
+    ```
+
+  Attributes:
+    MODE: The mode configured by these hyper-parameters.
+    clean_rate: Fraction of the target nodes that are not corrupted in each
+      batch.
+    full_mask_rate: Fraction of the target nodes that are fully masked in each
+      batch. The remaining nodes are partially masked.
+    feature_drop_rate: Fraction of the feature values of the target nodes
+      dropped in each training batch.
+    drop_edge_rate: Fraction of the edges dropped in each training batch.
+    neighbor_hop_weights: Weight of the reconstruction of the features of the
+      neighbors at each hop, relative to the reconstruction of the features of
+      the node: the first value is for neighbors 1 edge away, the second one
+      for neighbors 2 edges away, etc. The number of values is the number of
+      reconstructed hops. num_sampling_hops should be at least this number.
+    variance_regularization_weight: Weight of the VICReg variance
+      regularization.
+    covariance_regularization_weight: Weight of the VICReg covariance
+      regularization.
+  """
+
+  MODE: ClassVar[common.NodeEmbeddingMode] = common.NodeEmbeddingMode.DAE
+
+  clean_rate: float = 0.15
+  full_mask_rate: float = 0.35
+  feature_drop_rate: float = 0.2
+  drop_edge_rate: float = 0.2
+  neighbor_hop_weights: list[float] = dataclasses.field(
+      default_factory=lambda: [2.0, 2.0]
+  )
+  variance_regularization_weight: float = 0.5
+  covariance_regularization_weight: float = 0.08
+
+
+NodeEmbeddingModeHParam = NodeEmbeddingMAEHParam | NodeEmbeddingDAEHParam
+
+
+def resolve_mode(
+    mode: common.NodeEmbeddingMode | str | NodeEmbeddingModeHParam,
+) -> NodeEmbeddingModeHParam:
+  """Converts a mode name into the mode configuration with default values."""
+  if isinstance(mode, NodeEmbeddingModeHParam):
+    return mode
+  mode = common.parse_node_embedding_mode(mode)
+  if mode == common.NodeEmbeddingMode.MAE:
+    return NodeEmbeddingMAEHParam()
+  elif mode == common.NodeEmbeddingMode.DAE:
+    return NodeEmbeddingDAEHParam()
+  else:
+    raise ValueError(f"Unknown node embedding mode: {mode}")
+
+
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass
+class HParam(common.HParam):
+  """Hyperparameters for the NodeEmbeddingModel."""
+
+  architecture: common.Architecture = common.DEFAULT_NODE_EMBEDDING_ARCHITECTURE
+  mode: NodeEmbeddingModeHParam = mode_registry.field(
+      default_factory=NodeEmbeddingMAEHParam
+  )
   norm: str | None = "layer_norm"
 
 
@@ -173,11 +300,11 @@ class NodeEmbeddingModel(common.Model):
 
   @property
   def target_nodeset(self) -> str:
-    return self._data.core_model_config.graphmae.target_nodeset
+    return self._data.core_model_config.algorithm.target_nodeset
 
   @property
   def embedding_dim(self) -> int:
-    return self._data.core_model_config.graphmae.get_gnn_dims()
+    return self._data.core_model_config.algorithm.get_gnn_dims()
 
   def _internal_save(self, path: str) -> None:
     common.save_params(self._data.model_params, path)
@@ -201,7 +328,6 @@ class NodeEmbeddingModel(common.Model):
 
   def describe(self) -> util.RichDisplay:
     """Returns a rich HTML report describing the model."""
-    graphmae_cfg = self._data.core_model_config.graphmae
     excluded_features = (
         "; ".join(
             f"{nodeset_name}: {', '.join(feature_names)}"
@@ -214,15 +340,14 @@ class NodeEmbeddingModel(common.Model):
     tabs = [(
         "Objective",
         f"""
-<p><b>Node embedding model:</b> Learn unsupervised node representations with GraphMAE.</p>
+<p><b>Node embedding model:</b> Learn unsupervised node representations.</p>
 <table class="dgf-table">
   <tbody>
-    <tr><td>Type</td><td>Unsupervised Node Embedding (GraphMAE)</td></tr>
+    <tr><td>Type</td><td>Unsupervised Node Embedding</td></tr>
+    <tr><td>Mode</td><td>{self._data.hparams.mode.MODE.value}</td></tr>
     <tr><td>Target nodeset</td><td>{self.target_nodeset}</td></tr>
     <tr><td>Embedding dimension</td><td>{self.embedding_dim}</td></tr>
     <tr><td>Excluded features</td><td>{html.escape(excluded_features)}</td></tr>
-    <tr><td>Mask rate</td><td>{graphmae_cfg.mask_rate}</td></tr>
-    <tr><td>Drop edge rate</td><td>{graphmae_cfg.drop_edge_rate}</td></tr>
   </tbody>
 </table>
 """,
@@ -498,9 +623,10 @@ class NodeEmbeddingModel(common.Model):
       ```
 
     The evaluation contains (currently; more will be added):
-      - recon_loss: Reconstruction loss of the masked seed nodes' input
-        features. A value of 0 indicates a perfect reconstruction, and a value
-        of ~1 indicates a reconstruction no better than random.
+      - recon_loss: Reconstruction loss of the input features of the masked
+        seed nodes, and of their neighbors in the DAE mode. A value of 0
+        indicates a perfect reconstruction. In the MAE mode, a value of ~1
+        indicates a reconstruction no better than random.
       - var_loss: Penalizes embedding dimensions with a small variance across
         nodes. A value of 0 indicates that no dimension has collapsed, and the
         maximum value indicates that all the nodes have the same embedding.
@@ -525,8 +651,9 @@ class NodeEmbeddingModel(common.Model):
         better: a value close to 0 indicates that the embeddings collapsed to a
         few directions.
       - target_rank_ratio: Same as embedding_rank_ratio, for the reconstruction
-        targets, i.e., the embedded input features before message passing. If
-        it is close to 0, the reconstruction metrics are not meaningful.
+        targets, i.e., the embedded input features in the MAE mode and the
+        standardized input features in the DAE mode. If it is close to 0, the
+        reconstruction metrics are not meaningful.
 
     Because this model is trained with self-supervised learning, it should
     ultimately be evaluated on its final application. The evaluation report
@@ -596,7 +723,7 @@ class NodeEmbeddingModel(common.Model):
     """Evaluates reconstruction and VICReg losses on an iterator of subgraphs.
 
     Merges up to num_eval_steps pre-sampled subgraphs into padded batches,
-    normalizes them, and computes the same GraphMAE reconstruction and VICReg
+    normalizes them, and computes the same reconstruction and VICReg
     losses as evaluate (see evaluate for details).
 
     Each graph sample must match the model's training schema (no ground-truth

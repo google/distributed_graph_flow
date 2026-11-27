@@ -30,6 +30,7 @@ import dataclasses_json
 from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
+from dgf.src.learning.jax.layers.registry import registry as layer_registry  # pylint: disable=g-importing-member
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -224,3 +225,91 @@ class MaskNodeFeatures(nn.Module):
         graph, node_sets={**graph.node_sets, nodeset_name: masked_nodeset}
     )
     return masked_graph, is_masked
+
+
+@layer_registry.register
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DropNodeFeatureValuesConfig(common.ArchitectureProvider):
+  """Configuration of a layer dropping random values of a node feature.
+
+  During training, each value of the feature is replaced independently, with
+  probability drop_rate, by the mean of its column over reference nodes. Like
+  nn.Dropout, the layer does nothing when training=False.
+
+  Usage example:
+
+    ```python
+    layer = DropNodeFeatureValuesConfig(nodeset="paper", drop_rate=0.2).make()
+    graph = layer.apply(
+        {}, graph, seed_idxs, training=True, rngs={"dropout": rng}
+    )
+    ```
+
+  Attributes:
+    nodeset: The nodeset whose feature is modified.
+    feature: The modified feature. Must be a float tensor of shape [num_nodes,
+      dim].
+    drop_rate: Expectation of the fraction of values to drop (0 = keep all, 1 =
+      drop all).
+  """
+
+  nodeset: str
+  feature: str = "embedding"
+  drop_rate: float
+
+  def make(self, name: str | None = None) -> "DropNodeFeatureValues":
+    return DropNodeFeatureValues(config=self, name=name)
+
+  def architecture(self) -> str:
+    return (
+        f"DropNodeFeatureValues(nodeset={self.nodeset!r},"
+        f" drop_rate={self.drop_rate})"
+    )
+
+
+class DropNodeFeatureValues(nn.Module):
+  """Drops random feature values. See DropNodeFeatureValuesConfig."""
+
+  config: DropNodeFeatureValuesConfig
+
+  @nn.compact
+  def __call__(
+      self,
+      graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      reference_idxs: jax.Array,
+      training: bool,
+  ) -> jax_in_memory_graph_lib.JaxInMemoryGraph:
+    """Drops random values of the feature.
+
+    Args:
+      graph: The input graph.
+      reference_idxs: Indices of the nodes whose column means replace the
+        dropped values. They must be real nodes, e.g., the seed nodes, since the
+        features of padding nodes are meaningless.
+      training: Whether the model is in training mode. If False (evaluation or
+        inference), the graph is returned unchanged.
+
+    Returns:
+      The graph with the dropped values replaced by the mean of their column.
+    """
+    if not training or self.config.drop_rate <= 0.0:
+      return graph
+
+    nodeset = graph.node_sets[self.config.nodeset]
+    x = nodeset.features[self.config.feature]
+    column_mean = x[reference_idxs].mean(axis=0, keepdims=True)
+    keep_mask = jax.random.bernoulli(
+        self.make_rng("dropout"), p=1.0 - self.config.drop_rate, shape=x.shape
+    )
+    out_x = jnp.where(keep_mask, x, column_mean)
+    return dataclasses.replace(
+        graph,
+        node_sets={
+            **graph.node_sets,
+            self.config.nodeset: dataclasses.replace(
+                nodeset,
+                features={**nodeset.features, self.config.feature: out_x},
+            ),
+        },
+    )
