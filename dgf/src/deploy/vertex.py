@@ -289,6 +289,26 @@ def _upload_to_vertex_ai(
   )
 
 
+def _find_endpoint(display_name: str, use_dedicated_endpoint: bool) -> Any:
+  """Finds the endpoint named display_name and checks its dedicated setting."""
+  existing_endpoints = aiplatform.Endpoint.list(
+      filter=f'display_name="{display_name}"', order_by="create_time desc"
+  )
+  if not existing_endpoints:
+    return None
+  # Reusing the endpoint would silently ignore use_dedicated_endpoint.
+  existing_dedicated = existing_endpoints[0].dedicated_endpoint_enabled
+  if existing_dedicated != use_dedicated_endpoint:
+    raise ValueError(
+        f"Endpoint '{display_name}' already exists with"
+        f" dedicated_endpoint_enabled={existing_dedicated}, but"
+        f" use_dedicated_endpoint={use_dedicated_endpoint} was requested."
+        " Use a different display_name, delete the existing endpoint, or"
+        f" pass use_dedicated_endpoint={existing_dedicated}."
+    )
+  return existing_endpoints[0]
+
+
 def _get_or_create_endpoint(
     endpoint_id: Optional[str],
     display_name: str,
@@ -311,10 +331,8 @@ def _get_or_create_endpoint(
       ) from e
   else:
     log.info("Step 3 (Create Endpoint): Checking existing endpoints...")
-    existing_endpoints = aiplatform.Endpoint.list(
-        filter=f'display_name="{display_name}"', order_by="create_time desc"
-    )
-    if existing_endpoints:
+    endpoint = _find_endpoint(display_name, use_dedicated_endpoint)
+    if endpoint is not None:
       log.info(
           "Step 3 (Create Endpoint): SKIP - Endpoint '%s' already exists.",
           display_name,
@@ -325,11 +343,8 @@ def _get_or_create_endpoint(
       # against currently deployed models on this endpoint; if a new version
       # was uploaded in Step 2, Step 4 will deploy it with 100% traffic and
       # undeploy older model versions.
-      endpoint = existing_endpoints[0]
     else:
-      log.info(
-          "Step 3 (Create Endpoint): EXECUTE - Creating new endpoint..."
-      )
+      log.info("Step 3 (Create Endpoint): EXECUTE - Creating new endpoint...")
 
       # Vertex AI 'Dedicated Endpoints' increase max payload limits to 10MB
       # and provide VPC isolation.
@@ -441,7 +456,7 @@ def to_vertex_ai(
     project: Optional[str] = None,
     machine_type: str = "n1-standard-4",
     target: Literal["cpu", "gpu"] = "cpu",
-    use_dedicated_endpoint: bool = True,
+    use_dedicated_endpoint: bool = False,
     serving_container_image_uri: Optional[str] = None,
     endpoint_id: Optional[str] = None,
     blocking: bool = True,
@@ -478,7 +493,10 @@ def to_vertex_ai(
     machine_type: Machine type for the Vertex AI Endpoint.
     target: Hardware running the model. With "gpu", a NVIDIA T4 GPU is attached
       to the machine (`machine_type` should be a N1 machine).
-    use_dedicated_endpoint: Whether to use dedicated resources.
+    use_dedicated_endpoint: Whether to create a dedicated Vertex AI endpoint.
+      Defaults to False so deployed endpoints are accessible via the shared
+      Vertex AI domain (required by Spanner ML.PREDICT). If an endpoint named
+      display_name already exists, its setting must match.
     serving_container_image_uri: Docker image URI for Vertex AI prediction.
       Defaults to the optimized TensorFlow runtime for `target`.
     endpoint_id: If provided, deploy to this existing endpoint ID.
@@ -489,7 +507,9 @@ def to_vertex_ai(
     The Vertex AI Endpoint object.
 
   Raises:
-    ValueError: If the model does not have a UUID in its metadata.
+    ValueError: If the model does not have a UUID in its metadata, or if an
+      existing endpoint named display_name does not match
+      use_dedicated_endpoint.
     NotImplementedError: If the model does not support Vertex AI serving schema
       extraction.
     RuntimeError: If GCS state is corrupted or explicit endpoint lookup fails.
@@ -507,6 +527,10 @@ def to_vertex_ai(
     )
 
   instance_schema, prediction_schema = model._extract_serving_schemata()  # pylint: disable=protected-access
+  # Checked before Step 1 so that a mismatch fails before any save or upload.
+  if not endpoint_id:
+    log.info("Pre-flight: Checking existing endpoints...")
+    _find_endpoint(display_name, use_dedicated_endpoint)
   # Populate serving_function_signature on the model instance so model.save()
   # writes serving_function_signature.yaml into the SavedModel directory.
   model.serving_function_signature = yaml.dump(

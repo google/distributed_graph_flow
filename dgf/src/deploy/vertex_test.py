@@ -157,7 +157,9 @@ class StatefulGCPMock:
     existing.insert(0, mock_model)
     return mock_model
 
-  def _make_endpoint_obj(self, endpoint_id, display_name, location):
+  def _make_endpoint_obj(
+      self, endpoint_id, display_name, location, dedicated_endpoint_enabled
+  ):
     resource_name = (
         f"projects/{self.current_project}/locations/{location}"
         f"/endpoints/{endpoint_id}"
@@ -167,6 +169,7 @@ class StatefulGCPMock:
         resource_name=resource_name,
         display_name=display_name,
         location=location,
+        dedicated_endpoint_enabled=dedicated_endpoint_enabled,
         _deployed_models=[],
     )
 
@@ -229,7 +232,10 @@ class StatefulGCPMock:
         "dedicated_endpoint_enabled": dedicated_endpoint_enabled,
     })
     ep = self._make_endpoint_obj(
-        endpoint_id, display_name, self.current_location
+        endpoint_id,
+        display_name,
+        self.current_location,
+        dedicated_endpoint_enabled,
     )
     self.endpoints_by_id[(self.current_location, endpoint_id)] = ep
     return ep
@@ -459,7 +465,6 @@ class VertexDeployTest(absltest.TestCase):
     self.mock_endpoint_create.assert_called_once_with(
         display_name="gnn-model-v1",
         sync=True,
-        dedicated_endpoint_enabled=True,
     )
     self.assertLen(self.gcp.deploy_calls, 1)
 
@@ -765,6 +770,107 @@ class VertexDeployTest(absltest.TestCase):
     )
     self.mock_model_upload.assert_called_once()
     self.assertLen(self.gcp.deploy_calls, 1)
+
+  def test_use_dedicated_endpoint_enabled(self):
+    vertex.to_vertex_ai(
+        model=FakeGNNModel("uuid-dedicated"),
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-model-dedicated",
+        location="us-central1",
+        use_dedicated_endpoint=True,
+    )
+    self.mock_endpoint_create.assert_called_once_with(
+        display_name="gnn-model-dedicated",
+        sync=True,
+        dedicated_endpoint_enabled=True,
+    )
+
+  def test_redeploy_to_dedicated_endpoint_as_shared_raises(self):
+    vertex.to_vertex_ai(
+        model=FakeGNNModel("uuid-dedicated"),
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-model-dedicated",
+        location="us-central1",
+        use_dedicated_endpoint=True,
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        "dedicated_endpoint_enabled=True, but use_dedicated_endpoint=False",
+    ):
+      vertex.to_vertex_ai(
+          model=FakeGNNModel("uuid-retrained"),
+          model_dir_on_gcs="gs://test-bucket/dir1",
+          display_name="gnn-model-dedicated",
+          location="us-central1",
+      )
+    # The mismatch is raised before the retrained model is saved or uploaded.
+    self.mock_tf_saved_model_save.assert_called_once()
+    self.mock_model_upload.assert_called_once()
+    self.mock_endpoint_create.assert_called_once()
+    self.assertLen(self.gcp.deploy_calls, 1)
+
+  def test_redeploy_to_shared_endpoint_as_dedicated_raises(self):
+    model, _ = self._deploy_baseline()
+    with self.assertRaisesRegex(
+        ValueError,
+        "dedicated_endpoint_enabled=False, but use_dedicated_endpoint=True",
+    ):
+      vertex.to_vertex_ai(
+          model=model,
+          model_dir_on_gcs="gs://test-bucket/dir1",
+          display_name="gnn-model-v1",
+          location="us-central1",
+          machine_type="n2-standard-4",
+          use_dedicated_endpoint=True,
+      )
+    self.mock_endpoint_create.assert_not_called()
+    self.assertLen(self.gcp.deploy_calls, 1)
+
+  def test_endpoint_created_during_upload_is_reused(self):
+    concurrent_endpoint = None
+
+    def upload_with_concurrent_endpoint(**kwargs):
+      nonlocal concurrent_endpoint
+      concurrent_endpoint = self.gcp.endpoint_create(
+          display_name="gnn-model-concurrent",
+      )
+      return self.gcp.model_upload(**kwargs)
+
+    self.mock_model_upload.side_effect = upload_with_concurrent_endpoint
+    endpoint = vertex.to_vertex_ai(
+        model=FakeGNNModel("uuid-concurrent"),
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-model-concurrent",
+        location="us-central1",
+    )
+    self.assertIsNotNone(concurrent_endpoint)
+    self.assertEqual(endpoint.resource_name, concurrent_endpoint.resource_name)
+    self.mock_endpoint_create.assert_not_called()
+    self.assertEqual(
+        self.gcp.deploy_calls[-1]["endpoint"], concurrent_endpoint.resource_name
+    )
+
+  def test_endpoint_deleted_during_upload_is_recreated(self):
+    model, ep0 = self._deploy_baseline()
+    model.metadata.uuid = "uuid-2"
+
+    def upload_while_endpoint_deleted(**kwargs):
+      del self.gcp.endpoints_by_id[(ep0.location, ep0.name)]
+      return self.gcp.model_upload(**kwargs)
+
+    self.mock_model_upload.side_effect = upload_while_endpoint_deleted
+    endpoint = vertex.to_vertex_ai(
+        model=model,
+        model_dir_on_gcs="gs://test-bucket/dir1",
+        display_name="gnn-model-v1",
+        location="us-central1",
+        machine_type="n2-standard-4",
+    )
+    self.mock_endpoint_create.assert_called_once()
+    self.assertNotEqual(endpoint.resource_name, ep0.resource_name)
+    self.assertEqual(
+        self.gcp.deploy_calls[-1]["endpoint"], endpoint.resource_name
+    )
 
   def test_create_batched_serving_model(self):
     """Verifies _create_batched_serving_model predicts on each instance."""
