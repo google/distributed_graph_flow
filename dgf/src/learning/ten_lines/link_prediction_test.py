@@ -14,6 +14,7 @@
 
 """Tests for edge prediction."""
 
+import copy
 import dataclasses
 import os
 import tempfile
@@ -23,15 +24,19 @@ from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
+from dgf.src.data import padding as padding_data_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import tf as tf_io
 from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.ten_lines import common as common_lib
 from dgf.src.learning.ten_lines import evaluation
+from dgf.src.learning.ten_lines import inference
+from dgf.src.learning.ten_lines import link_prediction_dataset
 from dgf.src.learning.ten_lines import link_prediction_model
 from dgf.src.learning.ten_lines import link_prediction_train
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
+from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import normalize_text_test_util
 from dgf.src.util import filesystem as fs
 from dgf.src.util import test_util
@@ -663,40 +668,62 @@ class LinkPredictionToyTest(parameterized.TestCase):
     self.assertEqual(num_batches, 4)
 
   def test_predict_batch_insufficient_padding(self):
-    """Tests that predict_batch handles InsufficientPaddingError by splitting."""
+    """Tests that predict_batch splits batches on insufficient padding."""
+    data = self.model.data()
+    schema = data.schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=data.source_sampling_plan,
+        schema=schema,
+        batch_size=2,
+    )
+    samples = []
+    for _ in range(16):
+      samples.extend(sampler.sample(np.array([0, 1], dtype=np.int64)))
 
-    original_graph_merger = link_prediction_model.merge_lib.GraphMerger
-    call_count = 0
-
-    def mock_graph_merger(*args, **kwargs):
-      real_graph_merger = original_graph_merger(*args, **kwargs)
-
-      def graph_merger_wrapper(*call_args, **call_kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-          raise link_prediction_model.merge_lib.InsufficientPaddingError(
-              "Simulated insufficient padding"
-          )
-        return real_graph_merger(*call_args, **call_kwargs)
-
-      return graph_merger_wrapper
-
-    with unittest.mock.patch.object(
-        link_prediction_model.merge_lib,
-        "GraphMerger",
-        side_effect=mock_graph_merger,
-    ):
-      probs = self.model.predict(
-          self.graph,
-          source_node_idxs=[0, 1],
-          target_node_idxs=[0, 1],
-          all_combinations=False,
-          verbose=0,
+    tight_node_sets = {}
+    for nodeset_name in schema.node_sets:
+      max_num_nodes = max(
+          (sample.node_sets[nodeset_name].num_nodes or 0) for sample in samples
+      )
+      tight_node_sets[nodeset_name] = padding_data_lib.NodeSetPadding(
+          num_nodes=max_num_nodes + 1
+      )
+    tight_edge_sets = {}
+    for edgeset_name in schema.edge_sets:
+      max_num_edges = max(
+          sample.edge_sets[edgeset_name].num_edges() for sample in samples
+      )
+      tight_edge_sets[edgeset_name] = padding_data_lib.EdgeSetPadding(
+          num_edges=max_num_edges + 1
       )
 
-      self.assertEqual(probs.shape, (2,))
-      self.assertGreater(call_count, 1)
+    tight_padding = padding_data_lib.Padding(
+        node_sets=tight_node_sets, edge_sets=tight_edge_sets
+    )
+    # Confirm that the tight padding genuinely overflows a 2-seed batch.
+    tight_sampler = sampler.with_padding(tight_padding)
+    with self.assertRaises(ValueError):
+      list(
+          tight_sampler.sample_merged_sub_batches(
+              np.array([0, 1], dtype=np.int64),
+              skip_overflow_padding_error=False,
+              split_overflow_padding_error=False,
+          )
+      )
+
+    tight_model = link_prediction_model.LinkPredictionModel(
+        dataclasses.replace(data, positive_source_padding=tight_padding)
+    )
+    probs = tight_model.predict(
+        self.graph,
+        source_node_idxs=[0, 1],
+        target_node_idxs=[0, 1],
+        all_combinations=False,
+        verbose=0,
+    )
+    self.assertEqual(probs.shape, (2,))
+    self.assertTrue(np.all(np.isfinite(probs)))
 
   def test_predict_embedding(self):
     emb_src = self.model.predict_embedding(
@@ -1366,6 +1393,17 @@ class LinkPredictionRealLookingTemporal(parameterized.TestCase):
 
     cls.model = train_model()
 
+  def test_uses_last_temporal_strategy(self):
+    for plan in (
+        self.model.data().source_sampling_plan,
+        self.model.data().target_sampling_plan,
+    ):
+      self.assertNotEmpty(plan.root.children)
+      for edge in plan.root.children:
+        self.assertEqual(
+            edge.temporal_strategy, sampling_config_lib.TemporalStrategy.LAST
+        )
+
   def test_evaluate(self):
     evaluation = self.model.evaluate(self.graph)
     logging.info("evaluation:\n%s", evaluation)
@@ -1539,31 +1577,44 @@ class SeedTimestampKwargsTest(absltest.TestCase):
     normalizer = unittest.mock.MagicMock()
     normalizer.accepted_kwargs = set()
 
-    kwargs = link_prediction_model._seed_timestamp_kwargs(
-        normalizer,
+    inference.normalize_merged_graph(
         sample,
         merge_offsets,
-        schema,
+        schema=schema,
+        normalizer=normalizer,
+        target_nodeset="A",
         seed_timestamps=None,
     )
-    self.assertEqual(kwargs, {})
+    normalizer.normalize_numpy.assert_called_once_with(sample)
 
   def test_seed_timestamp_kwargs_missing_timestamps_raises(self):
-    sample, merge_offsets, schema = self._make_sample_and_schema()
-    normalizer = unittest.mock.MagicMock()
-    normalizer.accepted_kwargs = {"seed_timestamps"}
-
-    with self.assertRaisesRegex(
-        ValueError,
-        "The normalizer requires `seed_timestamps`, but none were provided",
+    graph, schema = gen_toy_graph(
+        num_nodes_a=10, num_nodes_b=10, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    live = model._get_live()
+    with unittest.mock.patch.object(
+        type(live.source_normalizer),
+        "accepted_kwargs",
+        new_callable=unittest.mock.PropertyMock,
+        return_value=frozenset({"seed_timestamps"}),
     ):
-      link_prediction_model._seed_timestamp_kwargs(
-          normalizer,
-          sample,
-          merge_offsets,
-          schema,
-          seed_timestamps=None,
-      )
+      with self.assertRaisesRegex(
+          ValueError,
+          "The normalizer requires seed_timestamps, but none were provided",
+      ):
+        model.predict(graph, [0, 1], [0, 1], verbose=0)
+      with self.assertRaisesRegex(
+          ValueError,
+          "The normalizer requires seed_timestamps, but none were provided",
+      ):
+        model.predict_embedding(graph, [0, 1], encoder="source", verbose=0)
 
   def test_seed_timestamp_kwargs_expands_timestamps(self):
     sample, merge_offsets, schema = self._make_sample_and_schema()
@@ -1571,13 +1622,15 @@ class SeedTimestampKwargsTest(absltest.TestCase):
     normalizer.accepted_kwargs = {"seed_timestamps"}
     seed_timestamps = np.array([100, 200], dtype=np.int64)
 
-    kwargs = link_prediction_model._seed_timestamp_kwargs(
-        normalizer,
+    inference.normalize_merged_graph(
         sample,
         merge_offsets,
-        schema,
+        schema=schema,
+        normalizer=normalizer,
+        target_nodeset="A",
         seed_timestamps=seed_timestamps,
     )
+    _, kwargs = normalizer.normalize_numpy.call_args
     self.assertEqual(set(kwargs.keys()), {"seed_timestamps"})
     expanded = kwargs["seed_timestamps"]
     np.testing.assert_array_equal(expanded["A"], np.array([100, 100, 200]))
@@ -1865,6 +1918,413 @@ class ComputeTrainAndValidEdgeIdxsTest(parameterized.TestCase):
       self.assertIsNone(valid_idxs)
     else:
       test_util.assert_are_equal(self, valid_idxs, expected_valid)
+
+
+class LinkPredictionBatchedInferenceTest(absltest.TestCase):
+
+  def test_normalizer_configs_equal(self):
+    norm_a = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "A": normalize_lib.NodeSetNormalizerConfig(
+                normalizers=[
+                    normalize_lib.SoftQuantileNormalizer(
+                        input_feature="f1",
+                        output_feature_name="f1",
+                        output_shape=(1,),
+                        quantiles=np.array([0.0, 1.0, 2.0], dtype=np.float32),
+                    )
+                ]
+            )
+        },
+        edgesets={},
+    )
+    norm_b = copy.deepcopy(norm_a)
+    norm_c = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "A": normalize_lib.NodeSetNormalizerConfig(
+                normalizers=[
+                    normalize_lib.SoftQuantileNormalizer(
+                        input_feature="f1",
+                        output_feature_name="f1",
+                        output_shape=(1,),
+                        quantiles=np.array([0.0, 1.0, 3.0], dtype=np.float32),
+                    )
+                ]
+            )
+        },
+        edgesets={},
+    )
+    self.assertTrue(normalize_lib.normalizer_configs_equal(norm_a, norm_a))
+    self.assertTrue(normalize_lib.normalizer_configs_equal(norm_a, norm_b))
+    self.assertFalse(normalize_lib.normalizer_configs_equal(norm_a, norm_c))
+
+  def test_pad_embeddings_and_call_embeddings_to_logits(self):
+    src_emb = jnp.array([[1.0, 2.0], [0.5, -1.0]], dtype=jnp.float32)
+    trg_emb = jnp.array([[3.0, -1.0], [2.0, 2.0]], dtype=jnp.float32)
+    padded = link_prediction_model._pad_embeddings(src_emb, padded_size=4)
+    self.assertEqual(padded.shape, (4, 2))
+    np.testing.assert_allclose(np.asarray(padded[2:]), np.zeros((2, 2)))
+
+    graph, schema = gen_toy_graph(
+        num_nodes_a=10, num_nodes_b=10, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    live = model._get_live()
+    logits = np.asarray(live.apply_embeddings_to_logits(src_emb, trg_emb))
+    np.testing.assert_allclose(
+        logits, np.array([1.0, -1.0], dtype=np.float32), atol=1e-6
+    )
+
+  def test_should_cache_normalized_features(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    batch_size = model.data().hparams.batch_size
+    self.assertFalse(
+        model._should_cache_normalized_features(
+            graph, batch_size, padded_nodes_per_batch=100
+        )
+    )
+    self.assertFalse(
+        model._should_cache_normalized_features(
+            graph, batch_size + 1, padded_nodes_per_batch=2
+        )
+    )
+    self.assertTrue(
+        model._should_cache_normalized_features(
+            graph, batch_size * 4, padded_nodes_per_batch=20
+        )
+    )
+
+    empty_node_graph = dataclasses.replace(
+        graph,
+        node_sets={
+            **graph.node_sets,
+            "A": in_memory_graph_lib.InMemoryNodeSet(num_nodes=0, features={}),
+        },
+    )
+    self.assertFalse(
+        model._should_cache_normalized_features(
+            empty_node_graph, batch_size * 4, padded_nodes_per_batch=20
+        )
+    )
+
+    ts_graph, ts_schema = gen_toy_graph(
+        num_nodes_a=20,
+        num_nodes_b=20,
+        num_categorical_values=3,
+        has_timestamp_feature=True,
+    )
+    ts_model = link_prediction_train.train_link_model(
+        graph=ts_graph,
+        schema=ts_schema,
+        target_edgeset="A_to_B",
+        time_aware=True,
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    self.assertFalse(
+        ts_model._should_cache_normalized_features(
+            ts_graph, batch_size * 10, padded_nodes_per_batch=50
+        )
+    )
+
+  def test_cached_uncached_and_overflow_split_inference_match(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=16, num_nodes_b=16, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        num_train_steps=10,
+        valid_every_n_steps=5,
+        batch_size=4,
+        sampling_width=1,
+        num_sampling_hops=0,
+        num_layers=0,
+        node_embedding_dim=8,
+        verbose=0,
+    )
+    sources = [0, 1, 2, 3, 4, 5]
+    targets = [0, 1, 2, 3, 4, 5]
+
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=True
+    ):
+      cached_probs = model.predict(graph, sources, targets, verbose=0)
+      cached_src_emb = model.predict_embedding(
+          graph, sources, encoder="source", verbose=0
+      )
+      cached_trg_emb = model.predict_embedding(
+          graph, targets, encoder="target", verbose=0
+      )
+      cached_eval = model.evaluate(
+          graph, num_eval_steps=8, random_seed=123, verbose=0
+      )
+
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=False
+    ):
+      uncached_probs = model.predict(graph, sources, targets, verbose=0)
+      uncached_src_emb = model.predict_embedding(
+          graph, sources, encoder="source", verbose=0
+      )
+      uncached_trg_emb = model.predict_embedding(
+          graph, targets, encoder="target", verbose=0
+      )
+      uncached_eval = model.evaluate(
+          graph, num_eval_steps=8, random_seed=123, verbose=0
+      )
+
+    np.testing.assert_allclose(cached_probs, uncached_probs, atol=1e-5)
+    np.testing.assert_allclose(cached_src_emb, uncached_src_emb, atol=1e-5)
+    np.testing.assert_allclose(cached_trg_emb, uncached_trg_emb, atol=1e-5)
+    self.assertEqual(cached_eval.num_examples, uncached_eval.num_examples)
+
+    # Tighten padding to 2 nodes so batch_size=4 splits into sub-chunks.
+    tight_src_padding = padding_data_lib.Padding(
+        node_sets={
+            "A": padding_data_lib.NodeSetPadding(num_nodes=2),
+            "B": padding_data_lib.NodeSetPadding(num_nodes=1),
+        },
+        edge_sets={"A_to_B": padding_data_lib.EdgeSetPadding(num_edges=1)},
+    )
+    split_model = link_prediction_model.LinkPredictionModel(
+        dataclasses.replace(
+            model.data(),
+            positive_source_padding=tight_src_padding,
+        )
+    )
+    split_live = split_model._get_live()
+    with unittest.mock.patch.object(
+        split_live,
+        "apply_embeddings_to_logits",
+        wraps=split_live.apply_embeddings_to_logits,
+    ) as mock_embeddings_to_logits:
+      split_probs = split_model.predict(graph, sources, targets, verbose=0)
+    self.assertGreaterEqual(mock_embeddings_to_logits.call_count, 1)
+    split_src_emb = split_model.predict_embedding(
+        graph, sources, encoder="source", verbose=0
+    )
+    np.testing.assert_allclose(split_probs, cached_probs, atol=1e-5)
+    np.testing.assert_allclose(split_src_emb, cached_src_emb, atol=1e-5)
+
+  def test_temporal_edge_only_caching_parity_and_edge_normalizer_guard(self):
+    num_nodes = 12
+    src = np.arange(num_nodes, dtype=np.int64)
+    dst = (src + 1) % num_nodes
+    edge_ts = np.arange(100, 100 + num_nodes * 10, 10, dtype=np.int64)
+    raw_edge_ids = np.array([f"e{i}" for i in range(num_nodes)], dtype="S4")
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "A": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            ),
+            "B": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "A_to_B": schema_lib.EdgeSchema(
+                source="A",
+                target="B",
+                features={
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        is_creation_time=True,
+                    ),
+                    "raw_id": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES,
+                        semantic=schema_lib.FeatureSemantic.TEXT,
+                    ),
+                },
+            )
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "A": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={"f": np.arange(num_nodes, dtype=np.float32)},
+            ),
+            "B": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={"f": np.arange(num_nodes, dtype=np.float32) * 0.5},
+            ),
+        },
+        edge_sets={
+            "A_to_B": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.stack([src, dst], axis=0),
+                features={"ts": edge_ts, "raw_id": raw_edge_ids},
+            )
+        },
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        time_aware=True,
+        num_train_steps=4,
+        valid_every_n_steps=2,
+        batch_size=4,
+        num_negative_nodes=2,
+        num_sampling_hops=1,
+        num_layers=1,
+        sampling_width=4,
+        node_embedding_dim=8,
+        verbose=0,
+    )
+    self.assertTrue(
+        model._should_cache_normalized_features(
+            graph, num_examples=40, padded_nodes_per_batch=10
+        )
+    )
+
+    sources = [0, 1, 2, 3, 4, 5]
+    targets = [1, 2, 3, 4, 5, 6]
+    query_ts = np.array([150, 150, 180, 180, 220, 220], dtype=np.int64)
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=True
+    ):
+      cached_probs = model.predict(
+          graph, sources, targets, edge_timestamps=query_ts, verbose=0
+      )
+      cached_src_emb = model.predict_embedding(
+          graph, sources, encoder="source", node_timestamps=query_ts, verbose=0
+      )
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=False
+    ):
+      uncached_probs = model.predict(
+          graph, sources, targets, edge_timestamps=query_ts, verbose=0
+      )
+      uncached_src_emb = model.predict_embedding(
+          graph, sources, encoder="source", node_timestamps=query_ts, verbose=0
+      )
+    np.testing.assert_allclose(cached_probs, uncached_probs, atol=1e-5)
+    np.testing.assert_allclose(cached_src_emb, uncached_src_emb, atol=1e-5)
+
+    # Caching must be disabled if a temporal model has normalized edge features.
+    edge_norm_config = copy.deepcopy(model.data().source_normalizer_config)
+    edge_norm_config.edgesets["A_to_B"].normalizers.append(
+        normalize_lib.IdentityNormalizer(
+            input_feature="ts",
+            input_schema=schema.edge_sets["A_to_B"].features["ts"],
+        )
+    )
+    edge_feat_model = link_prediction_model.LinkPredictionModel(
+        dataclasses.replace(
+            model.data(),
+            source_normalizer_config=edge_norm_config,
+        )
+    )
+    self.assertFalse(
+        edge_feat_model._should_cache_normalized_features(
+            graph, num_examples=40, padded_nodes_per_batch=10
+        )
+    )
+
+  def test_predict_and_predict_embedding_empty_inputs(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    empty_pairs = model.predict(graph, [], [], verbose=0)
+    self.assertEqual(empty_pairs.shape, (0,))
+
+    with unittest.mock.patch.object(
+        model,
+        "_prepare_inference_samplers",
+        side_effect=AssertionError("Should not build samplers on empty input"),
+    ):
+      empty_grid = model.predict(
+          graph, [], [0, 1], all_combinations=True, verbose=0
+      )
+    self.assertEqual(empty_grid.shape, (0, 2))
+
+    with self.assertRaisesRegex(ValueError, "must both be empty"):
+      model.predict(graph, [], [0], all_combinations=False, verbose=0)
+    with self.assertRaisesRegex(ValueError, "must both be empty"):
+      model.predict(graph, [0, 1], [], all_combinations=False, verbose=0)
+
+    empty_emb = model.predict_embedding(graph, [], encoder="source", verbose=0)
+    self.assertEqual(
+        empty_emb.shape, (0, model.data().hparams.node_embedding_dim)
+    )
+
+  def test_temporal_inference_without_target_edgeset_message_passing(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=25,
+        num_nodes_b=25,
+        num_categorical_values=3,
+        has_timestamp_feature=True,
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        time_aware=True,
+        message_passing_on_target_edgeset=False,
+        num_train_steps=4,
+        valid_every_n_steps=2,
+        batch_size=2,
+        num_negative_nodes=2,
+        num_sampling_hops=1,
+        num_layers=1,
+        sampling_width=3,
+        node_embedding_dim=8,
+        verbose=0,
+    )
+    ts = np.array([10_000, 10_000], dtype=np.int64)
+    probs = model.predict(
+        graph,
+        source_node_idxs=[0, 1],
+        target_node_idxs=[2, 3],
+        edge_timestamps=ts,
+        verbose=0,
+    )
+    self.assertEqual(probs.shape, (2,))
+    self.assertTrue(np.all(np.isfinite(probs)))
+    src_emb = model.predict_embedding(
+        graph,
+        node_idxs=[0, 1],
+        encoder="source",
+        node_timestamps=ts,
+        verbose=0,
+    )
+    self.assertEqual(src_emb.shape, (2, 8))
+    self.assertTrue(np.all(np.isfinite(src_emb)))
 
 
 if __name__ == "__main__":

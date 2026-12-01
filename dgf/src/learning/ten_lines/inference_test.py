@@ -23,6 +23,7 @@ from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.util import gen_test_graph
+import jax.numpy as jnp
 import numpy as np
 
 
@@ -437,6 +438,101 @@ class InferenceTest(absltest.TestCase):
     np.testing.assert_array_equal(batch.batch_seed_node_idxs, np.array([0]))
     np.testing.assert_array_equal(batch.merged_seed_node_idxs, np.array([0]))
     self.assertEqual(batch.jax_batch[0].node_sets["n"].num_nodes, 8)
+
+  def test_pad_seed_offsets(self):
+    padded = inference.pad_seed_offsets(
+        np.array([2, 5], dtype=np.int32), padded_size=4
+    )
+    self.assertEqual(padded.dtype, jnp.int32)
+    np.testing.assert_array_equal(np.asarray(padded), np.array([2, 5, 0, 0]))
+    exact = inference.pad_seed_offsets(
+        np.array([1, 3], dtype=np.int32), padded_size=2
+    )
+    np.testing.assert_array_equal(np.asarray(exact), np.array([1, 3]))
+
+  def test_should_cache_normalized_features_num_cached_graphs(self):
+    graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+    normalizer = _RecordingNormalizer(accepted_kwargs=set())
+    # 4 graph nodes, batch_size=2, padded_nodes_per_batch=2, num_examples=4 ->
+    # num_sampled_nodes = 4 * 2 / 2 = 4.
+    self.assertTrue(
+        inference.should_cache_normalized_features(
+            graph,
+            schema,
+            normalizers=(normalizer,),  # pyrefly: ignore[bad-argument-type]
+            normalized_schemas=(schema,),
+            padded_nodes_per_batch=2,
+            batch_size=2,
+            num_examples=4,
+            temporal_sampling=False,
+            num_cached_graphs=1,
+            allow_temporal_edge_only=False,
+        )
+    )
+    self.assertFalse(
+        inference.should_cache_normalized_features(
+            graph,
+            schema,
+            normalizers=(normalizer,),  # pyrefly: ignore[bad-argument-type]
+            normalized_schemas=(schema,),
+            padded_nodes_per_batch=2,
+            batch_size=2,
+            num_examples=4,
+            temporal_sampling=False,
+            num_cached_graphs=2,
+            allow_temporal_edge_only=False,
+        )
+    )
+
+  def test_collect_arrays_on_host_flushes_in_chunks(self):
+    empty = inference.collect_arrays_on_host([], empty_shape=(0, 3))
+    self.assertEqual(empty.shape, (0, 3))
+    self.assertEqual(empty.dtype, np.float32)
+
+    batches = [
+        jnp.array([[1.0, 2.0]], dtype=jnp.float32),
+        jnp.array([[3.0, 4.0]], dtype=jnp.float32),
+        jnp.array([[5.0, 6.0]], dtype=jnp.float32),
+    ]
+    result = inference.collect_arrays_on_host(
+        batches, empty_shape=(0, 2), flush_every_n_batches=2
+    )
+    self.assertIsInstance(result, np.ndarray)
+    np.testing.assert_allclose(
+        result,
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32),
+    )
+
+  def test_generate_normalized_batches_explicit_seed_timestamps_and_padding(
+      self,
+  ):
+    graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+    sampling_plan = _make_sampling_plan("n", schema)
+    normalizer = _RecordingNormalizer(accepted_kwargs={"seed_timestamps"})
+    padding = _make_padding({"n": 16}, {"e": 16})
+    seed_idxs = np.array([0, 1, 2], dtype=np.int32)
+    seed_timestamps = np.array([10, 20, 30], dtype=np.int64)
+    batches = list(
+        inference.generate_normalized_batches(
+            graph,
+            seed_idxs,
+            schema=schema,
+            sampling_plan=sampling_plan,
+            padding=padding,
+            normalizer=normalizer,  # pyrefly: ignore[bad-argument-type]
+            target_nodeset="n",
+            batch_size=2,
+            random_seed=None,
+            verbose=0,
+            seed_timestamps=seed_timestamps,
+            padded_seed_count=2,
+        )
+    )
+    self.assertLen(batches, 2)
+    self.assertEqual(batches[0].jax_batch[1].shape, (2,))
+    self.assertEqual(batches[1].jax_batch[1].shape, (2,))
+    self.assertLen(batches[1].merged_seed_node_idxs, 1)
+    self.assertLen(normalizer.received_kwargs_list, 2)
 
 
 if __name__ == "__main__":
