@@ -46,12 +46,14 @@ import dataclasses_json
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
+from dgf.src.learning.jax.layers import message_passing_ops
 from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.jax.layers import timeseries_cnn
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
 from dgf.src.transform import homogenize as homogenize_lib
 from dgf.src.util import log
 import flax.linen as nn
+import jax
 import jax.numpy as jnp
 
 JaxBaseConfig = common.JaxBaseConfig
@@ -81,9 +83,12 @@ class EmbedFeatureGroupsConfig:
   Attributes:
     categorical_feature_embedding_dim: The dimension of the embedding for
       categorical features.
+    normalize_embeddings: Whether to apply LayerNorm to concatenated static
+      EMBEDDING features when their total dimension is greater than 1.
   """
 
   categorical_feature_embedding_dim: int = 64
+  normalize_embeddings: bool = False
 
   def make(
       self, schema: schema_lib.FeatureSetSchema, name: str | None = None
@@ -317,6 +322,8 @@ class EmbedFeatureGroups(nn.Module):
 
     # 1. Process static features
     static_embedding_list = []
+    dense_embedding_list = []
+    categorical_embedding_list = []
     for feature_name in sorted(self.schema.keys()):
       feature_schema = self.schema[feature_name]
       if (
@@ -339,6 +346,7 @@ class EmbedFeatureGroups(nn.Module):
               f" ndim 1 or 2, but got {raw_value.ndim}."
           )
         static_embedding_list.append(raw_value)
+        dense_embedding_list.append(raw_value)
       elif feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL:
         if feature_schema.num_categorical_values is None:
           raise ValueError(
@@ -360,7 +368,9 @@ class EmbedFeatureGroups(nn.Module):
             features=self.config.categorical_feature_embedding_dim,
             name=f"embed_{feature_name}",
         )
-        static_embedding_list.append(embedding(raw_value))
+        embedded_categorical = embedding(raw_value)
+        static_embedding_list.append(embedded_categorical)
+        categorical_embedding_list.append(embedded_categorical)
       else:
         log.warning(
             f"Feature {feature_name!r} with semantic"
@@ -368,7 +378,22 @@ class EmbedFeatureGroups(nn.Module):
             " embedding and will be ignored."
         )
 
-    if static_embedding_list:
+    if self.config.normalize_embeddings and dense_embedding_list:
+      if len(dense_embedding_list) == 1:
+        dense_embeddings = dense_embedding_list[0]
+      else:
+        dense_embeddings = jnp.concatenate(dense_embedding_list, axis=1)
+      if dense_embeddings.shape[1] > 1:
+        dense_embeddings = nn.LayerNorm(name="embedding_layer_norm")(
+            dense_embeddings
+        )
+      if categorical_embedding_list:
+        outputs["embedding"] = jnp.concatenate(
+            [dense_embeddings, *categorical_embedding_list], axis=1
+        )
+      else:
+        outputs["embedding"] = dense_embeddings
+    elif static_embedding_list:
       outputs["embedding"] = jnp.concatenate(static_embedding_list, axis=1)
 
     # 2. Process timeseries features per sequence group
@@ -508,12 +533,15 @@ class EmbedFeatureSetConfig:
       for each group. Each group gets its own instance of this encoder, i.e.
       groups share the configuration but not the weights. Defaults to a
       `timeseries_cnn.TimeseriesCNNEncoderConfig(out_dim=64)`.
+    normalize_embeddings: Whether to apply LayerNorm to concatenated static
+      EMBEDDING features when their total dimension is greater than 1.
   """
 
   categorical_feature_embedding_dim: int = 64
   timeseries_encoder: TimeseriesEncoderConfig = layer_registry.field(
       default_factory=_default_timeseries_encoder
   )
+  normalize_embeddings: bool = False
 
   def make(
       self, schema: schema_lib.FeatureSetSchema, name: str | None = None
@@ -524,7 +552,8 @@ class EmbedFeatureSetConfig:
       self, schema: schema_lib.FeatureSetSchema
   ) -> schema_lib.FeatureSchema | None:
     groups_config = EmbedFeatureGroupsConfig(
-        categorical_feature_embedding_dim=self.categorical_feature_embedding_dim
+        categorical_feature_embedding_dim=self.categorical_feature_embedding_dim,
+        normalize_embeddings=self.normalize_embeddings,
     )
     groups_schema = groups_config.output_schema(schema)
 
@@ -627,7 +656,8 @@ class EmbedFeatureSet(nn.Module):
       training: bool,
   ) -> jnp.ndarray | None:
     groups_config = EmbedFeatureGroupsConfig(
-        categorical_feature_embedding_dim=self.config.categorical_feature_embedding_dim
+        categorical_feature_embedding_dim=self.config.categorical_feature_embedding_dim,
+        normalize_embeddings=self.config.normalize_embeddings,
     )
     groups_embedder = groups_config.make(schema=self.schema)
     groups_outputs = groups_embedder(features, training=training)
@@ -667,6 +697,46 @@ class EmbedFeatureSet(nn.Module):
     return jnp.concatenate(embeddings_to_concat, axis=-1)
 
 
+def _num_degree_features(
+    schema: schema_lib.GraphSchema, nodeset_name: str
+) -> int:
+  """Returns the number of incident degree features for a nodeset."""
+  count = 0
+  for edgeset_schema in schema.edge_sets.values():
+    if edgeset_schema.source == nodeset_name:
+      count += 1
+    if edgeset_schema.target == nodeset_name:
+      count += 1
+  return count
+
+
+def _node_log_degrees(
+    graph: jax_in_memory_graph.JaxInMemoryGraph,
+    schema: schema_lib.GraphSchema,
+    nodeset_name: str,
+    num_nodes: int,
+) -> jax.Array | None:
+  """Computes per-incident-edgeset log1p out-degree and in-degree features."""
+  degree_dtype = jnp.dtype(jnp.float32)
+  log_degrees = []
+  for edgeset_name, edgeset_schema in schema.edge_sets.items():
+    if edgeset_schema.source == nodeset_name:
+      out_degrees = message_passing_ops.node_degrees(
+          graph.edge_sets[edgeset_name].adjacency[0], num_nodes, degree_dtype
+      )
+      log_degrees.append(jnp.log1p(out_degrees))
+    if edgeset_schema.target == nodeset_name:
+      in_degrees = message_passing_ops.node_degrees(
+          graph.edge_sets[edgeset_name].adjacency[1], num_nodes, degree_dtype
+      )
+      log_degrees.append(jnp.log1p(in_degrees))
+  if not log_degrees:
+    return None
+  if len(log_degrees) == 1:
+    return log_degrees[0]
+  return jnp.concatenate(log_degrees, axis=-1)
+
+
 @layer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass
@@ -675,11 +745,14 @@ class EmbedGraphConfig(common.ArchitectureProvider):
 
   Attributes:
     feature_embedder: The configuration for the feature embedder layer.
+    include_node_degrees: Whether to append per-incident-edgeset log1p
+      out-degree and in-degree features to each node set embedding.
   """
 
   feature_embedder: EmbedFeatureSetConfig = dataclasses.field(
       default_factory=EmbedFeatureSetConfig
   )
+  include_node_degrees: bool = False
 
   def make(
       self, schema: schema_lib.GraphSchema, name: str | None = None
@@ -687,29 +760,42 @@ class EmbedGraphConfig(common.ArchitectureProvider):
     return EmbedGraph(config=self, schema=schema, name=name)
 
   def architecture(self) -> str:
-    return f"EmbedGraph(cat-embedding={self.feature_embedder.categorical_feature_embedding_dim})"
+    parts = [
+        f"cat-embedding={self.feature_embedder.categorical_feature_embedding_dim}"
+    ]
+    if self.feature_embedder.normalize_embeddings:
+      parts.append("normalize-embeddings=True")
+    if self.include_node_degrees:
+      parts.append("node-degrees=True")
+    return f"EmbedGraph({', '.join(parts)})"
 
   def output_schema(
       self, schema: schema_lib.GraphSchema
   ) -> schema_lib.GraphSchema:
+    node_sets = {}
+    for nodeset_name, nodeset_schema in schema.node_sets.items():
+      feature_schema = self.feature_embedder.output_schema(
+          nodeset_schema.features
+      )
+      feature_dim = (
+          feature_schema.static_size() if feature_schema is not None else 0
+      )
+      degree_dim = (
+          _num_degree_features(schema, nodeset_name)
+          if self.include_node_degrees
+          else 0
+      )
+      node_sets[nodeset_name] = schema_lib.NodeSchema(
+          features={
+              "embedding": schema_lib.FeatureSchema(
+                  format=schema_lib.FeatureFormat.FLOAT_32,
+                  semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                  shape=(max(feature_dim + degree_dim, 1),),
+              )
+          }
+      )
     return schema_lib.GraphSchema(
-        node_sets={
-            nodeset_name: schema_lib.NodeSchema(
-                features={
-                    "embedding": (
-                        self.feature_embedder.output_schema(
-                            nodeset_schema.features
-                        )
-                        or schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(1,),
-                        )
-                    )
-                }
-            )
-            for nodeset_name, nodeset_schema in schema.node_sets.items()
-        },
+        node_sets=node_sets,
         edge_sets=schema.edge_sets,
     )
 
@@ -744,8 +830,22 @@ class EmbedGraph(nn.Module):
           graph.node_sets[nodeset_name].features, training=training
       )
       num_nodes = graph.node_sets[nodeset_name].num_nodes
+      if num_nodes is None:
+        raise ValueError(
+            f"Nodeset {nodeset_name!r} has num_nodes=None; set num_nodes before"
+            " calling EmbedGraph."
+        )
+      if self.config.include_node_degrees:
+        log_degrees = _node_log_degrees(
+            graph, self.schema, nodeset_name, num_nodes
+        )
+        if log_degrees is not None:
+          if embedding is None:
+            embedding = log_degrees
+          else:
+            embedding = jnp.concatenate([embedding, log_degrees], axis=-1)
       if embedding is None:
-        # Empty feature set
+        # Empty feature set and no incident degree features.
         embedding = jnp.ones((num_nodes, 1), dtype=jnp.float32)
       new_nodesets[nodeset_name] = jax_in_memory_graph.JaxInMemoryNodeSet(
           num_nodes=num_nodes,

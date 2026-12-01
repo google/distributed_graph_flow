@@ -16,6 +16,7 @@
 
 import copy
 import dataclasses
+import json
 import os
 import tempfile
 import unittest
@@ -2373,6 +2374,402 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
           graph=graph_clean, check_graph=False, **train_kwargs
       )
       mock_validate.assert_not_called()
+
+
+class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
+
+  def test_auto_schedule_and_dropout_helpers(self):
+    self.assertEqual(
+        node_prediction_lib._select_node_num_train_steps(None, 128), 20_000
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_num_train_steps(1_000, 64), 2_000
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_num_train_steps(10_000, 64), 9_360
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_num_train_steps(100_000, 64), 20_000
+    )
+
+    self.assertEqual(
+        node_prediction_lib._select_node_valid_every_n_steps(1_000, 64, 2_000),
+        50,
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_valid_every_n_steps(10_000, 64, 9_360),
+        300,
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_valid_every_n_steps(
+            100_000, 64, 20_000
+        ),
+        500,
+    )
+    self.assertEqual(
+        node_prediction_lib._select_node_valid_every_n_steps(10_000, 64, 20),
+        5,
+    )
+
+    self.assertAlmostEqual(
+        node_prediction_lib._select_node_dropout(5_000, has_edges=False), 0.1
+    )
+    self.assertAlmostEqual(
+        node_prediction_lib._select_node_dropout(5_000, has_edges=True), 0.25
+    )
+    self.assertAlmostEqual(
+        node_prediction_lib._select_node_dropout(50_000, has_edges=True), 0.2
+    )
+    self.assertAlmostEqual(
+        node_prediction_lib._select_node_dropout(200_000, has_edges=True), 0.1
+    )
+
+  def test_zero_edge_tabular_auto_defaults(self):
+    rng = np.random.default_rng(0)
+    num_nodes = 40
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "row": schema_lib.NodeSchema(
+                features={
+                    "#id": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_32,
+                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                    ),
+                    "x": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "label": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        num_categorical_values=2,
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "row": in_memory_graph_lib.InMemoryNodeSet(
+                features={
+                    "#id": np.arange(num_nodes, dtype=np.int32),
+                    "x": rng.normal(size=num_nodes).astype(np.float32),
+                    "label": (rng.random(num_nodes) > 0.5).astype(np.int64),
+                },
+                num_nodes=num_nodes,
+            )
+        },
+        edge_sets={},
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="row",
+        target_column="label",
+        num_train_steps=2,
+        batch_size=4,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    hparams = model.data().hparams
+    config = model.data().core_model_config
+    self.assertEqual(hparams.num_sampling_hops, 0)
+    self.assertEqual(hparams.num_layers, 0)
+    self.assertAlmostEqual(hparams.dropout, 0.1)
+    self.assertFalse(config.jumping_knowledge)
+    self.assertFalse(config.embbed_graph.include_node_degrees)
+    self.assertEqual(config.post_mlp.architecture(), "Identity")
+    preds = model.predict(graph, [0, 1, 2], verbose=0)
+    self.assertEqual(preds.shape, (3, 2))
+
+  def test_jumping_knowledge_mean_std_count_and_single_step(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=1,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=2,
+        node_embedding_dim=8,
+        dropout=0.15,
+        message_aggregation="mean|std|count",
+        jumping_knowledge=True,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    config = model.data().core_model_config
+    self.assertTrue(config.jumping_knowledge)
+    self.assertTrue(config.embbed_graph.include_node_degrees)
+    self.assertAlmostEqual(model.data().hparams.dropout, 0.15)
+    self.assertEqual(model.data().hparams.warmup_steps, 0)
+    self.assertIn("Aggregation(mean|std|count)", config.architecture())
+    self.assertIn("JumpingKnowledge(concat)", config.architecture())
+    preds = model.predict(graph, [0, 1], verbose=0)
+    self.assertEqual(preds.shape, (2, 2))
+
+    model_no_jk = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=1,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=2,
+        node_embedding_dim=8,
+        jumping_knowledge=False,
+        include_node_degrees=False,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    self.assertFalse(model_no_jk.data().core_model_config.jumping_knowledge)
+    self.assertFalse(
+        model_no_jk.data().core_model_config.embbed_graph.include_node_degrees
+    )
+
+  def test_trimmed_quantile_regression_standardization_resists_outliers(self):
+    num_nodes = 120
+    labels = np.linspace(0.0, 10.0, num_nodes, dtype=np.float32)
+    labels[0] = 10_000.0
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "#id": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_32,
+                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                    ),
+                    "x": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "y": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                features={
+                    "#id": np.arange(num_nodes, dtype=np.int32),
+                    "x": np.linspace(0.0, 1.0, num_nodes, dtype=np.float32),
+                    "y": labels,
+                },
+                num_nodes=num_nodes,
+            )
+        },
+        edge_sets={},
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="n",
+        target_column="y",
+        num_train_steps=1,
+        batch_size=8,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    head = model.data().core_model_config.head
+    self.assertIsInstance(head, regression_lib.RegressionHeadConfig)
+    assert isinstance(head, regression_lib.RegressionHeadConfig)
+    self.assertLess(head.label_mean, 20.0)
+    self.assertLess(head.label_std, 10.0)
+
+  def test_cached_valid_dataset_shuffles_seed_nodes_deterministically(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=80, num_n2_nodes=20, random_seed=0
+    )
+
+    def prepare():
+      return node_prediction_lib.node_prediction_dataset.prepare_datasets(
+          graph=graph,
+          valid_graph=None,
+          schema=schema,
+          target_nodeset="N1",
+          random_seed=7,
+          batch_size=4,
+          num_sampling_hops=1,
+          sampling_width=3,
+          verbose=0,
+          graph_format="auto",
+          validation_ratio=0.1,
+          train_seed_nodes=list(range(40)),
+          valid_seed_nodes=list(range(40, 80)),
+          temporal_sampling=False,
+          nodeset_timestamp_features={},
+          edgeset_timestamp_features={},
+          num_valid_steps=10,
+          cache_valid_dataset=True,
+          cache_normalized_features=False,
+          cache_normalized_features_device="host",
+          sampling_plan=None,
+          padding_margin=0.1,
+          text_embedder="nnlm-en-dim128",
+          keep_raw_features=set(),
+      )
+
+    train_ds_1, valid_ds_1 = prepare()
+    del train_ds_1
+    train_ds_2, valid_ds_2 = prepare()
+    del train_ds_2
+    assert valid_ds_1 is not None and valid_ds_2 is not None
+    assert valid_ds_1.seed_node_idxs is not None
+    assert valid_ds_2.seed_node_idxs is not None
+    np.testing.assert_array_equal(
+        valid_ds_1.seed_node_idxs, valid_ds_2.seed_node_idxs
+    )
+    self.assertFalse(
+        np.array_equal(valid_ds_1.seed_node_idxs, np.arange(40, 80))
+    )
+    self.assertCountEqual(
+        valid_ds_1.seed_node_idxs.tolist(), list(range(40, 80))
+    )
+
+    # Separate valid_graph with valid_seed_nodes=None also permutes seeds.
+    _, valid_ds_full = (
+        node_prediction_lib.node_prediction_dataset.prepare_datasets(
+            graph=graph,
+            valid_graph=graph,
+            schema=schema,
+            target_nodeset="N1",
+            random_seed=7,
+            batch_size=4,
+            num_sampling_hops=1,
+            sampling_width=3,
+            verbose=0,
+            graph_format="auto",
+            validation_ratio=0.1,
+            train_seed_nodes=None,
+            valid_seed_nodes=None,
+            temporal_sampling=False,
+            nodeset_timestamp_features={},
+            edgeset_timestamp_features={},
+            num_valid_steps=10,
+            cache_valid_dataset=True,
+            cache_normalized_features=False,
+            cache_normalized_features_device="host",
+            sampling_plan=None,
+            padding_margin=0.1,
+            text_embedder="nnlm-en-dim128",
+            keep_raw_features=set(),
+        )
+    )
+    assert valid_ds_full is not None
+    assert valid_ds_full.seed_node_idxs is not None
+    self.assertFalse(
+        np.array_equal(valid_ds_full.seed_node_idxs, np.arange(80))
+    )
+    self.assertCountEqual(
+        valid_ds_full.seed_node_idxs.tolist(), list(range(80))
+    )
+
+  def test_negative_label_rejected_in_valid_split_but_ignored_on_test_nodes(
+      self,
+  ):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+    # Negative label on held-out test nodes [50..59] must not block training.
+    graph_test_neg = copy.deepcopy(graph)
+    graph_test_neg.node_sets["N1"].features["label"][55] = -1
+    model = node_prediction_lib.train_node_model(
+        graph=graph_test_neg,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        train_seed_nodes=list(range(40)),
+        valid_seed_nodes=list(range(40, 50)),
+        num_train_steps=1,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    self.assertEqual(
+        model.predict(graph_test_neg, [55], verbose=0).shape, (1, 2)
+    )
+
+    # Negative label in validation seed nodes [40..49] must be rejected.
+    graph_valid_neg = copy.deepcopy(graph)
+    graph_valid_neg.node_sets["N1"].features["label"][45] = -1
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      node_prediction_lib.train_node_model(
+          graph=graph_valid_neg,
+          schema=schema,
+          target_nodeset="N1",
+          target_column="label",
+          train_seed_nodes=list(range(40)),
+          valid_seed_nodes=list(range(40, 50)),
+          num_train_steps=1,
+          batch_size=4,
+          num_sampling_hops=1,
+          sampling_width=3,
+          num_layers=1,
+          node_embedding_dim=8,
+          evaluate_final_model=False,
+          verbose=0,
+          fast_compile=True,
+      )
+
+  def test_legacy_model_data_json_without_jumping_knowledge(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=1,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    raw = json.loads(
+        dataclasses.replace(model.data(), model_params=None).to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    raw["core_model_config"].pop("jumping_knowledge", None)
+    raw["core_model_config"]["embbed_graph"].pop("include_node_degrees", None)
+    raw["core_model_config"]["embbed_graph"]["feature_embedder"].pop(
+        "normalize_embeddings", None
+    )
+    restored = node_prediction_model.ModelData.from_json(json.dumps(raw))  # pyrefly: ignore[missing-attribute]
+    self.assertFalse(restored.core_model_config.jumping_knowledge)
+    self.assertFalse(
+        restored.core_model_config.embbed_graph.include_node_degrees
+    )
+    self.assertFalse(
+        restored.core_model_config.embbed_graph.feature_embedder.normalize_embeddings
+    )
 
 
 if __name__ == "__main__":
