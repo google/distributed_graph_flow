@@ -4791,6 +4791,360 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
       self.assertEqual(out.group, expected_group)
       self.assertEqual(out.shape, (4, 2))
 
+  def test_auto_normalize_categorical_bool_default(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "nodes": schema_lib.NodeSchema(
+                features={
+                    "active": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(),
+                    ),
+                    "flags_2d": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(2,),
+                    ),
+                    "unseen_bool": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(),
+                    ),
+                    "ts_bool": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(3,),
+                        is_timeseries=True,
+                        group="events",
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            "nodes": statistics_lib.FeatureSetStatistics(
+                features={
+                    "active": statistics_lib.FeatureStatistics(
+                        count=4,
+                        minimum=float("nan"),
+                        maximum=float("nan"),
+                    ),
+                    "flags_2d": statistics_lib.FeatureStatistics(
+                        count=4,
+                        minimum=float("nan"),
+                        maximum=float("nan"),
+                    ),
+                    "unseen_bool": statistics_lib.FeatureStatistics(
+                        count=0,
+                        minimum=float("nan"),
+                        maximum=float("nan"),
+                    ),
+                    "ts_bool": statistics_lib.FeatureStatistics(
+                        count=4,
+                        minimum=float("nan"),
+                        maximum=float("nan"),
+                    ),
+                }
+            )
+        }
+    )
+    with normalize_lib.log.capture_logs() as captured_logs:
+      normalizer = normalize_lib.auto_normalize(schema, stats)
+    self.assertEmpty(captured_logs)
+
+    self.assertEqual(
+        normalizer.output_schema(),
+        schema_lib.GraphSchema(
+            node_sets={
+                "nodes": schema_lib.NodeSchema(
+                    features={
+                        "active_FLOAT": schema_lib.FeatureSchema(
+                            format=schema_lib.FeatureFormat.FLOAT_32,
+                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                            shape=(),
+                        ),
+                        "flags_2d_FLOAT": schema_lib.FeatureSchema(
+                            format=schema_lib.FeatureFormat.FLOAT_32,
+                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                            shape=(2,),
+                        ),
+                        "unseen_bool_FLOAT": schema_lib.FeatureSchema(
+                            format=schema_lib.FeatureFormat.FLOAT_32,
+                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                            shape=(),
+                        ),
+                        "ts_bool_FLOAT": schema_lib.FeatureSchema(
+                            format=schema_lib.FeatureFormat.FLOAT_32,
+                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                            shape=(3,),
+                            is_timeseries=True,
+                            group="events",
+                        ),
+                    }
+                )
+            },
+            edge_sets={},
+        ),
+    )
+
+    restored_cfg = normalize_lib.GraphNormalizerConfig.from_json(  # pyrefly: ignore[missing-attribute]
+        normalizer.config.to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    test_util.assert_are_equal(self, restored_cfg, normalizer.config)
+
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "nodes": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2,
+                features={
+                    "active": np.array([True, False], dtype=np.bool_),
+                    "flags_2d": np.array(
+                        [[True, False], [False, True]], dtype=np.bool_
+                    ),
+                    "unseen_bool": np.array([False, True], dtype=np.bool_),
+                    "ts_bool": np.array(
+                        [[True, False, True], [False, False, True]],
+                        dtype=np.bool_,
+                    ),
+                },
+            )
+        },
+        edge_sets={},
+    )
+    out_np = normalizer.normalize_numpy(graph).node_sets["nodes"].features
+    out_tf = (
+        normalizer.normalize_tensorflow(tf_io.graph_to_tf_graph(graph))
+        .node_sets["nodes"]
+        .features
+    )
+    out_jax = (
+        normalizer.normalize_numpy_to_jax(graph).node_sets["nodes"].features
+    )
+    expected_features = {
+        "active_FLOAT": np.array([1.0, 0.0], dtype=np.float32),
+        "flags_2d_FLOAT": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+        "unseen_bool_FLOAT": np.array([0.0, 1.0], dtype=np.float32),
+        "ts_bool_FLOAT": np.array(
+            [[1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32
+        ),
+    }
+    self.assertEqual(set(out_np.keys()), set(expected_features.keys()))
+    for feature_name, expected in expected_features.items():
+      self.assertEqual(out_np[feature_name].dtype, np.float32)
+      np.testing.assert_array_equal(out_np[feature_name], expected)
+      np.testing.assert_array_equal(out_tf[feature_name].numpy(), expected)
+      np.testing.assert_array_equal(np.asarray(out_jax[feature_name]), expected)
+
+  def test_auto_normalize_numerical_bool_raises_value_error(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "nodes": schema_lib.NodeSchema(
+                features={
+                    "flag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                        shape=(),
+                    )
+                }
+            )
+        },
+        edge_sets={},
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            "nodes": statistics_lib.FeatureSetStatistics(
+                features={"flag": statistics_lib.FeatureStatistics(count=2)}
+            )
+        }
+    )
+    with self.assertRaisesRegex(ValueError, "BOOL"):
+      normalize_lib.auto_normalize(schema, stats)
+
+
+class BoolNormalizerTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scalar",
+          input_schema=schema_lib.FeatureSchema(
+              format=schema_lib.FeatureFormat.BOOL,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=(),
+          ),
+          values=np.array([True, False, True], dtype=np.bool_),
+          expected_shape=(),
+          expected_is_timeseries=False,
+          expected_group=None,
+      ),
+      dict(
+          testcase_name="vector_2d",
+          input_schema=schema_lib.FeatureSchema(
+              format=schema_lib.FeatureFormat.BOOL,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=(2,),
+          ),
+          values=np.array([[True, False], [False, True]], dtype=np.bool_),
+          expected_shape=(2,),
+          expected_is_timeseries=False,
+          expected_group=None,
+      ),
+      dict(
+          testcase_name="timeseries_implicit_group",
+          input_schema=schema_lib.FeatureSchema(
+              format=schema_lib.FeatureFormat.BOOL,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=(4,),
+              is_timeseries=True,
+              group=None,
+          ),
+          values=np.array(
+              [[True, False, True, False], [False, False, True, True]],
+              dtype=np.bool_,
+          ),
+          expected_shape=(4,),
+          expected_is_timeseries=True,
+          expected_group="flag",
+      ),
+      dict(
+          testcase_name="timeseries_2d_explicit_group",
+          input_schema=schema_lib.FeatureSchema(
+              format=schema_lib.FeatureFormat.BOOL,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=(4, 2),
+              is_timeseries=True,
+              group="grp",
+          ),
+          values=np.array(
+              [
+                  [[True, False], [False, True], [True, True], [False, False]],
+                  [[False, True], [True, False], [False, False], [True, True]],
+              ],
+              dtype=np.bool_,
+          ),
+          expected_shape=(4, 2),
+          expected_is_timeseries=True,
+          expected_group="grp",
+      ),
+  )
+  def test_create_and_normalize_numpy_tf_jax(
+      self,
+      input_schema: schema_lib.FeatureSchema,
+      values: np.ndarray,
+      expected_shape: tuple[int, ...],
+      expected_is_timeseries: bool,
+      expected_group: str | None,
+  ):
+    normalizer = normalize_lib.BoolNormalizer.create("flag", input_schema)
+    self.assertEqual(
+        normalizer.output_schema(),
+        {
+            "flag_FLOAT": schema_lib.FeatureSchema(
+                format=schema_lib.FeatureFormat.FLOAT_32,
+                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                shape=expected_shape,
+                is_timeseries=expected_is_timeseries,
+                group=expected_group,
+            )
+        },
+    )
+    expected = values.astype(np.float32)
+
+    out_np = normalizer.normalize_numpy(values)["flag_FLOAT"]
+    self.assertEqual(out_np.dtype, np.float32)
+    np.testing.assert_array_equal(out_np, expected)
+
+    @tf.function
+    def run_tf(x: tf.Tensor) -> dict[str, tf.Tensor]:
+      return normalizer.normalize_tensorflow(x)
+
+    out_tf = run_tf(tf.constant(values, dtype=tf.bool))["flag_FLOAT"].numpy()
+    self.assertEqual(out_tf.dtype, np.float32)
+    np.testing.assert_array_equal(out_tf, expected)
+
+    graph_cfg = normalize_lib.GraphNormalizerConfig(
+        nodesets={"nodes": normalize_lib.NodeSetNormalizerConfig([normalizer])},
+        edgesets={},
+    )
+    restored_cfg = normalize_lib.GraphNormalizerConfig.from_json(  # pyrefly: ignore[missing-attribute]
+        graph_cfg.to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    test_util.assert_are_equal(self, restored_cfg, graph_cfg)
+
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "nodes": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=values.shape[0], features={"flag": values}
+            )
+        },
+        edge_sets={},
+    )
+    out_jax = (
+        normalize_lib.GraphNormalizer(config=restored_cfg)
+        .normalize_numpy_to_jax(graph)
+        .node_sets["nodes"]
+        .features["flag_FLOAT"]
+    )
+    np.testing.assert_array_equal(np.asarray(out_jax), expected)
+
+  @parameterized.parameters(
+      schema_lib.FeatureFormat.INTEGER_64,
+      schema_lib.FeatureFormat.FLOAT_32,
+      schema_lib.FeatureFormat.BYTES,
+  )
+  def test_rejects_non_bool_format(self, fmt: schema_lib.FeatureFormat):
+    with self.assertRaisesRegex(ValueError, "only supports BOOL"):
+      normalize_lib.BoolNormalizer.create(
+          "flag",
+          schema_lib.FeatureSchema(
+              format=fmt,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=(),
+          ),
+      )
+
+  @parameterized.parameters(((None,),), ((4, None),))
+  def test_rejects_dynamic_shape(self, shape: tuple[int | None, ...]):
+    with self.assertRaisesRegex(ValueError, "static shape"):
+      normalize_lib.BoolNormalizer.create(
+          "flag",
+          schema_lib.FeatureSchema(
+              format=schema_lib.FeatureFormat.BOOL,
+              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+              shape=shape,
+              is_timeseries=True,
+          ),
+      )
+    with self.assertRaises(TypeError):
+      normalize_lib.BoolNormalizer.from_dict({  # pyrefly: ignore[missing-attribute]
+          "input_feature": "flag",
+          "output_feature_name": "flag_FLOAT",
+          "output_shape": list(shape),
+      })
+    with self.assertRaisesRegex(ValueError, "static non-negative output_shape"):
+      normalize_lib.BoolNormalizer(
+          input_feature="flag",
+          output_feature_name="flag_FLOAT",
+          output_shape=(-1,),
+      )
+
+  def test_rejects_object_array(self):
+    normalizer = normalize_lib.BoolNormalizer.create(
+        "flag",
+        schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.BOOL,
+            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+            shape=(2,),
+        ),
+    )
+    ragged = np.empty(2, dtype=np.object_)
+    ragged[0] = np.array([True], dtype=np.bool_)
+    ragged[1] = np.array([True, False], dtype=np.bool_)
+    with self.assertRaisesRegex(ValueError, "variable-length object array"):
+      normalizer.normalize_numpy(ragged)
+
 
 if __name__ == "__main__":
   absltest.main()
