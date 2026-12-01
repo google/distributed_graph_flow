@@ -28,6 +28,7 @@ from dgf.src.learning.jax.layers.registry import registry as layer_registry  # p
 from dgf.src.util import log
 import flax.linen as nn
 import jax
+import jax.numpy as jnp
 
 # A batch of data for the node prediction model.
 # It is composed of a graph and the indices of the seed nodes in the target
@@ -52,6 +53,7 @@ class CoreModelConfig(common.ArchitectureProvider):
   target_nodeset: str
   num_layers: int
   dropout: float
+  jumping_knowledge: bool = False
 
   def make(self, schema: schema_lib.GraphSchema) -> "CoreModel":
     return CoreModel(
@@ -65,6 +67,8 @@ class CoreModelConfig(common.ArchitectureProvider):
     parts.append(self.pre_mlp.architecture())
     parts.append(f"Graph Convolution Block x{self.num_layers}:")
     parts.append(textwrap.indent(self.graph_conv.architecture(), prefix="    "))
+    if self.jumping_knowledge and self.num_layers > 0:
+      parts.append("JumpingKnowledge(concat)")
     parts.append(self.post_mlp.architecture())
     parts.append(self.head.architecture())
     return "\n".join(parts)
@@ -86,14 +90,14 @@ class CoreModel(nn.Module):
     embedded_schema = self.config.embbed_graph.output_schema(self.schema)
     graph = graph_embedder(graph, training=training)
 
-    # A MLP layer on each nodeset independently. Also make sure all the node
-    # embeddings have the same size.
-    for nodeset_name, nodeset_value in graph.node_sets.items():
+    # Project each nodeset into the shared hidden embedding space.
+    for nodeset_name in embedded_schema.node_sets:
+      nodeset_value = graph.node_sets[nodeset_name]
       nodeset_value.features["embedding"] = self.config.pre_mlp.make(
           name=f"pre_mlp_{nodeset_name}"
       )(nodeset_value.features["embedding"], training=training)
 
-    # Message passing between nodes
+    # Message passing between nodes.
     conv_config = self.config.graph_conv
     plans = hetero_gnn.plans_for_target_nodeset(
         embedded_schema,
@@ -101,16 +105,37 @@ class CoreModel(nn.Module):
         num_layers=self.config.num_layers,
         plan=conv_config.plan,
     )
+    seed_embeddings = []
+    if self.config.jumping_knowledge and plans:
+      # Preserve raw ego features before message passing for heterophily.
+      seed_embeddings.append(
+          graph.node_sets[self.config.target_nodeset].features["embedding"][
+              seed_node_idxs
+          ]
+      )
     for plan in plans:
       message_passer = dataclasses.replace(conv_config, plan=plan).make(
           embedded_schema
       )
       graph = message_passer(graph, training=training)
+      if self.config.jumping_knowledge:
+        seed_embeddings.append(
+            graph.node_sets[self.config.target_nodeset].features["embedding"][
+                seed_node_idxs
+            ]
+        )
 
-    # Extract embedding of seed nodes
-    node_embedding = graph.node_sets[self.config.target_nodeset].features[
-        "embedding"
-    ][seed_node_idxs]
+    if seed_embeddings:
+      # Normalize each hop before concat so unnormalized GNNs stay scaled.
+      normalized_seed_embeddings = [
+          nn.LayerNorm(name=f"jk_norm_{layer_idx}")(emb)
+          for layer_idx, emb in enumerate(seed_embeddings)
+      ]
+      node_embedding = jnp.concatenate(normalized_seed_embeddings, axis=-1)
+    else:
+      node_embedding = graph.node_sets[self.config.target_nodeset].features[
+          "embedding"
+      ][seed_node_idxs]
 
     node_embedding = self.config.post_mlp.make(name="post_mlp")(
         node_embedding, training=training
