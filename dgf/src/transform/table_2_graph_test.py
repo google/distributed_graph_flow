@@ -14,6 +14,7 @@
 
 """Tests for table_2_graph."""
 
+from typing import Any
 from absl.testing import absltest
 from dgf.src.data import schema as schema_lib
 from dgf.src.transform import table_2_graph as table_2_graph_lib
@@ -280,6 +281,118 @@ class Table2GraphTest(absltest.TestCase):
     np.testing.assert_array_equal(
         graph.node_sets["nodes"].features["s"],
         np.array([b"a", b"", b"c"], dtype=np.bytes_),
+    )
+
+  def test_boolean_columns_dict_and_dataframe(self):
+    table: dict[str, Any] = {
+        "bool_np": np.array([True, False, True], dtype=np.bool_),
+        "bool_list": [True, False, True],
+        "bool_2d": np.array(
+            [[True, False], [False, True], [True, True]], dtype=np.bool_
+        ),
+    }
+    graph, schema = table_2_graph_lib.table2graph(table)
+    features = graph.node_sets["nodes"].features
+    nodeset_schema = schema.node_sets["nodes"]
+
+    for feature_name, expected_shape in (
+        ("bool_np", ()),
+        ("bool_list", ()),
+        ("bool_2d", (2,)),
+    ):
+      self.assertEqual(features[feature_name].dtype, np.bool_)
+      feature_schema = nodeset_schema.features[feature_name]
+      self.assertEqual(feature_schema.format, schema_lib.FeatureFormat.BOOL)
+      self.assertEqual(
+          feature_schema.semantic, schema_lib.FeatureSemantic.CATEGORICAL
+      )
+      self.assertEqual(feature_schema.shape, expected_shape)
+      self.assertIsNone(feature_schema.num_categorical_values)
+
+    np.testing.assert_array_equal(
+        features["bool_np"], np.array([True, False, True], dtype=np.bool_)
+    )
+    np.testing.assert_array_equal(
+        features["bool_list"], np.array([True, False, True], dtype=np.bool_)
+    )
+    np.testing.assert_array_equal(
+        features["bool_2d"],
+        np.array([[True, False], [False, True], [True, True]], dtype=np.bool_),
+    )
+
+    _, raw_schema = table_2_graph_lib.table2graph(table, detect_semantic=False)
+    self.assertEqual(
+        raw_schema.node_sets["nodes"].features["bool_np"].semantic,
+        schema_lib.FeatureSemantic.UNKNOWN,
+    )
+
+    df = pd.DataFrame({"flag": [True, False, True]})
+    df_graph, df_schema = table_2_graph_lib.table2graph(df)
+    self.assertEqual(
+        df_graph.node_sets["nodes"].features["flag"].dtype, np.bool_
+    )
+    self.assertEqual(
+        df_schema.node_sets["nodes"].features["flag"].format,
+        schema_lib.FeatureFormat.BOOL,
+    )
+    self.assertEqual(
+        df_schema.node_sets["nodes"].features["flag"].semantic,
+        schema_lib.FeatureSemantic.CATEGORICAL,
+    )
+
+  def test_boolean_columns_missing_values_become_false(self):
+    df = pd.DataFrame({
+        "nullable_bool": pd.Series([True, pd.NA, False], dtype="boolean"),
+        "all_missing_bool": pd.Series([pd.NA, pd.NA, pd.NA], dtype="boolean"),
+        "object_bool": np.array([True, None, np.nan], dtype=np.object_),
+    })
+    graph, schema = table_2_graph_lib.table2graph(df)
+    features = graph.node_sets["nodes"].features
+    nodeset_schema = schema.node_sets["nodes"]
+
+    for feature_name in ("nullable_bool", "all_missing_bool", "object_bool"):
+      self.assertEqual(features[feature_name].dtype, np.bool_)
+      feature_schema = nodeset_schema.features[feature_name]
+      self.assertEqual(feature_schema.format, schema_lib.FeatureFormat.BOOL)
+      self.assertEqual(
+          feature_schema.semantic, schema_lib.FeatureSemantic.CATEGORICAL
+      )
+
+    np.testing.assert_array_equal(
+        features["nullable_bool"],
+        np.array([True, False, False], dtype=np.bool_),
+    )
+    np.testing.assert_array_equal(
+        features["all_missing_bool"],
+        np.array([False, False, False], dtype=np.bool_),
+    )
+    np.testing.assert_array_equal(
+        features["object_bool"],
+        np.array([True, False, False], dtype=np.bool_),
+    )
+
+    ext_table: dict[str, Any] = {
+        "ext_bool": pd.array([True, None, False], dtype="boolean"),
+        "obj_2d": np.array(
+            [[True, None], [np.nan, False], [pd.NA, True]], dtype=np.object_
+        ),
+    }
+    ext_graph, ext_schema = table_2_graph_lib.table2graph(ext_table)
+    ext_features = ext_graph.node_sets["nodes"].features
+    self.assertEqual(ext_features["ext_bool"].dtype, np.bool_)
+    np.testing.assert_array_equal(
+        ext_features["ext_bool"],
+        np.array([True, False, False], dtype=np.bool_),
+    )
+    self.assertEqual(ext_features["obj_2d"].dtype, np.bool_)
+    self.assertEqual(
+        ext_schema.node_sets["nodes"].features["obj_2d"].shape, (2,)
+    )
+    np.testing.assert_array_equal(
+        ext_features["obj_2d"],
+        np.array(
+            [[True, False], [False, False], [False, True]], dtype=np.bool_
+        ),
     )
 
 

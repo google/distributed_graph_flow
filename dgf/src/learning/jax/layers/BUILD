@@ -27,6 +27,7 @@ py_library(
         ":preprocess",
         ":regression",
         ":residual_mlp",
+        ":standard",
         ":timeseries_cnn",
         ":timeseries_transformer",
     ],
@@ -83,6 +84,7 @@ py_library(
     srcs = ["preprocess.py"],
     type_checking = True,
     deps = [
+        ":message_passing_ops",
         ":registry",
         ":standard",
         ":timeseries_cnn",
@@ -279,12 +281,17 @@ py_test(
         ":timeseries_cnn",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
+        "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:padding",
         "//dgf/src/data:schema",
         "//dgf/src/io:jax",
+        "//dgf/src/transform:merge",
         "//dgf/src/util:test_util",
         "//dgf/src/validate:in_memory_graph",
+        # flax:core dep,
         # jax dep,
+        # numpy dep,
     ],
 )
 
@@ -464,10 +471,14 @@ py_test(
     name = "standard_test",
     srcs = ["standard_test.py"],
     deps = [
+        ":registry",
         ":standard",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
+        # dataclasses_json dep,
+        "//dgf/src/learning/jax:common",
         # jax dep,
+        # numpy dep,
     ],
 )
 

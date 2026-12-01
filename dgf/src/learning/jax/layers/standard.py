@@ -47,15 +47,27 @@ def norm(
 
 
 def modern_residual_mlp(
-    dims: int, dropout_rate: float | None = 0.1, expansion_ratio: int = 4
+    dims: int,
+    dropout_rate: float | None = 0.1,
+    expansion_ratio: int = 4,
+    norm: str = "rms_norm",  # pylint: disable=redefined-outer-name
+    activation: str = "silu",
 ) -> "GenericBlockConfig":
-  """Preconfigured GenericBlockConfig for a modern residual MLP.
-
-  It uses the config string "NL{expansion_ratio}ALDR" which stands for:
-  Norm, Linear (expanded), Activation, Linear (contracted), Dropout, Residual.
-  """
+  """Builds a GenericBlockConfig for a pre-norm residual MLP block."""
+  if dropout_rate is not None and dropout_rate < 0.0:
+    raise ValueError(
+        f"dropout_rate must be non-negative or None, got {dropout_rate}."
+    )
+  has_dropout = dropout_rate is not None and dropout_rate > 0.0
+  block_str = (
+      f"NL{expansion_ratio}ALDR" if has_dropout else f"NL{expansion_ratio}ALR"
+  )
   return GenericBlockConfig(
-      f"NL{expansion_ratio}ALDR", dims=dims, dropout_rate=dropout_rate
+      block_str,
+      dims=dims,
+      norm=norm,
+      activation=activation,
+      dropout_rate=dropout_rate if has_dropout else None,
   )
 
 
@@ -296,3 +308,146 @@ class GenericBlock(nn.Module):
       else:
         raise ValueError(f"Unknown layer type: {layer_type}")
     return x
+
+
+@layer_registry.register
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass
+class SequentialConfig(common.ArchitectureProvider):
+  """Configuration for a sequence of layers applied in order.
+
+  Attributes:
+    layers: Ordered list of layer configurations to apply sequentially.
+  """
+
+  layers: list[common.GenericLayer] = layer_registry.field_list()
+
+  def make(self, name: str | None = None) -> "Sequential":
+    return Sequential(config=self, name=name)
+
+  def architecture(self) -> str:
+    if not self.layers:
+      return "Identity"
+    return "\n".join(layer.architecture() for layer in self.layers)
+
+
+class Sequential(nn.Module):
+  """Applies a sequence of layers in order.
+
+  Attributes:
+    config: Configuration holding the ordered sequence of child layers.
+  """
+
+  config: SequentialConfig
+
+  @nn.compact
+  def __call__(
+      self, x: jt.Float[jt.Array, "... D"], training: bool = False
+  ) -> jt.Float[jt.Array, "... D"]:
+    for idx, layer_config in enumerate(self.config.layers):
+      x = layer_config.make(name=f"layer_{idx}")(x, training=training)
+    return x
+
+
+def residual_ingest_feature(
+    dims: int,
+    dropout_rate: float | None = 0.1,
+    num_blocks: int = 1,
+    expansion_ratio: int = 2,
+    norm: str = "layer_norm",  # pylint: disable=redefined-outer-name
+    activation: str = "silu",
+) -> GenericBlockConfig | SequentialConfig:
+  """Builds an ingestion block followed by pre-norm residual MLP blocks.
+
+  Projects arbitrary-width inputs to dims via Dense + Activation + Norm (+
+  optional Dropout), then refines them with num_blocks pre-norm residual MLP
+  blocks. Suitable for pre_mlp and Jumping-Knowledge post_mlp readouts.
+
+  Args:
+    dims: Output and hidden base dimension.
+    dropout_rate: Dropout rate, or None / 0.0 to disable dropout.
+    num_blocks: Number of residual MLP blocks after initial projection.
+    expansion_ratio: Hidden width multiplier inside each residual MLP block.
+    norm: Normalization type (layer_norm, rms_norm, or batch_norm).
+    activation: Activation function name.
+
+  Returns:
+    A GenericBlockConfig (when num_blocks == 0) or SequentialConfig.
+  """
+  if num_blocks < 0:
+    raise ValueError(f"num_blocks must be non-negative, got {num_blocks}.")
+  if dropout_rate is not None and dropout_rate < 0.0:
+    raise ValueError(
+        f"dropout_rate must be non-negative or None, got {dropout_rate}."
+    )
+  has_dropout = dropout_rate is not None and dropout_rate > 0.0
+  eff_dropout = dropout_rate if has_dropout else None
+  ingest = GenericBlockConfig(
+      "LAND" if has_dropout else "LAN",
+      dims=dims,
+      norm=norm,
+      activation=activation,
+      dropout_rate=eff_dropout,
+  )
+  if num_blocks == 0:
+    return ingest
+  layers: list[common.GenericLayer] = [ingest]
+  for _ in range(num_blocks):
+    layers.append(
+        modern_residual_mlp(
+            dims=dims,
+            dropout_rate=eff_dropout,
+            expansion_ratio=expansion_ratio,
+            norm=norm,
+            activation=activation,
+        )
+    )
+  return SequentialConfig(layers=layers)
+
+
+def residual_projection(
+    dims: int,
+    dropout_rate: float | None = 0.1,
+    num_blocks: int = 1,
+    expansion_ratio: int = 2,
+    norm: str = "layer_norm",  # pylint: disable=redefined-outer-name
+    activation: str = "silu",
+) -> GenericBlockConfig | SequentialConfig:
+  """Builds pre-norm residual MLP blocks followed by a Norm + Dense projection.
+
+  Expects inputs of width dims and ends with an unconstrained linear
+  projection, making it suitable for two-tower link prediction post_mlp
+  heads before dot-product scoring.
+
+  Args:
+    dims: Input, hidden base, and output dimension.
+    dropout_rate: Dropout rate, or None / 0.0 to disable dropout.
+    num_blocks: Number of residual MLP blocks before final projection.
+    expansion_ratio: Hidden width multiplier inside each residual MLP block.
+    norm: Normalization type (layer_norm, rms_norm, or batch_norm).
+    activation: Activation function name.
+
+  Returns:
+    A GenericBlockConfig (when num_blocks == 0) or SequentialConfig.
+  """
+  if num_blocks < 0:
+    raise ValueError(f"num_blocks must be non-negative, got {num_blocks}.")
+  if dropout_rate is not None and dropout_rate < 0.0:
+    raise ValueError(
+        f"dropout_rate must be non-negative or None, got {dropout_rate}."
+    )
+  proj = GenericBlockConfig("NL", dims=dims, norm=norm)
+  if num_blocks == 0:
+    return proj
+  layers: list[common.GenericLayer] = [
+      modern_residual_mlp(
+          dims=dims,
+          dropout_rate=dropout_rate,
+          expansion_ratio=expansion_ratio,
+          norm=norm,
+          activation=activation,
+      )
+      for _ in range(num_blocks)
+  ]
+  layers.append(proj)
+  return SequentialConfig(layers=layers)

@@ -1245,6 +1245,88 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
     return {self.output_feature_name: encoded}
 
 
+@normalizer_registry.register
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass(kw_only=True)
+class BoolNormalizer(AbstractFeatureNormalizer):
+  """Normalizes boolean features into float32 {0.0, 1.0} embeddings.
+
+  Attributes:
+    output_feature_name: Name of the emitted float32 embedding feature.
+    output_shape: Static output feature shape (excluding the leading entity
+      dimension).
+    is_timeseries: Whether the feature is a timeseries.
+    group: Feature group name emitted on the output schema. When is_timeseries
+      is True and group is None, defaults to input_feature.
+  """
+
+  output_feature_name: str
+  output_shape: tuple[int, ...]
+  is_timeseries: bool = False
+  group: str | None = None
+  type: str = dataclasses.field(default="BoolNormalizer", init=False)
+
+  def __post_init__(self):
+    if self.is_timeseries and self.group is None:
+      self.group = self.input_feature
+    if any(dim is None or dim < 0 for dim in self.output_shape):
+      raise ValueError(
+          "BoolNormalizer requires a static non-negative output_shape, got"
+          f" {self.output_shape}."
+      )
+
+  @classmethod
+  def create(
+      cls,
+      feature_name: str,
+      input_schema: schema_lib.FeatureSchema,
+  ) -> "BoolNormalizer":
+    """Creates a BoolNormalizer from a static-shape BOOL feature schema."""
+    if input_schema.format != schema_lib.FeatureFormat.BOOL:
+      raise ValueError(
+          f"Feature '{feature_name}' has format '{input_schema.format}', but"
+          " BoolNormalizer only supports BOOL features."
+      )
+    if not input_schema.is_static_shape():
+      raise ValueError(
+          f"Feature '{feature_name}' has dynamic shape {input_schema.shape};"
+          " BoolNormalizer requires a static shape."
+      )
+    static_shape = tuple(
+        dim for dim in (input_schema.shape or ()) if dim is not None
+    )
+    return BoolNormalizer(
+        input_feature=feature_name,
+        output_feature_name=f"{feature_name}_FLOAT",
+        output_shape=static_shape,
+        is_timeseries=input_schema.is_timeseries,
+        group=_output_timeseries_group(feature_name, input_schema),
+    )
+
+  def output_schema(self) -> schema_lib.FeatureSetSchema:
+    return {
+        self.output_feature_name: schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=self.output_shape,
+            is_timeseries=self.is_timeseries,
+            group=self.group,
+        )
+    }
+
+  def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
+    if value.dtype == np.object_:
+      raise ValueError(
+          "BoolNormalizer requires fixed-length feature tensors, but"
+          f" feature '{self.input_feature}' is a variable-length object"
+          " array."
+      )
+    return {self.output_feature_name: value.astype(np.float32)}
+
+  def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
+    return {self.output_feature_name: tf.cast(value, tf.float32)}
+
+
 # Semantics that a float32 output of `ImputeNanNormalizer` or
 # `ZScoreNormalizer` can carry. The other semantics promise something a float
 # output cannot be: an int64 index (CATEGORICAL, PRIMARY_ID), an int64
@@ -2478,12 +2560,12 @@ def auto_normalize(
         )
         feature_has_normalized = True
 
-      # Categorical integer (or boolean when one-hot encoding)
-      if feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL and (
-          feature_schema.format.is_integer()
-          or (
-              config.categorical_one_hot
-              and feature_schema.format == schema_lib.FeatureFormat.BOOL
+      # Categorical integer or boolean
+      if (
+          feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL
+          and (
+              feature_schema.format.is_integer()
+              or feature_schema.format == schema_lib.FeatureFormat.BOOL
           )
       ):
         if config.categorical_one_hot:
@@ -2495,6 +2577,10 @@ def auto_normalize(
                   drop_if_binary=config.categorical_one_hot_drop_if_binary,
                   max_one_hot_categories=config.max_one_hot_categories,
               )
+          )
+        elif feature_schema.format == schema_lib.FeatureFormat.BOOL:
+          nodeset_normalizers.append(
+              BoolNormalizer.create(feature_name, feature_schema)
           )
         else:
           feature_schema = copy.deepcopy(feature_schema)

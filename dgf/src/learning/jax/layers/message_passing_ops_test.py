@@ -393,6 +393,102 @@ class MessagePassingOpsTest(parameterized.TestCase):
       )
       np.testing.assert_allclose(pooled[:num_n2_nodes], expected, rtol=1e-6)
 
+  @parameterized.parameters(False, True)
+  def test_segment_statistics_pool_matches_reference(
+      self, indices_are_sorted: bool
+  ):
+    num_edges, num_dst_nodes, dims = 35, 6, 4
+    edge_values = jax.random.normal(
+        jax.random.PRNGKey(12), (num_edges, dims), dtype=jnp.float32
+    )
+    _, target_idxs = random_edges(num_edges, 1, num_dst_nodes - 1)
+    if indices_are_sorted:
+      order = jnp.argsort(target_idxs)
+      edge_values = edge_values[order]
+      target_idxs = target_idxs[order]
+
+    pooled = message_passing_ops.segment_statistics_pool(
+        edge_values,
+        target_idxs,
+        num_dst_nodes=num_dst_nodes,
+        indices_are_sorted=indices_are_sorted,
+    )
+    self.assertEqual(pooled.shape, (num_dst_nodes, 2 * dims + 1))
+    self.assertEqual(pooled.dtype, jnp.float32)
+    np.testing.assert_allclose(
+        pooled,
+        reference_set_statistics_pool(
+            np.asarray(edge_values),
+            np.arange(num_edges),
+            np.asarray(target_idxs),
+            num_dst_nodes,
+        ),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  def test_segment_statistics_pool_zero_edges_and_bfloat16(self):
+    empty_edges = jnp.zeros((0, 3), dtype=jnp.bfloat16)
+    empty_targets = jnp.zeros((0,), dtype=jnp.int32)
+    pooled_empty = message_passing_ops.segment_statistics_pool(
+        empty_edges, empty_targets, num_dst_nodes=2
+    )
+    self.assertEqual(pooled_empty.dtype, jnp.bfloat16)
+    self.assertEqual(pooled_empty.shape, (2, 7))
+    np.testing.assert_allclose(
+        pooled_empty.astype(jnp.float32),
+        [[0.0, 0.0, 0.0, 1e-3, 1e-3, 1e-3, 0.0]] * 2,
+        rtol=1e-2,
+    )
+    grad_empty = jax.grad(
+        lambda e: jnp.sum(
+            message_passing_ops.segment_statistics_pool(
+                e, empty_targets, num_dst_nodes=2
+            ).astype(jnp.float32)
+        )
+    )(jnp.zeros((0, 3), dtype=jnp.float32))
+    self.assertEqual(grad_empty.shape, (0, 3))
+
+  def test_statistics_pool_mixed_degree_gradients_are_finite(self):
+    # Target 0: 0 incoming edges.
+    # Target 1: 1 incoming edge (from source 0).
+    # Target 2: 2 identical incoming edges (from sources 1 and 2).
+    # Target 3: 2 distinct incoming edges (from sources 3 and 4).
+    # Source 5: unreferenced by any edge.
+    source_values = jnp.array(
+        [
+            [2.0, -1.0],
+            [4.0, 4.0],
+            [4.0, 4.0],
+            [1.0, 5.0],
+            [3.0, -1.0],
+            [9.0, 9.0],
+        ],
+        dtype=jnp.float32,
+    )
+    source_idxs = jnp.array([0, 1, 2, 3, 4], dtype=jnp.int32)
+    target_idxs = jnp.array([1, 2, 2, 3, 3], dtype=jnp.int32)
+
+    grad_src = jax.grad(
+        lambda x: jnp.sum(
+            message_passing_ops.set_statistics_pool(
+                x, source_idxs, target_idxs, num_dst_nodes=4
+            )
+        )
+    )(source_values)
+    self.assertTrue(np.all(np.isfinite(grad_src)))
+    np.testing.assert_array_equal(grad_src[5], [0.0, 0.0])
+
+    edge_values = source_values[source_idxs]
+    grad_edge = jax.grad(
+        lambda e: jnp.sum(
+            message_passing_ops.segment_statistics_pool(
+                e, target_idxs, num_dst_nodes=4
+            )
+        )
+    )(edge_values)
+    self.assertTrue(np.all(np.isfinite(grad_edge)))
+
 
 if __name__ == "__main__":
   absltest.main()

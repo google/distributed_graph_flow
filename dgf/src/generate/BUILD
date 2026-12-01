@@ -97,6 +97,7 @@ py_test(
     deps = [
         ":edge_neighbor_generator",
         # absl/testing:absltest dep,
+        # dataclasses_json dep,
         "//dgf/src/sampling:config",
         "//dgf/src/sampling:in_memory_sampler",
         "//dgf/src/util:gen_test_graph",
