@@ -1,7 +1,8 @@
-EmbedGraph(cat-embedding=64)
+EmbedGraph(cat-embedding=64, node-degrees=True)
 Dense(8)
 Activation(silu)
 Norm(layer_norm)
+Dropout(0.1)
 Graph Convolution Block x2:
     X = ...
     MPNN:
@@ -26,4 +27,13 @@ Graph Convolution Block x2:
     Dense(8)
     Dropout(0.1)
     Residual(X)
-Identity
+X = ...
+Norm(layer_norm)
+Dense(16)
+Activation(silu)
+Dense(8)
+Dropout(0.1)
+Residual(X)
+Norm(layer_norm)
+Dense(8)
+Scale(d^-0.25)

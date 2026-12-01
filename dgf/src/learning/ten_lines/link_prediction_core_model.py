@@ -63,6 +63,9 @@ class Batch:
   positive_target_offset: jax.Array
   negative_target_offset: jax.Array
 
+  positive_target_node_idxs: jax.Array | None = None
+  negative_target_node_idxs: jax.Array | None = None
+
 
 @jax_tree_util.register_dataclass
 @dataclasses.dataclass(kw_only=True, frozen=True)
@@ -88,6 +91,7 @@ class EncoderConfig(common.ArchitectureProvider):
   post_mlp: common.GenericLayer = layer_registry.field()
   num_layers: int
   dropout: float
+  scale_embeddings: bool = False
 
   def make(
       self,
@@ -106,18 +110,20 @@ class EncoderConfig(common.ArchitectureProvider):
     parts.append(f"Graph Convolution Block x{self.num_layers}:")
     parts.append(textwrap.indent(self.graph_conv.architecture(), prefix="    "))
     parts.append(self.post_mlp.architecture())
+    if self.scale_embeddings:
+      parts.append("Scale(d^-0.25)")
     return "\n".join(parts)
 
 
 class Encoder(nn.Module):
-  """Encode a graph into an embedding."""
+  """Encodes a sampled subgraph into seed node embeddings."""
 
   config: EncoderConfig
   target_nodeset: str
   schema: schema_lib.GraphSchema
 
   @nn.compact
-  def __call__(self, batch, training: bool):
+  def __call__(self, batch, training: bool) -> jax.Array:
     graph, seed_idxs = batch
 
     # Embed the features.
@@ -125,12 +131,17 @@ class Encoder(nn.Module):
     embedded_schema = self.config.embbed_graph.output_schema(self.schema)
     graph = graph_embedder(graph, training=training)
 
-    # A MLP layer on each nodeset independently. Also make sure all the node
-    # embeddings have the same size.
-    for nodeset_name, nodeset_value in graph.node_sets.items():
-      nodeset_value.features["embedding"] = self.config.pre_mlp.make(
+    # Apply pre_mlp per nodeset following embedded_schema order.
+    new_node_sets = {}
+    for nodeset_name in embedded_schema.node_sets:
+      nodeset_value = graph.node_sets[nodeset_name]
+      embedded_features = self.config.pre_mlp.make(
           name=f"pre_conv_{nodeset_name}"
       )(nodeset_value.features["embedding"], training=training)
+      new_node_sets[nodeset_name] = dataclasses.replace(
+          nodeset_value, features={"embedding": embedded_features}
+      )
+    graph = dataclasses.replace(graph, node_sets=new_node_sets)
 
     # Message passing between nodes
     conv_config = self.config.graph_conv
@@ -146,10 +157,15 @@ class Encoder(nn.Module):
       )
       graph = message_passer(graph, training=training)
 
-    # Extract embedding of seed nodes
+    # Extract seed embeddings and apply post_mlp readout.
     embedding = graph.node_sets[self.target_nodeset].features["embedding"][
         seed_idxs
     ]
+    embedding = self.config.post_mlp.make(name="post_mlp")(
+        embedding, training=training
+    )
+    if self.config.scale_embeddings:
+      embedding = embedding * (embedding.shape[-1] ** -0.25)
 
     return embedding
 
@@ -161,6 +177,7 @@ class CoreModelConfig(common.ArchitectureProvider):
   source_nodeset: str
   target_nodeset: str
   encoder_config: EncoderConfig
+  share_encoder: bool = False
 
   def make(
       self,
@@ -174,60 +191,116 @@ class CoreModelConfig(common.ArchitectureProvider):
     )
 
   def architecture(self) -> str:
-    return self.encoder_config.architecture()
+    encoder_arch = self.encoder_config.architecture()
+    if self.share_encoder and self.source_nodeset == self.target_nodeset:
+      return f"SharedBackbone\n{encoder_arch}"
+    return encoder_arch
 
 
 class CoreModel(nn.Module):
-  """Core JAX/FLAX model module for edge prediction.
-
-  This module return the logits between the positive-sources <->
-  positive-targets, and positive-sources <-> negative targets.
-  """
+  """Core JAX/FLAX two-tower module for edge prediction."""
 
   config: CoreModelConfig
   source_schema: schema_lib.GraphSchema
   target_schema: schema_lib.GraphSchema
 
   def setup(self):
-    # Initialize the encoders
-    self.src_encoder = self.config.encoder_config.make(
-        self.source_schema,
-        target_nodeset=self.config.source_nodeset,
-        name="source_encoder",
+    self._use_shared_backbone = (
+        self.config.share_encoder
+        and self.config.source_nodeset == self.config.target_nodeset
+        and self.source_schema == self.target_schema
+        and self.config.encoder_config.post_mlp.architecture() != "Identity"
     )
-    self.trg_encoder = self.config.encoder_config.make(
-        self.target_schema,
-        target_nodeset=self.config.target_nodeset,
-        name="target_encoder",
-    )
+    if self._use_shared_backbone:
+      backbone_config = dataclasses.replace(
+          self.config.encoder_config,
+          post_mlp=standard.identity(),
+          scale_embeddings=False,
+      )
+      self.shared_encoder = backbone_config.make(
+          self.source_schema,
+          target_nodeset=self.config.source_nodeset,
+          name="shared_encoder",
+      )
+      self.src_post_mlp = self.config.encoder_config.post_mlp.make(
+          name="source_post_mlp"
+      )
+      self.trg_post_mlp = self.config.encoder_config.post_mlp.make(
+          name="target_post_mlp"
+      )
+    else:
+      self.src_encoder = self.config.encoder_config.make(
+          self.source_schema,
+          target_nodeset=self.config.source_nodeset,
+          name="source_encoder",
+      )
+      self.trg_encoder = self.config.encoder_config.make(
+          self.target_schema,
+          target_nodeset=self.config.target_nodeset,
+          name="target_encoder",
+      )
+
+  def _encode_source(
+      self,
+      graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      offset: jax.Array,
+      *,
+      training: bool,
+  ) -> jax.Array:
+    """Encodes source seed nodes into tower embeddings."""
+    if self._use_shared_backbone:
+      embedding = self.shared_encoder((graph, offset), training=training)
+      embedding = self.src_post_mlp(embedding, training=training)
+      if self.config.encoder_config.scale_embeddings:
+        embedding = embedding * (embedding.shape[-1] ** -0.25)
+      return embedding
+    return self.src_encoder((graph, offset), training=training)
+
+  def _encode_target(
+      self,
+      graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      offset: jax.Array,
+      *,
+      training: bool,
+  ) -> jax.Array:
+    """Encodes target seed nodes into tower embeddings."""
+    if self._use_shared_backbone:
+      embedding = self.shared_encoder((graph, offset), training=training)
+      embedding = self.trg_post_mlp(embedding, training=training)
+      if self.config.encoder_config.scale_embeddings:
+        embedding = embedding * (embedding.shape[-1] ** -0.25)
+      return embedding
+    return self.trg_encoder((graph, offset), training=training)
 
   def _embeddings_to_logits(
       self, src_embedding: jax.Array, trg_embedding: jax.Array
-  ):
+  ) -> jax.Array:
     return jnp.sum(src_embedding * trg_embedding, axis=-1)
 
   def __call__(
       self, batch: Batch, training: bool
   ) -> tuple[jax.Array, jax.Array]:
-    """Computes positive and negative logits for a training batch."""
+    """Computes positive and explicit-negative logits for a training batch."""
 
     log.info("...Tracing model")
 
-    # Encode the graphs
-    pos_src_embedding = self.src_encoder(
-        (batch.positive_source_graph, batch.positive_source_offset),
+    pos_src_embedding = self._encode_source(
+        batch.positive_source_graph,
+        batch.positive_source_offset,
         training=training,
     )
-    pos_trg_embedding = self.trg_encoder(
-        (batch.positive_target_graph, batch.positive_target_offset),
+    pos_trg_embedding = self._encode_target(
+        batch.positive_target_graph,
+        batch.positive_target_offset,
         training=training,
     )
-    neg_trg_embedding = self.trg_encoder(
-        (batch.negative_target_graph, batch.negative_target_offset),
+    neg_trg_embedding = self._encode_target(
+        batch.negative_target_graph,
+        batch.negative_target_offset,
         training=training,
     )
 
-    # Match the negatives to the positives
+    # Match explicit negatives to positives.
     num_negatives_per_positive = (
         neg_trg_embedding.shape[0] // pos_trg_embedding.shape[0]
     )
@@ -244,16 +317,15 @@ class CoreModel(nn.Module):
     return positive_logits, negative_logits
 
   def call_inference(self, batch: InferenceBatch) -> jax.Array:
-    """Computes logics for an inference batch."""
+    """Computes logits for an inference batch."""
 
     log.info("...Tracing inference model")
 
-    # Encode the graphs
-    src_embedding = self.src_encoder(
-        (batch.source_graph, batch.source_offset), training=False
+    src_embedding = self._encode_source(
+        batch.source_graph, batch.source_offset, training=False
     )
-    trg_embedding = self.trg_encoder(
-        (batch.target_graph, batch.target_offset), training=False
+    trg_embedding = self._encode_target(
+        batch.target_graph, batch.target_offset, training=False
     )
     return self._embeddings_to_logits(src_embedding, trg_embedding)
 
@@ -261,10 +333,10 @@ class CoreModel(nn.Module):
       self, graph: jax_in_memory_graph_lib.JaxInMemoryGraph, offset: jax.Array
   ) -> jax.Array:
     """Computes embeddings for source nodes."""
-    return self.src_encoder((graph, offset), training=False)
+    return self._encode_source(graph, offset, training=False)
 
   def call_trg_encoder(
       self, graph: jax_in_memory_graph_lib.JaxInMemoryGraph, offset: jax.Array
   ) -> jax.Array:
     """Computes embeddings for target nodes."""
-    return self.trg_encoder((graph, offset), training=False)
+    return self._encode_target(graph, offset, training=False)

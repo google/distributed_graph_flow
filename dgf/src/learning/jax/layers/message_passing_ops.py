@@ -188,6 +188,49 @@ def node_degrees(
   )
 
 
+def segment_statistics_pool(
+    edge_values: jt.Float[jt.Array, "num_edges dims"],
+    target_idxs: jt.Int[jt.Array, " num_edges"],
+    num_dst_nodes: int,
+    indices_are_sorted: bool = False,
+) -> jt.Float[jt.Array, "num_dst_nodes out_dims"]:
+  """Summarizes incoming edge values of each target node as [mean, std, log-count].
+
+  Args:
+    edge_values: Value of each edge, shape [num_edges, dims].
+    target_idxs: Target node of each edge, shape [num_edges].
+    num_dst_nodes: Number of target nodes.
+    indices_are_sorted: Whether target_idxs is sorted.
+
+  Returns:
+    Concatenated [mean, std, log(1 + count)] per target node, shape
+    [num_dst_nodes, 2 * dims + 1], in edge_values.dtype.
+  """
+  values = edge_values.astype(common.DEFAULT_POINTWISE_NORM_PRECISION)
+
+  def sum_by_target(
+      per_edge: jt.Float[jt.Array, "num_edges dims"],
+  ) -> jt.Float[jt.Array, "num_dst_nodes dims"]:
+    return jax.ops.segment_sum(
+        per_edge,
+        target_idxs,
+        num_dst_nodes,
+        indices_are_sorted=indices_are_sorted,
+    )
+
+  counts = node_degrees(
+      target_idxs, num_dst_nodes, values.dtype, indices_are_sorted
+  )
+  # Nodes with no incoming edges have zero sums, so any non-zero divisor works.
+  safe_counts = jnp.maximum(counts, 1.0)
+  mean = sum_by_target(values) / safe_counts
+  variance = sum_by_target(jnp.square(values - mean[target_idxs])) / safe_counts
+  std = jnp.sqrt(variance + SET_STATISTICS_EPSILON)
+  return jnp.concatenate([mean, std, jnp.log1p(counts)], axis=-1).astype(
+      edge_values.dtype
+  )
+
+
 def set_statistics_pool(
     source_values: jt.Float[jt.Array, "num_src_nodes dims"],
     source_idxs: jt.Int[jt.Array, " num_edges"],
@@ -243,30 +286,11 @@ def set_statistics_pool(
     The concatenated [mean, std, log(1 + count)] of each target node, of shape
     [num_dst_nodes, 2 * dims + 1].
   """
-  values = source_values[source_idxs].astype(
-      common.DEFAULT_POINTWISE_NORM_PRECISION
-  )
-
-  def sum_by_target(
-      edge_values: jt.Float[jt.Array, "num_edges dims"],
-  ) -> jt.Float[jt.Array, "num_dst_nodes dims"]:
-    return jax.ops.segment_sum(
-        edge_values,
-        target_idxs,
-        num_dst_nodes,
-        indices_are_sorted=indices_are_sorted,
-    )
-
-  counts = node_degrees(
-      target_idxs, num_dst_nodes, values.dtype, indices_are_sorted
-  )
-  # Nodes without sources have zero sums: Any non-zero divisor gives zero.
-  safe_counts = jnp.maximum(counts, 1.0)
-  mean = sum_by_target(values) / safe_counts
-  variance = sum_by_target(jnp.square(values - mean[target_idxs])) / safe_counts
-  std = jnp.sqrt(variance + SET_STATISTICS_EPSILON)
-  return jnp.concatenate([mean, std, jnp.log1p(counts)], axis=-1).astype(
-      source_values.dtype
+  return segment_statistics_pool(
+      source_values[source_idxs],
+      target_idxs=target_idxs,
+      num_dst_nodes=num_dst_nodes,
+      indices_are_sorted=indices_are_sorted,
   )
 
 
