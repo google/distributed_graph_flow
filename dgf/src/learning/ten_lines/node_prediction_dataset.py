@@ -744,7 +744,7 @@ def compute_train_and_valid_node_idxs(
 
 def prepare_datasets(
     graph: common.Graph,
-    valid_graph: common.Graph,
+    valid_graph: common.Graph | None,
     schema: schema_lib.GraphSchema,
     target_nodeset: str,
     random_seed: int,
@@ -799,6 +799,23 @@ def prepare_datasets(
   # Small seed sets are repeated to fill at least one batch.
   train_seed_node_idxs = repeat_to_batch_size(train_seed_node_idxs, batch_size)
   valid_seed_node_idxs = repeat_to_batch_size(valid_seed_node_idxs, batch_size)
+  effective_valid_graph = valid_graph if valid_graph is not None else graph
+  if cache_valid_dataset:
+    if (
+        valid_seed_node_idxs is None
+        and isinstance(effective_valid_graph, in_memory_graph_lib.InMemoryGraph)
+    ):
+      num_valid_nodes = effective_valid_graph.node_sets[
+          target_nodeset
+      ].num_nodes
+      if num_valid_nodes:
+        # Materialize all validation indices so cached truncation is unbiased.
+        valid_seed_node_idxs = np.arange(num_valid_nodes)
+    if valid_seed_node_idxs is not None:
+      # Permute cached validation seeds so prefix truncation is unbiased.
+      valid_seed_node_idxs = np.random.default_rng(random_seed).permutation(
+          valid_seed_node_idxs
+      )
 
   if sampling_plan is None:
     sampling_config = sampling_config_lib.SimpleSamplingConfig(
@@ -807,6 +824,7 @@ def prepare_datasets(
         hop_width=sampling_width,
         reverse=True,
         temporal_sampling=temporal_sampling,
+        temporal_strategy=sampling_config_lib.TemporalStrategy.AUTO,
     )
     sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
         sampling_config, schema

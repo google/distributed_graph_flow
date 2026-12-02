@@ -24,7 +24,6 @@ from dgf.src.transform import conform as conform_lib
 import numpy as np
 import pandas as pd
 
-
 # `pd.api.types.infer_dtype` results (missing values skipped) of object
 # columns that hold only numbers and missing values.
 _NULLABLE_NUMERIC_INFERRED_TYPES = (
@@ -64,6 +63,8 @@ def _infer_feature_schema(
         semantic = schema_lib.FeatureSemantic.EMBEDDING
       else:
         semantic = schema_lib.FeatureSemantic.NUMERICAL
+    elif fmt == schema_lib.FeatureFormat.BOOL:
+      semantic = schema_lib.FeatureSemantic.CATEGORICAL
     elif fmt == schema_lib.FeatureFormat.BYTES:
       if text_detection.looks_like_text(arr):
         semantic = schema_lib.FeatureSemantic.TEXT
@@ -81,15 +82,28 @@ def _infer_feature_schema(
 
 def _column_to_numpy(values: Any) -> np.ndarray:
   """Converts a table column to a numpy array, without choosing a format."""
-  if isinstance(values, pd.Series):
+  if isinstance(values, (pd.Series, pd.api.extensions.ExtensionArray)):
+    if pd.api.types.is_bool_dtype(values.dtype):
+      return values.to_numpy(dtype=np.bool_, na_value=False)
+    if isinstance(values, pd.Series):
+      has_missing = values.hasnans
+    else:
+      has_missing = bool(values.isna().any())
     # Nullable pandas columns (e.g. Int64, Float64, string) hold pd.NA, which
     # numpy cannot store; they become object arrays with None.
-    if values.hasnans and isinstance(
+    if has_missing and isinstance(
         values.dtype, pd.api.extensions.ExtensionDtype
     ):
       return values.to_numpy(dtype=object, na_value=None)
-    return values.to_numpy()
-  return np.asarray(values)
+    arr = values.to_numpy()
+  else:
+    arr = np.asarray(values)
+  if (
+      arr.dtype == np.object_
+      and pd.api.types.infer_dtype(arr, skipna=True) == "boolean"
+  ):
+    return np.where(pd.isna(arr), False, arr).astype(np.bool_)
+  return arr
 
 
 def table2graph(
@@ -119,8 +133,9 @@ def table2graph(
       features.
 
   Missing values: numeric columns with missing values (None, pd.NA, NaN) get
-  the FLOAT_64 format and NaN for missing. Missing values in string/bytes
-  columns are replaced with `b""`.
+  the FLOAT_64 format and NaN for missing. Missing values in boolean columns
+  are replaced with False while keeping the BOOL format. Missing values in
+  string/bytes columns are replaced with empty bytes.
 
   Returns:
     A tuple of (InMemoryGraph, GraphSchema).
