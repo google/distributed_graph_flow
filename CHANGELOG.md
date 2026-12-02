@@ -11,6 +11,7 @@
 - Add `model.analyze()` for feature importance and structural sensitivity analysis.
 - Add `dgf.sampling.BigQueryGraphSampler` and `dgf.sampling.create_bigquery_view_from_spanner` for BigQuery and Spanner Graph sampling.
 - Add `dgf.transform.canonicalize_graph` and `dgf.transform.perturb`.
+- Add `dgf.util.split_train_valid` and `dgf.util.split_train_valid_temporal` to split data into training and validation sets.
 - Add TensorFlow Hub, TensorFlow Text, and Keras Hub text embedding normalizers.
 - Speed up in-memory subgraph sampling, feature gathering, and GATv2 backward pass.
 

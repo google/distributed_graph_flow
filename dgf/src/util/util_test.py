@@ -225,8 +225,10 @@ class SplitTrainValidTest(parameterized.TestCase):
     self.assertLen(train_idxs, 8)
     mock_warning.assert_called_once()
     message = mock_warning.call_args[0][0] % mock_warning.call_args[0][1:]
-    self.assertIn("truncated from 5 to 2 nodes", message)
-    self.assertIn("extra nodes are used for training instead", message)
+    self.assertIn("truncated from 5 to 2 examples", message)
+    self.assertIn("(max_num_valid_examples)", message)
+    self.assertIn("extra examples are used for training instead", message)
+    self.assertNotIn("`", message)
 
   @mock.patch("dgf.src.util.util.log.warning")
   def test_no_truncation_warning(self, mock_warning):
@@ -312,6 +314,43 @@ class SplitTrainValidTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(train_idxs, np.array([0, 2]))
     np.testing.assert_array_equal(valid_idxs, np.array([1, 3]))
+
+  def test_split_temporal_column_of_creation_times(self):
+    # Same values as in test_split_temporal_ordering, with shape [N, 1].
+    creation_times = np.array([[100], [10], [50], [20], [80], [40]])
+    train_idxs, valid_idxs = util.split_train_valid_temporal(
+        creation_times, validation_ratio=2 / 6
+    )
+    np.testing.assert_array_equal(train_idxs, np.array([1, 3, 5, 2]))
+    np.testing.assert_array_equal(valid_idxs, np.array([4, 0]))
+
+  @mock.patch("dgf.src.util.util.log.info")
+  def test_split_temporal_column_of_creation_times_verbose(self, mock_info):
+    util.split_train_valid_temporal(
+        np.array([[1000], [1800000000], [1700000000], [2000]]),
+        validation_ratio=0.5,
+    )
+    message = mock_info.call_args[0][0] % mock_info.call_args[0][1:]
+    self.assertIn("split timestamp: 1700000000 (2023-11-14", message)
+
+  @parameterized.named_parameters(
+      ("two_columns", np.zeros((6, 2))),
+      ("row", np.zeros((1, 6))),
+      ("three_dimensions", np.zeros((6, 1, 1))),
+      ("scalar", np.array(5)),
+  )
+  def test_split_temporal_invalid_shape(self, creation_times):
+    with self.assertRaisesRegex(
+        ValueError, r"creation_times must be of shape \[N\] or \[N, 1\]"
+    ):
+      util.split_train_valid_temporal(creation_times, validation_ratio=0.5)
+
+  @parameterized.parameters(-0.1, 1.5, float("nan"))
+  def test_invalid_validation_ratio(self, validation_ratio):
+    with self.assertRaisesRegex(ValueError, "must be between 0 and 1"):
+      util.split_train_valid(10, validation_ratio, random_seed=42)
+    with self.assertRaisesRegex(ValueError, "must be between 0 and 1"):
+      util.split_train_valid_temporal(np.arange(10), validation_ratio)
 
   @parameterized.named_parameters(
       ("cap_by_max", 10, 0.5, 1, 2, 2, 8),
