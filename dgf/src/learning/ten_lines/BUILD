@@ -365,6 +365,21 @@ py_library(
 )
 
 py_library(
+    name = "embedding_analysis",
+    srcs = ["embedding_analysis.py"],
+    deps = [
+        "//dgf/src/analyse:embedding",
+        "//dgf/src/analyse:schema",
+        "//dgf/src/data:in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/io:feature_format",
+        "//dgf/src/util:log",
+        # numpy dep,
+        # pandas dep,
+    ],
+)
+
+py_library(
     name = "node_embedding_model",
     srcs = ["node_embedding_model.py"],
     deps = [
@@ -659,6 +674,19 @@ py_test(
         # jax dep,
         # numpy dep,
         # optax dep,
+    ],
+)
+
+py_test(
+    name = "embedding_analysis_test",
+    srcs = ["embedding_analysis_test.py"],
+    deps = [
+        ":embedding_analysis",
+        # absl/testing:absltest dep,
+        "//dgf/src/data:in_memory_graph",
+        "//dgf/src/data:schema",
+        # numpy dep,
+        # pandas dep,
     ],
 )
 
