@@ -17,15 +17,20 @@
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import jax_in_memory_graph
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import jax as jax_io_lib
 from dgf.src.learning.jax.layers import preprocess as lib
 from dgf.src.learning.jax.layers import timeseries_cnn
+from dgf.src.transform import merge as merge_lib
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
 class LayersTest(parameterized.TestCase):
@@ -1049,6 +1054,486 @@ class TimeseriesEncoderConfigTest(parameterized.TestCase):
     other_config = lib.EmbedFeatureSetConfig()
 
     self.assertIsNot(config.timeseries_encoder, other_config.timeseries_encoder)
+
+
+def _four_case_degree_schema() -> schema_lib.GraphSchema:
+  """Returns a heterogeneous schema covering all 4 feature/degree cases."""
+  return schema_lib.GraphSchema(
+      node_sets={
+          "paper": schema_lib.NodeSchema(
+              features={
+                  "embed": schema_lib.FeatureSchema(
+                      format=schema_lib.FeatureFormat.FLOAT_32,
+                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                      shape=(3,),
+                  )
+              }
+          ),
+          "author": schema_lib.NodeSchema(features={}),
+          "isolated_featured": schema_lib.NodeSchema(
+              features={
+                  "embed": schema_lib.FeatureSchema(
+                      format=schema_lib.FeatureFormat.FLOAT_32,
+                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                      shape=(2,),
+                  )
+              }
+          ),
+          "isolated_featureless": schema_lib.NodeSchema(features={}),
+      },
+      edge_sets={
+          "cites": schema_lib.EdgeSchema(source="paper", target="paper"),
+          "writes": schema_lib.EdgeSchema(source="author", target="paper"),
+      },
+  )
+
+
+class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
+
+  def test_embed_graph_include_node_degrees_all_four_nodeset_cases(self):
+    schema = _four_case_degree_schema()
+    paper_embed = jnp.array(
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=jnp.float32
+    )
+    isolated_embed = jnp.array([[-1.0, 0.5], [2.5, -3.0]], dtype=jnp.float32)
+    # cites: (0->0) self-loop, (0->1) multi-edge x2, (2->1).
+    # paper out_deg = [3, 0, 1], in_deg = [1, 3, 0].
+    cites_adj = jnp.array([[0, 0, 0, 2], [0, 1, 1, 1]], dtype=jnp.int32)
+    # writes: (0->1), (0->2), (1->1).
+    # author (3 nodes) out_deg = [2, 1, 0]; paper in_deg = [0, 2, 1].
+    writes_adj = jnp.array([[0, 0, 1], [1, 2, 1]], dtype=jnp.int32)
+
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "paper": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=3, features={"embed": paper_embed}
+            ),
+            "author": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=3, features={}
+            ),
+            "isolated_featured": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2, features={"embed": isolated_embed}
+            ),
+            "isolated_featureless": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2, features={}
+            ),
+        },
+        edge_sets={
+            "cites": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=cites_adj
+            ),
+            "writes": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=writes_adj
+            ),
+        },
+    )
+
+    config = lib.EmbedGraphConfig(include_node_degrees=True)
+    out_schema = config.output_schema(schema)
+    self.assertEqual(
+        out_schema.node_sets["paper"].features["embedding"].shape, (6,)
+    )
+    self.assertEqual(
+        out_schema.node_sets["author"].features["embedding"].shape, (1,)
+    )
+    self.assertEqual(
+        out_schema.node_sets["isolated_featured"].features["embedding"].shape,
+        (2,),
+    )
+    self.assertEqual(
+        out_schema.node_sets["isolated_featureless"]
+        .features["embedding"]
+        .shape,
+        (1,),
+    )
+
+    model = config.make(schema=schema)
+    variables = model.init(jax.random.PRNGKey(0), graph, training=False)
+    output_graph = model.apply(variables, graph, training=False)
+    in_memory_graph_validate_lib.validate_graph(
+        jax_io_lib.jax_graph_to_graph(output_graph),
+        out_schema,
+        raise_on_warning=False,
+    )
+
+    expected_paper = np.concatenate(
+        [
+            np.asarray(paper_embed),
+            np.log1p([[3.0], [0.0], [1.0]]),
+            np.log1p([[1.0], [3.0], [0.0]]),
+            np.log1p([[0.0], [2.0], [1.0]]),
+        ],
+        axis=-1,
+    )
+    np.testing.assert_allclose(
+        output_graph.node_sets["paper"].features["embedding"],
+        expected_paper,
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        output_graph.node_sets["author"].features["embedding"],
+        np.log1p([[2.0], [1.0], [0.0]]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        output_graph.node_sets["isolated_featured"].features["embedding"],
+        np.asarray(isolated_embed),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_array_equal(
+        output_graph.node_sets["isolated_featureless"].features["embedding"],
+        np.ones((2, 1), dtype=np.float32),
+    )
+
+  def test_embed_graph_include_node_degrees_empty_adjacencies(self):
+    schema = _four_case_degree_schema()
+    empty_adj = jnp.zeros((2, 0), dtype=jnp.int32)
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "paper": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2,
+                features={"embed": jnp.ones((2, 3), dtype=jnp.float32)},
+            ),
+            "author": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2, features={}
+            ),
+            "isolated_featured": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2,
+                features={"embed": jnp.ones((2, 2), dtype=jnp.float32)},
+            ),
+            "isolated_featureless": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2, features={}
+            ),
+        },
+        edge_sets={
+            "cites": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=empty_adj
+            ),
+            "writes": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=empty_adj
+            ),
+        },
+    )
+    config = lib.EmbedGraphConfig(include_node_degrees=True)
+    model = config.make(schema=schema)
+    variables = model.init(jax.random.PRNGKey(0), graph, training=False)
+    output_graph = model.apply(variables, graph, training=False)
+
+    paper_out = output_graph.node_sets["paper"].features["embedding"]
+    author_out = output_graph.node_sets["author"].features["embedding"]
+    self.assertEqual(paper_out.dtype, jnp.float32)
+    self.assertEqual(author_out.dtype, jnp.float32)
+    np.testing.assert_array_equal(paper_out[:, 3:], np.zeros((2, 3)))
+    np.testing.assert_array_equal(author_out, np.zeros((2, 1)))
+
+  def test_embed_graph_include_node_degrees_ignores_sentinel_padding_and_grad_finite(
+      self,
+  ):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "embed": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(3,),
+                    )
+                }
+            ),
+            "author": schema_lib.NodeSchema(features={}),
+        },
+        edge_sets={
+            "cites": schema_lib.EdgeSchema(source="paper", target="paper"),
+            "writes": schema_lib.EdgeSchema(source="author", target="paper"),
+        },
+    )
+    unpadded_np = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "paper": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=3,
+                features={
+                    "embed": np.array(
+                        [[1.0, -2.0, 0.5], [0.0, 3.0, -1.0], [2.0, 1.0, 4.0]],
+                        dtype=np.float32,
+                    )
+                },
+            ),
+            "author": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={}
+            ),
+        },
+        edge_sets={
+            "cites": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 2]], dtype=np.int32)
+            ),
+            "writes": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 0, 1], [0, 2, 1]], dtype=np.int32)
+            ),
+        },
+    )
+    padding = padding_lib.Padding(
+        node_sets={
+            "paper": padding_lib.NodeSetPadding(num_nodes=7),
+            "author": padding_lib.NodeSetPadding(num_nodes=5),
+        },
+        edge_sets={
+            "cites": padding_lib.EdgeSetPadding(num_edges=9),
+            "writes": padding_lib.EdgeSetPadding(num_edges=10),
+        },
+    )
+    padded_np, _ = merge_lib.GraphMerger(schema, padding)([unpadded_np])
+
+    unpadded_jax = jax_io_lib.graph_to_jax_graph(unpadded_np)
+    padded_jax = jax_io_lib.graph_to_jax_graph(padded_np)
+
+    class _EmbedAndProject(nn.Module):
+      graph_schema: schema_lib.GraphSchema
+
+      @nn.compact
+      def __call__(
+          self, graph: jax_in_memory_graph.JaxInMemoryGraph
+      ) -> dict[str, jax.Array]:
+        embedded = lib.EmbedGraphConfig(include_node_degrees=True).make(
+            schema=self.graph_schema
+        )(graph, training=False)
+        outputs = {}
+        for nodeset_name in self.graph_schema.node_sets:
+          x = embedded.node_sets[nodeset_name].features["embedding"]
+          x = nn.Dense(8, name=f"dense_{nodeset_name}")(x)
+          x = nn.LayerNorm(name=f"ln_{nodeset_name}")(x)
+          outputs[nodeset_name] = x
+        return outputs
+
+    net = _EmbedAndProject(graph_schema=schema)
+    variables = net.init(jax.random.PRNGKey(0), unpadded_jax)
+    unpadded_out = net.apply(variables, unpadded_jax)
+    padded_out = net.apply(variables, padded_jax)
+
+    np.testing.assert_allclose(
+        padded_out["paper"][:3], unpadded_out["paper"], rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        padded_out["author"][:2], unpadded_out["author"], rtol=1e-6, atol=1e-6
+    )
+    self.assertTrue(np.all(np.isfinite(padded_out["paper"][3:])))
+    self.assertTrue(np.all(np.isfinite(padded_out["author"][2:])))
+
+    def loss_fn(params):
+      out = net.apply({"params": params}, padded_jax)
+      return jnp.sum(out["paper"][:3] ** 2) + jnp.sum(out["author"][:2] ** 2)
+
+    grads = jax.grad(loss_fn)(variables["params"])
+    for leaf in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(np.all(np.isfinite(leaf)))
+
+  def test_embed_feature_groups_normalize_embeddings(self):
+    input_schema = {
+        "emb_a": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(8,),
+        ),
+        "emb_b": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(4,),
+        ),
+        "cat_c": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.INTEGER_32,
+            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+            num_categorical_values=6,
+        ),
+    }
+    k1, k2 = jax.random.split(jax.random.PRNGKey(11))
+    input_data = {
+        "emb_a": 100.0 * jax.random.normal(k1, (5, 8), dtype=jnp.float32),
+        "emb_b": 0.01 * jax.random.normal(k2, (5, 4), dtype=jnp.float32),
+        "cat_c": jnp.array([0, 1, 2, 3, 4], dtype=jnp.int32),
+    }
+
+    norm_embedder = lib.EmbedFeatureGroupsConfig(
+        categorical_feature_embedding_dim=6, normalize_embeddings=True
+    ).make(schema=input_schema)
+    variables = norm_embedder.init(
+        jax.random.PRNGKey(0), input_data, training=False
+    )
+    self.assertIn("embedding_layer_norm", variables["params"])
+    outputs = norm_embedder.apply(variables, input_data, training=False)
+    embedding = outputs["embedding"]
+    self.assertEqual(embedding.shape, (5, 18))
+
+    dense_slice = embedding[:, :12]
+    np.testing.assert_allclose(
+        jnp.mean(dense_slice, axis=-1), jnp.zeros((5,)), atol=1e-5
+    )
+    np.testing.assert_allclose(
+        jnp.var(dense_slice, axis=-1), jnp.ones((5,)), rtol=1e-4, atol=1e-4
+    )
+    expected_cat = variables["params"]["embed_cat_c"]["embedding"][
+        input_data["cat_c"]
+    ]
+    np.testing.assert_allclose(
+        embedding[:, 12:], expected_cat, rtol=1e-6, atol=1e-6
+    )
+
+    fs_config = lib.EmbedFeatureSetConfig(
+        categorical_feature_embedding_dim=6, normalize_embeddings=True
+    )
+    fs_embedder = fs_config.make(schema=input_schema)
+    fs_vars = fs_embedder.init(
+        jax.random.PRNGKey(0), input_data, training=False
+    )
+    fs_out = fs_embedder.apply(fs_vars, input_data, training=False)
+    self.assertEqual(fs_out.shape, (5, 18))
+    np.testing.assert_allclose(
+        jnp.mean(fs_out[:, :12], axis=-1), jnp.zeros((5,)), atol=1e-5
+    )
+
+  def test_embed_feature_groups_normalize_embeddings_edge_cases(self):
+    # 1. Empty, categorical-only, and timeseries-only: no LayerNorm created.
+    for schema_case, data_case in (
+        ({}, {}),
+        (
+            {
+                "cat": schema_lib.FeatureSchema(
+                    format=schema_lib.FeatureFormat.INTEGER_32,
+                    semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                    num_categorical_values=5,
+                )
+            },
+            {"cat": jnp.array([1, 2, 3], dtype=jnp.int32)},
+        ),
+        (
+            {
+                "ts": schema_lib.FeatureSchema(
+                    format=schema_lib.FeatureFormat.FLOAT_32,
+                    semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                    shape=(4, 2),
+                    is_timeseries=True,
+                )
+            },
+            {"ts": jnp.ones((3, 4, 2), dtype=jnp.float32)},
+        ),
+    ):
+      embedder = lib.EmbedFeatureGroupsConfig(normalize_embeddings=True).make(
+          schema=schema_case
+      )
+      variables = embedder.init(
+          jax.random.PRNGKey(0), data_case, training=False
+      )
+      self.assertNotIn("embedding_layer_norm", variables.get("params", {}))
+
+    # 2. Single 1D scalar EMBEDDING feature: preserved without collapsing to 0.
+    scalar_schema = {
+        "scalar": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        )
+    }
+    scalar_values = jnp.array([1.0, -1.0, 2.0], dtype=jnp.float32)
+    scalar_embedder = lib.EmbedFeatureGroupsConfig(
+        normalize_embeddings=True
+    ).make(schema=scalar_schema)
+    scalar_vars = scalar_embedder.init(
+        jax.random.PRNGKey(0), {"scalar": scalar_values}, training=False
+    )
+    self.assertNotIn("embedding_layer_norm", scalar_vars.get("params", {}))
+    scalar_out = scalar_embedder.apply(
+        scalar_vars, {"scalar": scalar_values}, training=False
+    )["embedding"]
+    np.testing.assert_allclose(
+        scalar_out, jnp.expand_dims(scalar_values, axis=1), rtol=1e-6, atol=1e-6
+    )
+
+    # 3. Combined include_node_degrees=True + normalize_embeddings=True does not
+    # collapse 1-edgeset featureless nodesets.
+    graph_schema = schema_lib.GraphSchema(
+        node_sets={
+            "author": schema_lib.NodeSchema(features={}),
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "embed": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(4,),
+                    )
+                }
+            ),
+        },
+        edge_sets={
+            "writes": schema_lib.EdgeSchema(source="author", target="paper")
+        },
+    )
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "author": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=3, features={}
+            ),
+            "paper": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2,
+                features={
+                    "embed": jnp.array(
+                        [[1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]],
+                        dtype=jnp.float32,
+                    )
+                },
+            ),
+        },
+        edge_sets={
+            "writes": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=jnp.array([[0, 0, 1], [0, 1, 1]], dtype=jnp.int32)
+            )
+        },
+    )
+    both_config = lib.EmbedGraphConfig(
+        include_node_degrees=True,
+        feature_embedder=lib.EmbedFeatureSetConfig(normalize_embeddings=True),
+    )
+    both_model = both_config.make(schema=graph_schema)
+    both_vars = both_model.init(jax.random.PRNGKey(0), graph, training=False)
+    both_out = both_model.apply(both_vars, graph, training=False)
+    np.testing.assert_allclose(
+        both_out.node_sets["author"].features["embedding"],
+        np.log1p([[2.0], [1.0], [0.0]]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+  def test_embed_graph_architecture_and_json_round_trip(self):
+    default_cfg = lib.EmbedGraphConfig()
+    self.assertEqual(default_cfg.architecture(), "EmbedGraph(cat-embedding=64)")
+    self.assertEqual(
+        lib.EmbedGraphConfig.from_json(default_cfg.to_json()), default_cfg
+    )
+
+    enabled_cfg = lib.EmbedGraphConfig(
+        include_node_degrees=True,
+        feature_embedder=lib.EmbedFeatureSetConfig(
+            categorical_feature_embedding_dim=32,
+            normalize_embeddings=True,
+        ),
+    )
+    self.assertEqual(
+        enabled_cfg.architecture(),
+        "EmbedGraph(cat-embedding=32, normalize-embeddings=True,"
+        " node-degrees=True)",
+    )
+    self.assertEqual(
+        lib.EmbedGraphConfig.from_json(enabled_cfg.to_json()), enabled_cfg
+    )
+
+    legacy_dict = default_cfg.to_dict()
+    legacy_dict.pop("include_node_degrees")
+    legacy_dict["feature_embedder"].pop("normalize_embeddings")
+    legacy_dict["feature_embedder"]["categorical_feature_embedding_dim"] = 16
+    legacy_cfg = lib.EmbedGraphConfig.from_dict(legacy_dict)
+    self.assertFalse(legacy_cfg.include_node_degrees)
+    self.assertFalse(legacy_cfg.feature_embedder.normalize_embeddings)
+    self.assertEqual(legacy_cfg.architecture(), "EmbedGraph(cat-embedding=16)")
 
 
 if __name__ == "__main__":

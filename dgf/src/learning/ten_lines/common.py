@@ -84,6 +84,10 @@ DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME = "predictions"
 # Name of the signature of the models exported with `to_tensorflow_saved_model`.
 TF_SAVED_MODEL_SIGNATURE_NAME = "serving_default"
 
+# Minimum static embedding width treated as a dense vector for row-wise
+# LayerNorm (smaller dense features are treated as scalars).
+_MIN_VECTOR_EMBEDDING_DIM = 8
+
 
 class Architecture(enum.Enum):
   HETEROGENEOUS_MESSAGE_PASSING = "HETEROGENEOUS_MESSAGE_PASSING"
@@ -594,8 +598,8 @@ class HParam:
       gradients are not clipped.
     dropout: The dropout rate used for training.
     message_aggregation: How the messages received by a node are aggregated. See
-      `hetero_gnn.MessageAggregation`. Only used by the
-      `HETEROGENEOUS_MESSAGE_PASSING` architecture.
+      hetero_gnn.MessageAggregation. Used by HETEROGENEOUS_MESSAGE_PASSING and
+      MT_ALBIS architectures.
     architecture: The architecture of the GNN model.
     timeseries_embedding_dim: The dimension of the embedding computed for each
       timeseries feature group.
@@ -726,11 +730,15 @@ def load_params(path: str) -> Any:
   )
 
 
-def build_gnn_config(hparams: HParam) -> jax_common.GenericLayer:
+def build_gnn_config(
+    hparams: HParam,
+    *,
+    mtalbis_message_aggregation: hetero_gnn.MessageAggregation | None = None,
+) -> hetero_gnn.HeterogeneousGraphConvolutionConfig:
   """Creates the GNN layer configuration from the hyper-parameters."""
 
   if hparams.architecture == Architecture.HETEROGENEOUS_MESSAGE_PASSING:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
         message_aggregation=hparams.message_aggregation,
@@ -739,37 +747,43 @@ def build_gnn_config(hparams: HParam) -> jax_common.GenericLayer:
   elif (
       hparams.architecture == Architecture.HETEROGENEOUS_GRAPH_ATTENTION_NETWORK
   ):
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.dot_product_attention(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.dot_product_attention(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
 
   elif hparams.architecture == Architecture.GRAPH_SAGE:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.graphsage(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.graphsage(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
 
   elif hparams.architecture == Architecture.GRAPH_CONVOLUTIONAL_NETWORK:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gcn(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gcn(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
 
   elif hparams.architecture == Architecture.GRAPH_ATTENTION_NETWORK:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gat(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gat(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
 
   elif hparams.architecture == Architecture.GRAPH_ATTENTION_NETWORK_V2:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gatv2(  # pyrefly: ignore[bad-return]
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.gatv2(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
 
   elif hparams.architecture == Architecture.MT_ALBIS:
-    return hetero_gnn.HeterogeneousGraphConvolutionConfig.mtalbis(  # pyrefly: ignore[bad-return]
+    if mtalbis_message_aggregation is not None:
+      return hetero_gnn.HeterogeneousGraphConvolutionConfig.mtalbis(
+          dims=hparams.node_embedding_dim,
+          dropout_rate=hparams.dropout,
+          message_aggregation=mtalbis_message_aggregation,
+      )
+    return hetero_gnn.HeterogeneousGraphConvolutionConfig.mtalbis(
         dims=hparams.node_embedding_dim,
         dropout_rate=hparams.dropout,
     )
@@ -778,6 +792,64 @@ def build_gnn_config(hparams: HParam) -> jax_common.GenericLayer:
     raise NotImplementedError(
         f"Unsupported GNN architecture: {hparams.architecture}"
     )
+
+
+def resolve_message_aggregation(
+    architecture: Architecture,
+    message_aggregation: hetero_gnn.MessageAggregation | str | None,
+) -> hetero_gnn.MessageAggregation:
+  """Resolves message_aggregation using architecture-specific defaults."""
+  if message_aggregation is not None:
+    return hetero_gnn.MessageAggregation(message_aggregation)
+  if architecture == Architecture.MT_ALBIS:
+    return hetero_gnn.MessageAggregation.MEAN_SUM
+  return hetero_gnn.MessageAggregation.SUM
+
+
+def clamp_warmup_steps(
+    warmup_steps: int | None, num_train_steps: int | None
+) -> int | None:
+  """Clamps warmup_steps to [0, num_train_steps - 1] when both are set."""
+  if warmup_steps is None or num_train_steps is None:
+    return warmup_steps
+  return min(max(0, warmup_steps), max(0, num_train_steps - 1))
+
+
+def should_normalize_vector_embeddings(schema: schema_lib.GraphSchema) -> bool:
+  """Returns True when dense static features are multi-dimensional vectors."""
+  has_vector_embedding = False
+  for nodeset_schema in schema.node_sets.values():
+    nodeset_vector_dim = 0
+    nodeset_scalar_count = 0
+    for feature_schema in nodeset_schema.features.values():
+      if (
+          feature_schema.is_timeseries
+          or feature_schema.is_creation_time
+          or feature_schema.semantic
+          in (
+              schema_lib.FeatureSemantic.MASK,
+              schema_lib.FeatureSemantic.PRIMARY_ID,
+              schema_lib.FeatureSemantic.CATEGORICAL,
+              schema_lib.FeatureSemantic.UNKNOWN,
+          )
+      ):
+        continue
+      if feature_schema.semantic == schema_lib.FeatureSemantic.TEXT:
+        nodeset_vector_dim += _MIN_VECTOR_EMBEDDING_DIM
+      elif (
+          feature_schema.semantic == schema_lib.FeatureSemantic.EMBEDDING
+          and feature_schema.static_size() >= _MIN_VECTOR_EMBEDDING_DIM
+      ):
+        nodeset_vector_dim += feature_schema.static_size()
+      else:
+        nodeset_scalar_count += 1
+    if nodeset_vector_dim == 0 and nodeset_scalar_count > 1:
+      # Multiple scalar numerical features become a single EMBEDDING vector;
+      # applying row-wise LayerNorm across them would erase shared magnitude.
+      return False
+    if nodeset_vector_dim > 0:
+      has_vector_embedding = True
+  return has_vector_embedding
 
 
 def build_timeseries_encoder_config(

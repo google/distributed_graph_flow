@@ -1,7 +1,8 @@
-EmbedGraph(cat-embedding=64)
+EmbedGraph(cat-embedding=64, node-degrees=True)
 Dense(8)
 Activation(silu)
 Norm(layer_norm)
+Dropout(0.25)
 Graph Convolution Block x2:
     X = ...
     MPNN:
@@ -15,7 +16,7 @@ Graph Convolution Block x2:
       Update(concat(X, messages)):
         Dense(8)
         Activation(silu)
-        Dropout(0.1)
+        Dropout(0.25)
         Dense(8)
     Residual(X)
     # Post MPNN
@@ -24,7 +25,18 @@ Graph Convolution Block x2:
     Dense(32)
     Activation(silu)
     Dense(8)
-    Dropout(0.1)
+    Dropout(0.25)
     Residual(X)
-Identity
+JumpingKnowledge(concat)
+Dense(8)
+Activation(silu)
+Norm(layer_norm)
+Dropout(0.25)
+X = ...
+Norm(layer_norm)
+Dense(16)
+Activation(silu)
+Dense(8)
+Dropout(0.25)
+Residual(X)
 Dense(3) # Classification head

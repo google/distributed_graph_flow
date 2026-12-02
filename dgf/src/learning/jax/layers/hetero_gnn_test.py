@@ -65,6 +65,9 @@ CONFIGS: dict[
     "mean_sum": lambda **kw: Config(
         dims=DIMS, message_aggregation=MessageAggregation.MEAN_SUM, **kw
     ),
+    "statistics": lambda **kw: Config(
+        dims=DIMS, message_aggregation=MessageAggregation.STATISTICS, **kw
+    ),
     "symmetric": lambda **kw: Config(
         dims=DIMS,
         message_aggregation=MessageAggregation.SYMMETRIC,
@@ -528,7 +531,10 @@ class HeteroGNNTest(parameterized.TestCase):
           "params": fast_to_basic_params(
               fast_vars["params"],
               ["e1_fwd"],
-              use_out_bias=fast_config.attention is not None,
+              use_out_bias=fast_config.message_aggregation in (
+                  MessageAggregation.ATTENTION,
+                  MessageAggregation.STATISTICS,
+              ),
           ),
       }
 
@@ -540,7 +546,9 @@ class HeteroGNNTest(parameterized.TestCase):
     self.assert_graphs_close(out_fast, out_basic, tolerance=1e-4)
     self.assert_graphs_close(grads_fast, grads_basic, tolerance=1e-4)
 
-  @parameterized.parameters("sum", "dot_product_attention", "gatv2")
+  @parameterized.parameters(
+      "sum", "statistics", "dot_product_attention", "gatv2"
+  )
   def test_non_lal_message_fallback(self, config: str):
     gnn = CONFIGS[config](
         message=standard.GenericBlockConfig("LA", dims=DIMS)
@@ -634,6 +642,85 @@ class HeteroGNNTest(parameterized.TestCase):
     ).make(SCHEMA)
     with self.assertRaisesRegex(ValueError, "same dimension"):
       gnn.init(jax.random.PRNGKey(0), make_graph(num_edges=4), training=False)
+
+  @parameterized.parameters(2, 30)
+  def test_statistics_aggregation_source_only_matches_basic(
+      self, num_edges: int
+  ):
+    fast = Config(
+        dims=DIMS,
+        plan=SINGLE_RELATION_PLAN,
+        message_aggregation=MessageAggregation.STATISTICS,
+        message_consumes_target=False,
+    ).make(SCHEMA)
+    basic = Config(
+        dims=DIMS,
+        plan=SINGLE_RELATION_PLAN,
+        message_aggregation=MessageAggregation.STATISTICS,
+        message_consumes_target=False,
+        force_basic_implementation=True,
+    ).make(SCHEMA)
+    graph = make_graph(num_edges=num_edges)
+    variables = fast.init(jax.random.PRNGKey(0), graph, training=False)
+    loss_fast, out_fast, grads_fast = loss_and_grads(fast, variables, graph)
+    loss_basic, out_basic, grads_basic = loss_and_grads(basic, variables, graph)
+    np.testing.assert_allclose(loss_fast, loss_basic, rtol=1e-4)
+    self.assert_graphs_close(out_fast, out_basic, tolerance=1e-4)
+    self.assert_graphs_close(grads_fast, grads_basic, tolerance=1e-4)
+
+  @parameterized.parameters(*RelationAggregation)
+  def test_statistics_aggregation_zero_edges(
+      self, relation_aggregation: RelationAggregation
+  ):
+    gnn = Config(
+        dims=DIMS,
+        message_aggregation=MessageAggregation.STATISTICS,
+        relation_aggregation=relation_aggregation,
+    ).make(SCHEMA)
+    graph = make_graph(num_edges=0)
+    variables = gnn.init(jax.random.PRNGKey(0), graph, training=False)
+    loss, out, grads = loss_and_grads(gnn, variables, graph)
+    self.assertTrue(np.isfinite(loss))
+    for nodeset_name, num_nodes in [
+        ("n1", NUM_N1_NODES),
+        ("n2", NUM_N2_NODES),
+    ]:
+      emb = out.node_sets[nodeset_name].features["embedding"]
+      grad_emb = grads.node_sets[nodeset_name].features["embedding"]
+      self.assertEqual(emb.shape, (num_nodes, DIMS))
+      self.assertTrue(np.all(np.isfinite(emb)))
+      self.assertTrue(np.all(np.isfinite(grad_emb)))
+
+  def test_mtalbis_statistics_json_round_trip_and_zero_dropout(self):
+    config = Config.mtalbis(
+        dims=DIMS,
+        dropout_rate=0.0,
+        message_aggregation=MessageAggregation.STATISTICS,
+    )
+    self.assertIn("Aggregation(statistics)", config.architecture())
+    restored = Config.from_json(config.to_json())  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(restored, config)
+
+    graph = make_graph(num_edges=10)
+    gnn = restored.make(SCHEMA)
+    variables = gnn.init(jax.random.PRNGKey(0), graph, training=False)
+    out = gnn.apply(variables, graph, training=True)
+    self.assertEqual(
+        out.node_sets["n2"].features["embedding"].shape, (NUM_N2_NODES, DIMS)
+    )
+
+    zero_drop_hmpnn = Config(
+        dims=DIMS,
+        dropout_rate=0.0,
+        message_aggregation=MessageAggregation.STATISTICS,
+    )
+    hmpnn = zero_drop_hmpnn.make(SCHEMA)
+    hmpnn_vars = hmpnn.init(jax.random.PRNGKey(1), graph, training=False)
+    hmpnn_out = hmpnn.apply(hmpnn_vars, graph, training=True)
+    self.assertEqual(
+        hmpnn_out.node_sets["n2"].features["embedding"].shape,
+        (NUM_N2_NODES, DIMS),
+    )
 
 
 if __name__ == "__main__":
