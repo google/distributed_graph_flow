@@ -179,6 +179,14 @@ class GraphMAETest(absltest.TestCase):
     )
     self.assertIn("DropEdges(drop_rate=0.5)", architecture)
     self.assertIn("Reconstruction head: embedding", architecture)
+    encoder_config = config.encoder_config()
+    self.assertEqual(encoder_config.conv, config.encoder_conv)
+    self.assertEqual(encoder_config.num_layers, 2)
+    self.assertEqual(encoder_config.target_nodeset, "n1")
+    self.assertIn(encoder_config.architecture(), architecture)
+    self.assertStartsWith(
+        encoder_config.architecture(), "Encoder GNN Block x2:\n    "
+    )
 
     model = config.make(schema)
 
@@ -208,6 +216,10 @@ class GraphMAETest(absltest.TestCase):
     )
 
     losses = graphmae.compute_losses(output, config)
+    test_util.assert_are_equal(self, config.compute_losses(output), losses)
+    test_util.assert_are_equal(
+        self, config.compute_metrics(output), graphmae.compute_metrics(output)
+    )
     self.assertAlmostEqual(
         float(losses.total()),
         float(losses.reconstruction + losses.variance + losses.covariance),
@@ -349,6 +361,69 @@ class GraphMAETest(absltest.TestCase):
     test_util.assert_are_equal(
         self, parent, _ParentConfig.from_json(parent.to_json())
     )
+
+
+class GraphMAEEncoderTest(absltest.TestCase):
+
+  def test_encoder(self):
+    num_nodes = 6
+    dims = 8
+    graph, schema = _make_embedded_hetero_graph(num_nodes=num_nodes, dims=dims)
+    config = graphmae.GraphMAEEncoderConfig(
+        conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(
+            dims=dims, message_pooling="sum"
+        ),
+        num_layers=2,
+        norm="layer_norm",
+        target_nodeset="n1",
+    )
+    test_util.assert_are_equal(
+        self, config, graphmae.GraphMAEEncoderConfig.from_json(config.to_json())
+    )
+    self.assertStartsWith(config.architecture(), "Encoder GNN Block x2:\n    ")
+    self.assertEndsWith(config.architecture(), "\nNorm(layer_norm)")
+
+    encoder = config.make(schema)
+    params = encoder.init(jax.random.PRNGKey(0), graph, training=False)
+    self.assertCountEqual(
+        params["params"],
+        ["encoder_layer_00", "encoder_layer_01"]
+        + [f"encoder_norm_{nodeset_name}" for nodeset_name in schema.node_sets],
+    )
+    enc_rep, enc_graph = encoder.apply(params, graph, training=False)
+    self.assertEqual(enc_rep.shape, (num_nodes, dims))
+    self.assertEqual(set(enc_graph.node_sets), set(schema.node_sets))
+    # The representations of the target nodeset are returned.
+    np.testing.assert_array_equal(
+        enc_rep, enc_graph.node_sets["n1"].features["embedding"]
+    )
+
+  def test_without_norm(self):
+    config = graphmae.GraphMAEEncoderConfig(
+        conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(dims=8),
+        num_layers=1,
+        norm=None,
+        target_nodeset="n1",
+    )
+    # The only normalizations are the ones inside of the GNN layers.
+    self.assertNotIn("\nNorm(", config.architecture())
+
+  def test_invalid_schema_raises(self):
+    _, schema = _make_embedded_hetero_graph(num_nodes=4, dims=8)
+    config = graphmae.GraphMAEEncoderConfig(
+        conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(dims=16),
+        num_layers=1,
+        norm=None,
+        target_nodeset="n1",
+    )
+    with self.assertRaisesRegex(ValueError, r"must have shape \(16,\)"):
+      config.make(schema)
+    with self.assertRaisesRegex(ValueError, "Target nodeset 'unknown'"):
+      dataclasses.replace(
+          config,
+          conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(dims=8),
+          target_nodeset="unknown",
+      ).check_schema(schema)
 
 
 class GraphMAEErrorTest(absltest.TestCase):

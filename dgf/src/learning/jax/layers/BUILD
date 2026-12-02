@@ -126,6 +126,7 @@ py_library(
     name = "graph_masking",
     srcs = ["graph_masking.py"],
     deps = [
+        ":registry",
         # dataclasses_json dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
