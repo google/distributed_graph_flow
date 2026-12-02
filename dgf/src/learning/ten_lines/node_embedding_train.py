@@ -273,7 +273,7 @@ def train_node_embedding_model(
     norm: str | None = "layer_norm",
     cache_valid_dataset: bool = True,
     time_aware: bool = False,
-    message_aggregation: hetero_gnn.MessageAggregation | str = "sum",
+    message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -407,8 +407,9 @@ def train_node_embedding_model(
       nodeset is required to have a creation timestamp, and the train and
       validation sets are split temporally instead of randomly.
     message_aggregation: How the messages received by a node are aggregated. One
-      of `hetero_gnn.MessageAggregation` or its string value ("sum", "mean" or
-      "symmetric").
+      of hetero_gnn.MessageAggregation or its string value (e.g. "sum", "mean",
+      "mean|sum", "mean|std|count", or "symmetric"). If None, defaults to
+      "mean|sum" for mtalbis and "sum" for other architectures.
     experimental_preprocess_core_model_config: Advanced option. An optional
       callable to modify the `CoreModelConfig` before it is used to build the
       core model.
@@ -593,7 +594,9 @@ def train_node_embedding_model(
         warmup_steps=warmup_steps,
         gradient_clip_norm=gradient_clip_norm,
         num_layers=num_layers,
-        message_aggregation=hetero_gnn.MessageAggregation(message_aggregation),
+        message_aggregation=common.resolve_message_aggregation(
+            architecture, message_aggregation
+        ),
         architecture=architecture,
         timeseries_encoder=timeseries_encoder,
         timeseries_embedding_dim=timeseries_embedding_dim,

@@ -75,8 +75,10 @@ def learning_rate_schedule(
   num_train_steps = num_train_steps or 100_000
   if warmup_steps is None:
     warmup_steps = min(200, 1 + num_train_steps // 5)
+  warmup_steps = min(warmup_steps, max(0, num_train_steps - 1))
   decay = optax.cosine_decay_schedule(
-      init_value=learning_rate, decay_steps=num_train_steps - warmup_steps
+      init_value=learning_rate,
+      decay_steps=max(1, num_train_steps - warmup_steps),
   )
   if warmup_steps == 0:
     return decay
