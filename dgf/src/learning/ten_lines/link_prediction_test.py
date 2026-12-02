@@ -1343,6 +1343,17 @@ class LinkPredictionRealLookingTemporal(parameterized.TestCase):
 
     cls.model = train_model()
 
+  def test_uses_last_temporal_strategy(self):
+    for plan in (
+        self.model.data().source_sampling_plan,
+        self.model.data().target_sampling_plan,
+    ):
+      self.assertNotEmpty(plan.root.children)
+      for edge in plan.root.children:
+        self.assertEqual(
+            edge.temporal_strategy, sampling_config_lib.TemporalStrategy.LAST
+        )
+
   def test_evaluate(self):
     evaluation = self.model.evaluate(self.graph)
     logging.info("evaluation:\n%s", evaluation)
