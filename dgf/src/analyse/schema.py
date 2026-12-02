@@ -320,7 +320,7 @@ def infer_schema_semantic(
         if graph is not None and nodeset_name in graph.node_sets
         else None
     )
-    _infer_features_semantic(
+    infer_features_semantic(
         nodeset_def.features,
         container_name=f"nodeset '{nodeset_name}'",
         raise_on_error=raise_on_error,
@@ -334,7 +334,7 @@ def infer_schema_semantic(
         if graph is not None and edgeset_name in graph.edge_sets
         else None
     )
-    _infer_features_semantic(
+    infer_features_semantic(
         edgeset_def.features,
         container_name=f"edgeset '{edgeset_name}'",
         raise_on_error=raise_on_error,
@@ -345,13 +345,25 @@ def infer_schema_semantic(
   return schema
 
 
-def _infer_features_semantic(
+def infer_features_semantic(
     features: schema_lib.FeatureSetSchema,
     container_name: str,
     raise_on_error: bool,
     verbose: bool,
     feature_values: in_memory_graph.Features | None = None,
-):
+) -> None:
+  """Detects in place the semantic of the features with UNKNOWN semantic.
+
+  See infer_schema_semantic for details.
+
+  Args:
+    features: Schema of the features of a nodeset or edgeset.
+    container_name: Name of the nodeset or edgeset, for the messages.
+    raise_on_error: Whether to raise, instead of logging a warning, if a
+      semantic cannot be inferred.
+    verbose: Print message about non-trivial decisions.
+    feature_values: Values of the features, to detect TEXT features.
+  """
   for feature_name, feature_schema in features.items():
     if feature_name.startswith("#"):
       if verbose:

@@ -106,6 +106,47 @@ def _make_sampling_plan(
   )
 
 
+def _sampled_node_features(random_seed: int) -> list[np.ndarray]:
+  """Samples batches from a graph where each node has several neighbors.
+
+  Args:
+    random_seed: Seed of the neighborhood sampling.
+
+  Returns:
+    The feature f of the nodes of each batch, which tells which neighbors were
+    sampled.
+  """
+  graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+  # Each node is connected to the 3 other nodes, and one of them is sampled.
+  sources, targets = np.nonzero(~np.eye(4, dtype=bool))
+  graph = in_memory_graph.InMemoryGraph(
+      node_sets=graph.node_sets,
+      edge_sets={
+          "e": in_memory_graph.InMemoryEdgeSet(
+              adjacency=np.stack([sources, targets]), features={}
+          )
+      },
+  )
+  batches = inference.generate_normalized_batches(
+      graph,
+      np.tile(np.arange(4, dtype=np.int32), 4),
+      schema=schema,
+      sampling_plan=_make_sampling_plan("n", schema, num_hops=2, hop_width=1),
+      padding=_make_padding({"n": 64}, {"e": 64}),
+      normalizer=_RecordingNormalizer(  # pyrefly: ignore[bad-argument-type]
+          accepted_kwargs=set()
+      ),
+      target_nodeset="n",
+      batch_size=4,
+      random_seed=random_seed,
+      verbose=0,
+  )
+  return [
+      np.asarray(batch.normalized_merged_graph.node_sets["n"].features["f"])
+      for batch in batches
+  ]
+
+
 class _RecordingNormalizer:
   """Minimal normalizer stub that records kwargs passed to `normalize_numpy`."""
 
@@ -224,6 +265,7 @@ class InferenceTest(absltest.TestCase):
             normalizer=normalizer,  # pyrefly: ignore[bad-argument-type]
             target_nodeset="n",
             batch_size=2,
+            random_seed=None,
             verbose=0,
         )
     )
@@ -242,6 +284,24 @@ class InferenceTest(absltest.TestCase):
       self.assertEqual(b.merged_seed_node_idxs.shape, (1,))
       self.assertEqual(b.jax_batch[1].shape, (1,))
       self.assertEqual(b.jax_batch[0].node_sets["n"].num_nodes, 4)
+
+  def test_generate_normalized_batches_random_seed(self):
+    first = _sampled_node_features(random_seed=1)
+    self.assertLen(first, 4)
+    # The same seed samples the same neighbors.
+    for batch, other_batch in zip(
+        first, _sampled_node_features(random_seed=1), strict=True
+    ):
+      np.testing.assert_array_equal(batch, other_batch)
+    # Another seed samples other neighbors.
+    self.assertFalse(
+        all(
+            np.array_equal(batch, other_batch)
+            for batch, other_batch in zip(
+                first, _sampled_node_features(random_seed=2), strict=True
+            )
+        )
+    )
 
   def test_generate_normalized_batches_temporal_sampling(self):
     graph, schema = gen_test_graph.generate_temporal_in_memory_graph(False)
@@ -262,6 +322,7 @@ class InferenceTest(absltest.TestCase):
             normalizer=normalizer,  # pyrefly: ignore[bad-argument-type]
             target_nodeset="n1",
             batch_size=2,
+            random_seed=None,
             temporal_sampling=True,
             verbose=0,
         )
@@ -303,6 +364,7 @@ class InferenceTest(absltest.TestCase):
               normalizer=normalizer,  # pyrefly: ignore[bad-argument-type]
               target_nodeset="n",
               batch_size=2,
+              random_seed=None,
               temporal_sampling=True,
               verbose=0,
           )

@@ -141,8 +141,28 @@ py_library(
     ],
 )
 
+py_library(
+    name = "embedding",
+    srcs = ["embedding.py"],
+    deps = [
+        # numpy dep,
+        # sklearn dep,
+        # umap dep,
+    ],
+)
+
 # Test
 # =========
+
+py_test(
+    name = "embedding_test",
+    srcs = ["embedding_test.py"],
+    deps = [
+        ":embedding",
+        # absl/testing:absltest dep,
+        # numpy dep,
+    ],
+)
 
 py_test(
     name = "feature_statistics_test",

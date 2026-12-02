@@ -451,6 +451,7 @@ class NodePredictionModel(common.Model):
         normalizer=live.normalizer,
         target_nodeset=task.target_nodeset,
         batch_size=batch_size,
+        random_seed=None,
         temporal_sampling=self._data.temporal_sampling,
         sampler_schema=sampler_schema,
         verbose=verbose,

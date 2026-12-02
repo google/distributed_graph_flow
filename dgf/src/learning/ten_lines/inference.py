@@ -171,6 +171,7 @@ def generate_normalized_batches(
     normalizer: normalize_lib.GraphNormalizer,
     target_nodeset: str,
     batch_size: int,
+    random_seed: int | None,
     temporal_sampling: bool = False,
     sampler_schema: schema_lib.GraphSchema | None = None,
     verbose: int = 2,
@@ -192,13 +193,15 @@ def generate_normalized_batches(
     normalizer: The fitted `GraphNormalizer`.
     target_nodeset: The target nodeset name.
     batch_size: Maximum number of seed nodes per merged batch.
+    random_seed: Seed of the neighborhood sampling. If None, the sampling
+      differs at each call.
     temporal_sampling: Whether temporal neighborhood sampling is enabled.
     sampler_schema: Optional schema passed to `create_sampler` (e.g. without the
       target label column during label-free inference). Defaults to `schema`.
     verbose: Verbosity level (`>= 2` shows a tqdm progress bar).
     progress_bar_desc: Description shown on the tqdm progress bar.
-    is_normalized: If true, the features of `graph` are already normalized
-      (and `sampler_schema` is the normalized schema).
+    is_normalized: If true, the features of graph are already normalized (and
+      sampler_schema is the normalized schema).
 
   Yields:
     `NormalizedBatch` instances in seed-node order.
@@ -212,6 +215,7 @@ def generate_normalized_batches(
       schema=sampler_schema,
       batch_size=batch_size,
       padding=padding,
+      seed=random_seed,
   )
 
   np_seed_node_idxs = np.asarray(seed_node_idxs)

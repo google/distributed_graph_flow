@@ -36,3 +36,5 @@ fastavro
 datasketch
 protobuf
 pyvis
+scikit-learn
+umap-learn

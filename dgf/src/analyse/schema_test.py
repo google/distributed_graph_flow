@@ -604,6 +604,51 @@ class SchemaTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "non-negative"):
       schema_lib.nodeset_distances(schema, "a", max_hops=-1)
 
+  def test_infer_features_semantic(self):
+    unknown = FeatureSemantic.UNKNOWN
+    features = {
+        feature_name: FeatureSchema(format=feature_format, semantic=unknown)
+        for feature_name, feature_format in {
+            "f_float": FeatureFormat.FLOAT_32,
+            "f_bool": FeatureFormat.BOOL,
+            "is_x": FeatureFormat.INTEGER_64,
+            "f_bytes": FeatureFormat.BYTES,
+            "sentence": FeatureFormat.BYTES,
+            "#id": FeatureFormat.BYTES,
+        }.items()
+    }
+    features["already_set"] = FeatureSchema(
+        format=FeatureFormat.FLOAT_32, semantic=FeatureSemantic.EMBEDDING
+    )
+    # 10 different sentences are detected as text.
+    sentences = [b"sentence number %d" % idx for idx in range(10)]
+    schema_lib.infer_features_semantic(
+        features,
+        container_name="nodeset 'nodes'",
+        raise_on_error=True,
+        verbose=False,
+        feature_values={
+            "f_bytes": np.array([b"a", b"b"] * 5),
+            "sentence": np.array(sentences),
+        },
+    )
+    self.assertEqual(
+        {
+            feature_name: feature_schema.semantic
+            for feature_name, feature_schema in features.items()
+        },
+        {
+            "f_float": FeatureSemantic.NUMERICAL,
+            "f_bool": FeatureSemantic.CATEGORICAL,
+            "is_x": FeatureSemantic.CATEGORICAL,
+            "f_bytes": FeatureSemantic.CATEGORICAL,
+            "sentence": FeatureSemantic.TEXT,
+            "#id": unknown,
+            "already_set": FeatureSemantic.EMBEDDING,
+        },
+    )
+    self.assertTrue(features["sentence"].is_utf8_string)
+
 
 if __name__ == "__main__":
   absltest.main()

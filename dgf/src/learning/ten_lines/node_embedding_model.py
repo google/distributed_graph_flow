@@ -450,7 +450,7 @@ class NodeEmbeddingModel(common.Model):
     live = self._get_live()
 
     for normalized_batch in self._generate_normalized_batches(
-        graph, seed_node_idxs, verbose=verbose
+        graph, seed_node_idxs, random_seed=None, verbose=verbose
     ):
       yield self._embed_normalized_batch(
           live, normalized_batch, to_host=to_host, verbose=verbose
@@ -500,9 +500,10 @@ class NodeEmbeddingModel(common.Model):
       graph: in_memory_graph.InMemoryGraph,
       seed_node_idxs: common.SeedNodeIdxs,
       *,
+      random_seed: int | None,
       verbose: int,
       progress_bar_desc: str = "Inference",
-  ) -> Iterator[inference.NormalizedBatch]:
+  ) -> util.BackgroundPrefetcher[inference.NormalizedBatch]:
     """Samples, normalizes, and prefetches batches from a full graph."""
     sampling_plan = self._require_sampling_plan()
     live = self._get_live()
@@ -528,6 +529,7 @@ class NodeEmbeddingModel(common.Model):
         normalizer=live.normalizer,
         target_nodeset=self.target_nodeset,
         batch_size=self._data.hparams.batch_size,
+        random_seed=random_seed,
         temporal_sampling=self._data.temporal_sampling,
         sampler_schema=sampler_schema,
         verbose=verbose,
@@ -535,7 +537,7 @@ class NodeEmbeddingModel(common.Model):
         is_normalized=is_normalized,
     )
     # The next batches are sampled and normalized while the model is applied.
-    return util.prefetch_iterator(
+    return util.BackgroundPrefetcher(
         normalized_batches, prefetch_size=_PREDICT_PREFETCH_SIZE
     )
 
@@ -706,6 +708,7 @@ class NodeEmbeddingModel(common.Model):
     normalized_batches = self._generate_normalized_batches(
         graph,
         seed_node_idxs,
+        random_seed=None,
         verbose=verbose,
         progress_bar_desc="Evaluation",
     )
