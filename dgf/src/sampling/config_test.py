@@ -240,6 +240,23 @@ class ConfigTest(parameterized.TestCase):
           ),
           set(),
       )
+    auto_plan = config_lib.SamplingPlan(
+        root=config_lib.PlanNode(
+            nodeset="n1",
+            children=[
+                config_lib.PlanEdge(
+                    edgeset="e1",
+                    reversed=False,
+                    node=config_lib.PlanNode(nodeset="n1"),
+                    hop_width=2,
+                    temporal_strategy=config_lib.TemporalStrategy.AUTO,
+                )
+            ],
+        ),
+        temporal_sampling=True,
+    )
+    with self.assertRaisesRegex(ValueError, "only supported in SimpleSampling"):
+      config_lib.check_temporal_strategies(auto_plan, {"e1"})
 
   def test_check_supported_options(self):
     config_lib.check_supported_options(
@@ -324,6 +341,169 @@ class ConfigTest(parameterized.TestCase):
           support_non_with_replacement=True,
           support_multi_visit=True,
       )
+
+  def _mixed_temporal_schema(self) -> schema_lib.GraphSchema:
+    creation_time_feature = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64,
+        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+        is_creation_time=True,
+    )
+    return schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"created_at": creation_time_feature}
+            ),
+            "n2": schema_lib.NodeSchema(features={}),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={"timestamp": creation_time_feature},
+            ),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n2", features={}),
+            "e3": schema_lib.EdgeSchema(source="n2", target="n2", features={}),
+        },
+    )
+
+  def test_default_temporal_strategy_is_uniform(self):
+    schema = self._mixed_temporal_schema()
+    simple_config = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=2, temporal_sampling=True
+    )
+    self.assertEqual(
+        simple_config.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+    )
+    plan = config_lib.simple_sampling_config_to_sampling_plan(
+        simple_config, schema
+    )
+    for hop1_edge in plan.root.children:
+      self.assertEqual(
+          hop1_edge.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+      )
+      for hop2_edge in hop1_edge.node.children:
+        self.assertEqual(
+            hop2_edge.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+        )
+
+  def test_auto_temporal_strategy_non_temporal_is_uniform(self):
+    schema = self._mixed_temporal_schema()
+    simple_config = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1",
+        num_hops=2,
+        temporal_sampling=False,
+        temporal_strategy=config_lib.TemporalStrategy.AUTO,
+    )
+    plan = config_lib.simple_sampling_config_to_sampling_plan(
+        simple_config, schema
+    )
+    for hop1_edge in plan.root.children:
+      self.assertEqual(
+          hop1_edge.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+      )
+      for hop2_edge in hop1_edge.node.children:
+        self.assertEqual(
+            hop2_edge.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="with_propagation",
+          propagate=True,
+          expected_e2_strategy=config_lib.TemporalStrategy.LAST,
+          timestamped_edgesets={"e1", "e2"},
+      ),
+      dict(
+          testcase_name="without_propagation",
+          propagate=False,
+          expected_e2_strategy=config_lib.TemporalStrategy.UNIFORM,
+          timestamped_edgesets={"e1"},
+      ),
+  )
+  def test_auto_temporal_strategy_temporal_sampling_direct_and_propagated(
+      self,
+      propagate: bool,
+      expected_e2_strategy: config_lib.TemporalStrategy,
+      timestamped_edgesets: set[str],
+  ):
+    schema = self._mixed_temporal_schema()
+    simple_config = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1",
+        num_hops=2,
+        reverse=False,
+        temporal_sampling=True,
+        propagate_timestamp_to_edges=propagate,
+        temporal_strategy=config_lib.TemporalStrategy.AUTO,
+    )
+    plan = config_lib.simple_sampling_config_to_sampling_plan(
+        simple_config, schema
+    )
+    config_lib.check_temporal_strategies(plan, timestamped_edgesets)
+
+    hop1_by_edgeset = {edge.edgeset: edge for edge in plan.root.children}
+    self.assertEqual(
+        hop1_by_edgeset["e1"].temporal_strategy,
+        config_lib.TemporalStrategy.LAST,
+    )
+    self.assertEqual(
+        hop1_by_edgeset["e2"].temporal_strategy, expected_e2_strategy
+    )
+    hop2_edges = hop1_by_edgeset["e1"].node.children
+    self.assertLen(hop2_edges, 1)
+    self.assertEqual(hop2_edges[0].edgeset, "e3")
+    self.assertEqual(
+        hop2_edges[0].temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+    )
+
+  def test_explicit_temporal_strategy_overrides_auto(self):
+    schema = self._mixed_temporal_schema()
+    uniform_plan = config_lib.simple_sampling_config_to_sampling_plan(
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1",
+            num_hops=2,
+            reverse=False,
+            temporal_sampling=True,
+            temporal_strategy=config_lib.TemporalStrategy.UNIFORM,
+        ),
+        schema,
+    )
+    for hop1_edge in uniform_plan.root.children:
+      self.assertEqual(
+          hop1_edge.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+      )
+
+    invalid_last_plan = config_lib.simple_sampling_config_to_sampling_plan(
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1",
+            num_hops=1,
+            reverse=False,
+            temporal_sampling=False,
+            temporal_strategy=config_lib.TemporalStrategy.LAST,
+        ),
+        schema,
+    )
+    with self.assertRaisesRegex(ValueError, "requires temporal_sampling=True"):
+      config_lib.check_temporal_strategies(invalid_last_plan, {"e1", "e2"})
+
+  @parameterized.parameters(
+      config_lib.TemporalStrategy.UNIFORM,
+      config_lib.TemporalStrategy.LAST,
+      config_lib.TemporalStrategy.AUTO,
+  )
+  def test_simple_sampling_config_temporal_strategy_json_round_trip(
+      self, strategy: config_lib.TemporalStrategy
+  ):
+    cfg = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", temporal_strategy=strategy
+    )
+    restored = config_lib.SimpleSamplingConfig.from_json(cfg.to_json())  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(restored, cfg)
+
+  def test_simple_sampling_config_legacy_json_defaults_to_uniform(self):
+    legacy = config_lib.SimpleSamplingConfig.from_dict({"seed_nodeset": "n1"})  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(
+        legacy.temporal_strategy, config_lib.TemporalStrategy.UNIFORM
+    )
 
 
 if __name__ == "__main__":
