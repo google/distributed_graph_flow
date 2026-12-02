@@ -137,6 +137,16 @@ def sampling_schema(
   return schema
 
 
+def normalizer_configs_equal(
+    first: normalize_lib.GraphNormalizerConfig,
+    second: normalize_lib.GraphNormalizerConfig,
+) -> bool:
+  """Returns True if two GraphNormalizerConfig objects are identical."""
+  if first is second:
+    return True
+  return first.to_json() == second.to_json()  # pyrefly: ignore[missing-attribute]
+
+
 @dataclasses.dataclass(kw_only=True)
 class GNNLinkDatasetPreparator:
   """Generates graph samples to train link prediction models.
