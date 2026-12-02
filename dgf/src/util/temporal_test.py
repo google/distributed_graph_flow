@@ -590,6 +590,39 @@ class TemporalTest(absltest.TestCase):
           seed_timestamps=np.array(100, dtype=np.int64),
       )
 
+  def test_edgeset_has_node_creation_time(self):
+    creation_time_feature = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64,
+        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+        is_creation_time=True,
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n_ts": schema_lib.NodeSchema(
+                features={"created_at": creation_time_feature}
+            ),
+            "n_static": schema_lib.NodeSchema(features={}),
+        },
+        edge_sets={
+            "e_src_ts": schema_lib.EdgeSchema(
+                source="n_ts", target="n_static", features={}
+            ),
+            "e_trg_ts": schema_lib.EdgeSchema(
+                source="n_static", target="n_ts", features={}
+            ),
+            "e_none": schema_lib.EdgeSchema(
+                source="n_static", target="n_static", features={}
+            ),
+        },
+    )
+    self.assertTrue(
+        temporal.edgeset_has_node_creation_time(schema, "e_src_ts")
+    )
+    self.assertTrue(
+        temporal.edgeset_has_node_creation_time(schema, "e_trg_ts")
+    )
+    self.assertFalse(temporal.edgeset_has_node_creation_time(schema, "e_none"))
+
 
 if __name__ == "__main__":
   absltest.main()
