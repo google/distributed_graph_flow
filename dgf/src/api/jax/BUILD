@@ -1,7 +1,6 @@
-load("//third_party/bazel_rules/rules_python/python:py_library.bzl", "py_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 
 package(
-    
     default_visibility = ["//visibility:public"],
 )
 
@@ -11,7 +10,6 @@ package(
 py_library(
     name = "jax",
     srcs = ["__init__.py"],
-    type_checking = True,
     deps = [
         ":layers",
         "//dgf/src/learning/jax:flax_train",
@@ -21,7 +19,6 @@ py_library(
 py_library(
     name = "layers",
     srcs = ["layers.py"],
-    type_checking = True,
     deps = [
         "//dgf/src/learning/jax/layers:classification",
         "//dgf/src/learning/jax/layers:graph_attention",

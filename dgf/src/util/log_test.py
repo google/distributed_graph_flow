@@ -88,10 +88,15 @@ class LogTest(absltest.TestCase):
 
   def test_silence_info_does_not_silence_warnings_and_errors(self):
     stderr = io.StringIO()
-    with contextlib.redirect_stderr(stderr), log.silence_info():
+    with (
+        contextlib.redirect_stderr(stderr),
+        self.assertLogs("absl", level="WARNING") as absl_logs,
+        log.silence_info(),
+    ):
       log.warning("A")
       log.error("B")
     self.assertEqual(stderr.getvalue(), "[Warning] A\n[Error] B\n")
+    self.assertEqual(absl_logs.output, ["WARNING:absl:A", "ERROR:absl:B"])
 
   def test_silence_info_disabled(self):
     stdout = io.StringIO()
