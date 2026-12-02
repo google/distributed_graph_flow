@@ -242,6 +242,9 @@ Top-level learning module.
 
 *   [`dgf.learning.LinkPredictionModel`](api/dgf-learning.md#section-linkpredictionmodel): The user-visible returned model object for edge prediction.
 *   [`dgf.learning.Model`](api/dgf-learning.md#section-model): A generic model from the 10-lines of code API.
+*   [`dgf.learning.NodeEmbeddingDAEHParam`](api/dgf-learning.md#section-nodeembeddingdaehparam): Hyper-parameters of the "DAE" mode of train_node_embedding_model.
+*   [`dgf.learning.NodeEmbeddingMAEHParam`](api/dgf-learning.md#section-nodeembeddingmaehparam): Hyper-parameters of the "MAE" mode of train_node_embedding_model.
+*   [`dgf.learning.NodeEmbeddingMode`](api/dgf-learning.md#section-nodeembeddingmode): Self-supervised algorithm of train_node_embedding_model.
 *   [`dgf.learning.NodeEmbeddingModel`](api/dgf-learning.md#section-nodeembeddingmodel): The user-visible returned model object for node embedding.
 *   [`dgf.learning.NodePredictionModel`](api/dgf-learning.md#section-nodepredictionmodel): The user-visible returned model object.
 *   [`dgf.learning.TFFunctionInputFormat`](api/dgf-learning.md#section-tffunctioninputformat): Input format of a model exported with `to_tensorflow_function`.

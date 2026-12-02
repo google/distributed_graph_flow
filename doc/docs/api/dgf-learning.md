@@ -11,6 +11,15 @@ hide:
 ## dgf.learning.Model  # {: #section-model}
 ::: dgf.learning.Model
 
+## dgf.learning.NodeEmbeddingDAEHParam  # {: #section-nodeembeddingdaehparam}
+::: dgf.learning.NodeEmbeddingDAEHParam
+
+## dgf.learning.NodeEmbeddingMAEHParam  # {: #section-nodeembeddingmaehparam}
+::: dgf.learning.NodeEmbeddingMAEHParam
+
+## dgf.learning.NodeEmbeddingMode  # {: #section-nodeembeddingmode}
+::: dgf.learning.NodeEmbeddingMode
+
 ## dgf.learning.NodeEmbeddingModel  # {: #section-nodeembeddingmodel}
 ::: dgf.learning.NodeEmbeddingModel
 

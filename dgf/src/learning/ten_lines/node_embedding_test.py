@@ -24,12 +24,15 @@ import unittest.mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
+from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.generate import graphs as synthetic_lib
 from dgf.src.io import tf as tf_io
 from dgf.src.io import tf_graph_sample as tf_graph_sample_lib
 from dgf.src.learning.jax import common as jax_common
+from dgf.src.learning.jax.layers import graph_masking
+from dgf.src.learning.jax.layers import graphdae
 from dgf.src.learning.jax.layers import graphmae
 from dgf.src.learning.jax.layers import hetero_gnn
 from dgf.src.learning.jax.layers import preprocess
@@ -49,6 +52,7 @@ from dgf.src.util import log
 from dgf.src.util import test_util
 import flax.linen as nn
 import jax
+import jax.numpy as jnp
 import numpy as np
 import tensorflow as tf
 
@@ -62,8 +66,9 @@ class NodeEmbeddingModelStandaloneTest(absltest.TestCase):
         num_n1_nodes=60, num_n2_nodes=40
     )
     self.data = unittest.mock.MagicMock()
-    self.data.core_model_config.graphmae.target_nodeset = "N1"
-    self.data.core_model_config.graphmae.get_gnn_dims.return_value = 8
+    algorithm = self.data.core_model_config.algorithm
+    algorithm.target_nodeset = "N1"
+    algorithm.get_gnn_dims.return_value = 8
     self.model = node_embedding_model.NodeEmbeddingModel(self.data)
 
   def _batch(
@@ -174,8 +179,11 @@ def _core_model_config(
   """Returns a `CoreModelConfig` on N1 with the given `pre_mlp` and GNN dims."""
   return node_embedding_core_model.CoreModelConfig(
       embed_graph=preprocess.EmbedGraphConfig(),
+      drop_feature_values=graph_masking.DropNodeFeatureValuesConfig(
+          nodeset="N1", drop_rate=0.0
+      ),
       pre_mlp=pre_mlp,
-      graphmae=graphmae.GraphMAEConfig(
+      algorithm=graphmae.GraphMAEConfig(
           encoder_conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(
               dims=gnn_dims, message_pooling="sum"
           ),
@@ -269,6 +277,92 @@ class CoreModelConfigTest(absltest.TestCase):
         ValueError, "`pre_mlp` must project the embedding of nodeset"
     ):
       _core_model_config(standard.identity(), gnn_dims=64).make(self.schema)
+
+
+class CoreModelTest(absltest.TestCase):
+
+  def test_feature_values_are_only_dropped_in_training(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "N1": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(4,),
+                    )
+                }
+            )
+        },
+        edge_sets={"e": schema_lib.EdgeSchema(source="N1", target="N1")},
+    )
+    features = jax.random.normal(jax.random.PRNGKey(0), (5, 4))
+    seed_node_idxs = jnp.array([0, 2])
+
+    def embed(
+        features: jax.Array, drop_rate: float, training: bool
+    ) -> np.ndarray:
+      """Computes the embeddings of the seed nodes."""
+      graph = jax_in_memory_graph_lib.JaxInMemoryGraph(
+          node_sets={
+              "N1": jax_in_memory_graph_lib.JaxInMemoryNodeSet(
+                  features={"f": features}, num_nodes=5
+              )
+          },
+          edge_sets={
+              "e": jax_in_memory_graph_lib.JaxInMemoryEdgeSet(
+                  adjacency=jnp.array([[0, 1, 2, 4], [1, 2, 3, 4]])
+              )
+          },
+      )
+      config = dataclasses.replace(
+          _core_model_config(
+              _DenseConfig(dims=8),  # pyrefly: ignore[bad-argument-type]
+              gnn_dims=8,
+          ),
+          drop_feature_values=graph_masking.DropNodeFeatureValuesConfig(
+              nodeset="N1", drop_rate=drop_rate
+          ),
+      )
+      core_model = config.make(schema)
+      batch = (graph, seed_node_idxs)
+      rngs = {
+          "params": jax.random.PRNGKey(0),
+          "dropout": jax.random.PRNGKey(1),
+          "masking": jax.random.PRNGKey(2),
+      }
+      params = core_model.init(rngs, batch, training=True)
+      return np.asarray(
+          core_model.apply(
+              params,
+              batch,
+              training=training,
+              method=core_model.embed,
+              rngs=rngs,
+          )
+      )
+
+    # In inference, no value is dropped.
+    np.testing.assert_array_equal(
+        embed(features, drop_rate=1.0, training=False),
+        embed(features, drop_rate=0.0, training=False),
+    )
+    # In training, the dropped values are replaced by their mean over the seed
+    # nodes.
+    seed_mean = jnp.broadcast_to(
+        features[seed_node_idxs].mean(axis=0), features.shape
+    )
+    np.testing.assert_allclose(
+        embed(features, drop_rate=1.0, training=True),
+        embed(seed_mean, drop_rate=0.0, training=True),
+        rtol=1e-5,
+    )
+    self.assertFalse(
+        np.allclose(
+            embed(features, drop_rate=1.0, training=True),
+            embed(features, drop_rate=0.0, training=True),
+        )
+    )
 
 
 def _untrained_model(
@@ -774,7 +868,8 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
     self.assertIn("<tr><td>Excluded features</td><td>None</td></tr>", html_str)
     for section in (
         "Objective",
-        "Unsupervised Node Embedding (GraphMAE)",
+        "Unsupervised Node Embedding",
+        "<tr><td>Mode</td><td>MAE</td></tr>",
         "Schema",
         "Architecture",
         "Padding",
@@ -878,9 +973,9 @@ class WarnOnSuspiciousFeaturesTest(parameterized.TestCase):
     self.assertEmpty(logs)
 
   def test_does_not_warn_on_non_input_feature(self):
-    self.schema.node_sets["N1"].features["label"].semantic = (
-        schema_lib.FeatureSemantic.UNKNOWN
-    )
+    self.schema.node_sets["N1"].features[
+        "label"
+    ].semantic = schema_lib.FeatureSemantic.UNKNOWN
     with log.capture_logs() as logs:
       node_embedding_train._warn_on_suspicious_features(self.schema)
     self.assertEmpty(logs)
@@ -1003,6 +1098,294 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         atol=1e-6,
     )
 
+  @parameterized.named_parameters(
+      ("name", "dae"),
+      ("enum", common_lib.NodeEmbeddingMode.DAE),
+      (
+          "config",
+          node_embedding_model.NodeEmbeddingDAEHParam(
+              neighbor_hop_weights=[2.0]
+          ),
+      ),
+  )
+  def test_dae_mode(self, mode):
+    training_kwargs: dict[str, Any] = {
+        **RAPID_TRAINING_KWARGS,
+        "evaluate_final_model": True,
+    }
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        mode=mode,
+        **training_kwargs,
+    )
+    core_model_config = model.data().core_model_config
+    algorithm = core_model_config.algorithm
+    assert isinstance(algorithm, graphdae.GraphDAEConfig)
+    mode_config = model.data().hparams.mode
+    assert isinstance(
+        mode_config, node_embedding_model.NodeEmbeddingDAEHParam
+    )
+    self.assertEqual(
+        algorithm.neighbor_hop_weights, mode_config.neighbor_hop_weights
+    )
+    self.assertEqual(
+        core_model_config.drop_feature_values.drop_rate,
+        mode_config.feature_drop_rate,
+    )
+    self.assertEqual(model.target_nodeset, "N1")
+    self.assertEqual(model.embedding_dim, 8)
+    self.assertIsNotNone(model.data().final_evaluation)
+
+    embeddings = model.predict(self.graph, [0, 1, 2], verbose=0)
+    self.assertEqual(embeddings.shape, (3, 8))
+    self.assertTrue(np.all(np.isfinite(embeddings)))
+
+    eval_res = model.evaluate(
+        self.graph, seed_node_idxs=[0, 1, 2, 3], verbose=0
+    )
+    for metric_key in ("total_loss", "recon_cosine", "embedding_rank_ratio"):
+      self.assertTrue(np.isfinite(eval_res.user_metrics[metric_key]))
+    self.assertIn(
+        "<tr><td>Mode</td><td>DAE</td></tr>",
+        model.describe()._repr_html_(),
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      save_dir = os.path.join(tmpdir, "model")
+      model.save(save_dir)
+      loaded = common_lib.load_model(save_dir)
+    assert isinstance(loaded, node_embedding_model.NodeEmbeddingModel)
+    test_util.assert_are_equal(
+        self, loaded.data().hparams.mode, model.data().hparams.mode
+    )
+    np.testing.assert_allclose(
+        loaded.predict(self.graph, [0, 1, 2], verbose=0),
+        embeddings,
+        atol=1e-6,
+    )
+
+  def test_mae_mode_config(self):
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        mode=node_embedding_model.NodeEmbeddingMAEHParam(mask_rate=0.25),
+        **RAPID_TRAINING_KWARGS,
+    )
+    core_model_config = model.data().core_model_config
+    algorithm = core_model_config.algorithm
+    assert isinstance(algorithm, graphmae.GraphMAEConfig)
+    self.assertEqual(algorithm.mask_rate, 0.25)
+    self.assertEqual(core_model_config.drop_feature_values.drop_rate, 0.0)
+    # The mode configuration is serialized with the hyper-parameters.
+    hparams = model.data().hparams
+    test_util.assert_are_equal(
+        self,
+        node_embedding_model.HParam.from_json(  # pyrefly: ignore[missing-attribute]
+            hparams.to_json()  # pyrefly: ignore[missing-attribute]
+        ).mode,
+        hparams.mode,
+    )
+
+  def test_warns_on_more_neighbor_hops_than_sampling_hops(self):
+    training_kwargs: dict[str, Any] = {
+        **RAPID_TRAINING_KWARGS,
+        "num_sampling_hops": 2,
+    }
+
+    def has_warning(mode: node_embedding_model.NodeEmbeddingModeHParam) -> bool:
+      model = node_embedding_train.train_node_embedding_model(
+          self.graph,
+          self.schema,
+          target_nodeset="N1",
+          mode=mode,
+          **training_kwargs,
+      )
+      return any(
+          msg.severity == log.Severity.WARNING
+          and "Increase num_sampling_hops" in msg.text
+          for msg in model.metadata.captured_logs or []
+      )
+
+    # Default 2 neighbor hops match num_sampling_hops=2 on heterogeneous graphs;
+    # 3 neighbor hops exceed num_sampling_hops=2 and log a warning.
+    self.assertTrue(
+        has_warning(
+            node_embedding_model.NodeEmbeddingDAEHParam(
+                neighbor_hop_weights=[1.0, 0.5, 0.2]
+            )
+        )
+    )
+    self.assertFalse(
+        has_warning(
+            node_embedding_model.NodeEmbeddingDAEHParam(
+                neighbor_hop_weights=[1.0, 0.5]
+            )
+        )
+    )
+
+  def test_resolve_mode(self):
+    self.assertEqual(
+        node_embedding_model.resolve_mode("MAE"),
+        node_embedding_model.NodeEmbeddingMAEHParam(),
+    )
+    self.assertEqual(
+        node_embedding_model.resolve_mode(common_lib.NodeEmbeddingMode.DAE),
+        node_embedding_model.NodeEmbeddingDAEHParam(),
+    )
+    mode = node_embedding_model.NodeEmbeddingMAEHParam(mask_rate=0.1)
+    self.assertIs(node_embedding_model.resolve_mode(mode), mode)
+    self.assertEqual(mode.MODE, common_lib.NodeEmbeddingMode.MAE)
+    self.assertEqual(
+        node_embedding_model.NodeEmbeddingDAEHParam.MODE,
+        common_lib.NodeEmbeddingMode.DAE,
+    )
+
+  @parameterized.parameters("MAE", "DAE")
+  def test_core_model_config_serialization(self, mode: str):
+    config = node_embedding_train.create_core_model_config(
+        node_embedding_model.HParam(
+            mode=node_embedding_model.resolve_mode(mode),
+            node_embedding_dim=8,
+            num_layers=1,
+        ),
+        target_nodeset="N1",
+        max_timeseries_len=1,
+    )
+    test_util.assert_are_equal(
+        self,
+        node_embedding_core_model.CoreModelConfig.from_json(  # pyrefly: ignore[missing-attribute]
+            config.to_json()  # pyrefly: ignore[missing-attribute]
+        ),
+        config,
+    )
+    self.assertEqual(config.algorithm.target_nodeset, "N1")
+    self.assertEqual(config.algorithm.get_gnn_dims(), 8)
+    self.assertIn("DropNodeFeatureValues(nodeset='N1'", config.architecture())
+
+  def test_core_model_config_of_mae_mode(self):
+    mode = node_embedding_model.NodeEmbeddingMAEHParam(
+        mask_rate=0.3,
+        drop_edge_rate=0.4,
+        replace_rate=0.1,
+        num_decoder_layers=2,
+        scaled_cosine_error_alpha=1.5,
+        variance_regularization_weight=0.6,
+        covariance_regularization_weight=0.02,
+        stop_gradient_target=False,
+        regularize_input_embeddings=False,
+        use_encoder_to_decoder=False,
+    )
+    config = node_embedding_train.create_core_model_config(
+        node_embedding_model.HParam(
+            mode=mode, node_embedding_dim=8, num_layers=3, norm="rms_norm"
+        ),
+        target_nodeset="N1",
+        max_timeseries_len=1,
+    )
+    self.assertEqual(
+        config.drop_feature_values,
+        graph_masking.DropNodeFeatureValuesConfig(nodeset="N1", drop_rate=0.0),
+    )
+    algorithm = config.algorithm
+    assert isinstance(algorithm, graphmae.GraphMAEConfig)
+    self.assertEqual(algorithm.num_encoder_layers, 3)
+    self.assertEqual(algorithm.norm, "rms_norm")
+    self.assertEqual(algorithm.target_nodeset, "N1")
+    self.assertEqual(algorithm.encoder_conv.dims, 8)
+    self.assertEqual(algorithm.decoder_conv.dims, 8)
+    self.assertEqual(
+        algorithm.decoder_conv.embedding_feature, "latent_embedding"
+    )
+    self.assertEqual(algorithm.mask_rate, 0.3)
+    self.assertEqual(algorithm.drop_edge_rate, 0.4)
+    self.assertEqual(algorithm.replace_rate, 0.1)
+    self.assertEqual(algorithm.num_decoder_layers, 2)
+    self.assertEqual(algorithm.scaled_cosine_error_alpha, 1.5)
+    self.assertEqual(algorithm.variance_regularization_weight, 0.6)
+    self.assertEqual(algorithm.covariance_regularization_weight, 0.02)
+    self.assertFalse(algorithm.stop_gradient_target)
+    self.assertFalse(algorithm.regularize_input_embeddings)
+    self.assertFalse(algorithm.use_encoder_to_decoder)
+
+  def test_core_model_config_of_dae_mode(self):
+    mode = node_embedding_model.NodeEmbeddingDAEHParam(
+        clean_rate=0.1,
+        full_mask_rate=0.2,
+        feature_drop_rate=0.3,
+        drop_edge_rate=0.4,
+        neighbor_hop_weights=[0.5, 0.6, 0.7],
+        variance_regularization_weight=0.8,
+        covariance_regularization_weight=0.9,
+    )
+    config = node_embedding_train.create_core_model_config(
+        node_embedding_model.HParam(
+            mode=mode, node_embedding_dim=8, num_layers=3, norm="rms_norm"
+        ),
+        target_nodeset="N1",
+        max_timeseries_len=1,
+    )
+    self.assertEqual(
+        config.drop_feature_values,
+        graph_masking.DropNodeFeatureValuesConfig(nodeset="N1", drop_rate=0.3),
+    )
+    algorithm = config.algorithm
+    assert isinstance(algorithm, graphdae.GraphDAEConfig)
+    self.assertEqual(algorithm.num_encoder_layers, 3)
+    self.assertEqual(algorithm.norm, "rms_norm")
+    self.assertEqual(algorithm.target_nodeset, "N1")
+    self.assertEqual(algorithm.encoder_conv.dims, 8)
+    self.assertEqual(algorithm.clean_rate, 0.1)
+    self.assertEqual(algorithm.full_mask_rate, 0.2)
+    self.assertEqual(algorithm.drop_edge_rate, 0.4)
+    self.assertEqual(algorithm.neighbor_hop_weights, [0.5, 0.6, 0.7])
+    self.assertEqual(algorithm.variance_regularization_weight, 0.8)
+    self.assertEqual(algorithm.covariance_regularization_weight, 0.9)
+
+  def test_unknown_mode_hparam_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "Unknown node embedding mode configuration"
+    ):
+      node_embedding_train.create_core_model_config(
+          node_embedding_model.HParam(mode="MAE"),  # pyrefly: ignore[bad-argument-type]
+          target_nodeset="N1",
+          max_timeseries_len=1,
+      )
+
+  def test_hparam_serialization(self):
+    hparams = node_embedding_model.HParam(
+        mode=node_embedding_model.NodeEmbeddingDAEHParam(
+            neighbor_hop_weights=[1.0, 0.5, 0.25], clean_rate=0.3
+        )
+    )
+    test_util.assert_are_equal(
+        self,
+        node_embedding_model.HParam.from_json(  # pyrefly: ignore[missing-attribute]
+            hparams.to_json()  # pyrefly: ignore[missing-attribute]
+        ),
+        hparams,
+    )
+
+  def test_default_mode_is_mae(self):
+    self.assertEqual(
+        node_embedding_model.HParam().mode,
+        node_embedding_model.NodeEmbeddingMAEHParam(),
+    )
+
+  def test_unknown_mode_raises(self):
+    with self.assertRaisesRegex(ValueError, "Unknown node embedding mode"):
+      node_embedding_train.train_node_embedding_model(
+          self.graph,
+          self.schema,
+          target_nodeset="N1",
+          mode="NOT_A_MODE",
+          **RAPID_TRAINING_KWARGS,
+      )
+
   def test_warns_on_label_feature(self):
     model = node_embedding_train.train_node_embedding_model(
         self.graph, self.schema, target_nodeset="N1", **RAPID_TRAINING_KWARGS
@@ -1010,7 +1393,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
     self.assertTrue(
         any(
             msg.severity == log.Severity.WARNING and "N1.label" in msg.text
-            for msg in (model.metadata.captured_logs or [])
+            for msg in model.metadata.captured_logs or []
         )
     )
     # The warning is shown in the "Logs" tab.
@@ -1026,8 +1409,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
     )
     self.assertFalse(
         any(
-            "N1.label" in msg.text
-            for msg in (model.metadata.captured_logs or [])
+            "N1.label" in msg.text for msg in model.metadata.captured_logs or []
         )
     )
 
@@ -1247,9 +1629,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(embeddings)))
 
   def test_skipped_samples_warning_and_error(self):
-    orig_prepare = (
-        node_embedding_train.node_prediction_dataset.prepare_datasets
-    )
+    orig_prepare = node_embedding_train.node_prediction_dataset.prepare_datasets
 
     def mock_prepare_warn(*args, **kwargs):
       train_ds, valid_ds = orig_prepare(*args, **kwargs)
@@ -1279,7 +1659,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         any(
             msg.severity == log.Severity.WARNING
             and "Skipped 1 out of" in msg.text
-            for msg in (model_warn.metadata.captured_logs or [])
+            for msg in model_warn.metadata.captured_logs or []
         )
     )
 
@@ -1352,7 +1732,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
           **RAPID_TRAINING_KWARGS,
       )
 
-    # Excluding all input features of the target nodeset also raises.
+    # Excluding all input features of the target nodeset also raises in MAE.
     with self.assertRaisesRegex(ValueError, "has no input features"):
       node_embedding_train.train_node_embedding_model(
           self.graph,
@@ -1360,6 +1740,29 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
           target_nodeset="N1",
           exclude_features=["label", "f1", "f3"],
           **RAPID_TRAINING_KWARGS,
+      )
+
+  def test_dae_featureless_target_nodeset_with_featured_neighbors(self):
+    # Excluding all features of N1 leaves N2 featured: DAE trains on neighbors.
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label", "f1", "f3"],
+        mode="DAE",
+        **RAPID_TRAINING_KWARGS,
+    )
+    embeddings = model.predict(self.graph, [0, 1, 2], verbose=0)
+    self.assertEqual(embeddings.shape, (3, 8))
+    self.assertTrue(np.all(np.isfinite(embeddings)))
+
+    # With no reachable features at all, DAE raises before dataset preparation.
+    graph, schema = _strip_all_raw_features(self.graph, self.schema)
+    schema.node_sets["N2"].features.clear()
+    graph.node_sets["N2"].features.clear()
+    with self.assertRaisesRegex(ValueError, "Neither the target nodeset"):
+      node_embedding_train.train_node_embedding_model(
+          graph, schema, target_nodeset="N1", mode="DAE", **RAPID_TRAINING_KWARGS
       )
 
   def test_hash_prefixed_feature_with_input_semantic_is_used(self):
@@ -1407,9 +1810,9 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
           **RAPID_TRAINING_KWARGS,
       )
 
-    temporal_schema.node_sets["n1"].features["timestamp"].is_creation_time = (
-        False
-    )
+    temporal_schema.node_sets["n1"].features[
+        "timestamp"
+    ].is_creation_time = False
     with self.assertRaisesRegex(
         ValueError,
         "The target nodeset 'n1' must have a creation time feature",
@@ -1564,7 +1967,7 @@ class NodeEmbeddingGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
     self.assertIsNotNone(captured_logs)
     warnings = [
         message.text
-        for message in (captured_logs or [])
+        for message in captured_logs or []
         if message.severity == log.Severity.WARNING
         and "`sampling_plan`" in message.text
     ]

@@ -9,6 +9,7 @@
 - Add `dgf.learning.train_node_embedding_model` and `NodeEmbeddingModel` (GraphMAE self-supervised node embeddings).
 - Add the `random_seed` argument to `train_node_model`, `train_link_model` and
   `train_node_embedding_model`.
+- Add the `mode` argument of `dgf.learning.train_node_embedding_model` to select the self-supervised algorithm (`"MAE"` or `"DAE"`) and its hyper-parameters (`dgf.learning.NodeEmbeddingMAEHParam`, `dgf.learning.NodeEmbeddingDAEHParam`).
 - Add GraphSAGE and GCN architectures (`architecture="graphsage"` and `architecture="gcn"`).
 - Add `model.analyze()` for feature importance and structural sensitivity analysis.
 - Add `dgf.sampling.BigQueryGraphSampler` and `dgf.sampling.create_bigquery_view_from_spanner` for BigQuery and Spanner Graph sampling.

@@ -157,6 +157,23 @@ class TenLines(parameterized.TestCase):
     config = common.build_gnn_config(hparams)
     self.assertIn(expected_in_architecture, config.architecture())
 
+  @parameterized.named_parameters(
+      ("enum", common.NodeEmbeddingMode.MAE, common.NodeEmbeddingMode.MAE),
+      ("upper", "DAE", common.NodeEmbeddingMode.DAE),
+      ("lower", "mae", common.NodeEmbeddingMode.MAE),
+  )
+  def test_parse_node_embedding_mode_success(self, input_val, expected):
+    self.assertEqual(common.parse_node_embedding_mode(input_val), expected)
+
+  def test_parse_node_embedding_mode_invalid_fails(self):
+    with self.assertRaisesRegex(
+        ValueError, "Unknown node embedding mode: invalid"
+    ):
+      common.parse_node_embedding_mode("invalid")
+
+    with self.assertRaisesRegex(TypeError, "Expected NodeEmbeddingMode or str"):
+      common.parse_node_embedding_mode(1)  # pyrefly: ignore[bad-argument-type]
+
   def test_parse_architecture_invalid_fails(self):
     with self.assertRaisesRegex(ValueError, "Unknown architecture: invalid"):
       common.parse_architecture("invalid")
@@ -766,7 +783,12 @@ class ConvergenceTest(parameterized.TestCase):
           common.StopReason.MAX_NUM_TRAIN_STEPS,
           False,
       ),
-      ("early_stopping", [3.0, 2.0, 1.0], common.StopReason.EARLY_STOPPING, False),
+      (
+          "early_stopping",
+          [3.0, 2.0, 1.0],
+          common.StopReason.EARLY_STOPPING,
+          False,
+      ),
       (
           "dataset_exhausted",
           [3.0, 2.0, 1.0],
