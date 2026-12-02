@@ -32,6 +32,7 @@ class RegistryTest(absltest.TestCase):
             "layers.GatAttentionConfig",
             "layers.Gatv2AttentionConfig",
             "layers.GenericBlockConfig",
+            "layers.GraphDAEConfig",
             "layers.GraphMAEConfig",
             "layers.HeterogeneousGraphAttentionNetworkConfig",
             "layers.HeterogeneousGraphConvolutionConfig",
