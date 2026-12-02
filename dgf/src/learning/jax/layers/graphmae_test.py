@@ -556,6 +556,26 @@ class GraphMAELossTest(absltest.TestCase):
         float(graphmae.effective_rank_ratio(two_points)), 1.0, places=5
     )
 
+  def test_effective_rank_ratio_matches_covariance_eigenvalues(self):
+    rng = np.random.RandomState(0)
+    # Low rank with constant columns: most eigenvalues of the covariance matrix
+    # are null.
+    z = rng.randn(64, 5) @ rng.randn(5, 40)
+    z[:, 20:] = 1.0
+    z_centered = z - z.mean(axis=0)
+    cov = z_centered.T @ z_centered / 64
+    eigvals = np.maximum(np.linalg.eigvalsh(cov), 0.0)
+    probs = eigvals / eigvals.sum()
+    probs = probs[probs > 0]
+    expected = np.exp(-np.sum(probs * np.log(probs))) / 40
+    for rank_ratio_fn in [
+        graphmae.effective_rank_ratio,
+        jax.jit(graphmae.effective_rank_ratio),
+    ]:
+      np.testing.assert_allclose(
+          rank_ratio_fn(jnp.asarray(z, dtype=jnp.float32)), expected, rtol=1e-4
+      )
+
   def test_compute_metrics(self):
     x_init = jnp.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
     mask = jnp.array([True, True, True, False])

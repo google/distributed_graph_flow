@@ -189,8 +189,10 @@ def effective_rank_ratio(z: jax.Array) -> jax.Array:
   """
   num_nodes, dims = z.shape
   z_centered = z - z.mean(axis=0, keepdims=True)
-  cov = (z_centered.T @ z_centered) / max(num_nodes, 1)
-  eigvals = jnp.maximum(jnp.linalg.eigvalsh(cov), 0.0)
+  # Squared singular values instead of the eigenvalues of the covariance matrix:
+  # the eigen-decomposition can return NaN on GPU.
+  singular_values = jnp.linalg.svd(z_centered, compute_uv=False)
+  eigvals = singular_values**2 / max(num_nodes, 1)
   probs = eigvals / jnp.maximum(eigvals.sum(), 1e-12)
   # 0 * log(0) = 0.
   entropy = -jnp.sum(probs * jnp.log(jnp.where(probs > 0, probs, 1.0)))
