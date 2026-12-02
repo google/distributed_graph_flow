@@ -390,6 +390,7 @@ def train_link_model(
     target_sampling_plan: common.SamplingPlanOrConfig | None = None,
     early_stopping: bool | int = True,
     fast_compile: bool = False,
+    random_seed: int = 42,
     text_embedder: (
         str | normalize_text_lib.TextEmbedderConfig
     ) = "nnlm-en-dim128",
@@ -504,6 +505,11 @@ def train_link_model(
       runtime execution speed. Useful for fast iteration, interactive debugging,
       and unit tests. Specifically, this disables expensive XLA GEMM autotuning
       (--xla_gpu_autotune_level=0).
+    random_seed: Seed of the random split between the training and validation
+      sets, of the initialization of the model weights, and of the random
+      operations of the model (e.g. dropout). Must be an integer in
+      [0, 2**63). The sampling of the graph is not seeded: two trainings with
+      the same seed can give slightly different models.
     text_embedder: Pre-trained frozen text embedding model used to normalize
       `TEXT` features. Can be a built-in name (e.g. `"nnlm-en-dim128"`), a model
       handle/path, or a `TextEmbedderConfig`.
@@ -516,6 +522,8 @@ def train_link_model(
   # TODO(gbm): Add support for other type of graph inputs.
 
   with log.capture_logs() as captured_logs:
+
+    common.check_random_seed(random_seed)
 
     if fast_compile:
       common.enable_fast_compile()
@@ -598,6 +606,7 @@ def train_link_model(
 
     # TODO(gbm): Parametrize.
     hparams = HParam(
+        random_seed=random_seed,
         max_training_time_seconds=max_training_time_seconds,
         num_train_steps=num_train_steps,
         num_sampling_hops=num_sampling_hops,

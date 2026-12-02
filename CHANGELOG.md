@@ -7,6 +7,8 @@
 - Add macOS (Apple Silicon / `arm64`, macOS 12+) pip wheels for `dgf` and `dgf-nightly`.
 - Add `dgf-nightly` package published daily to PyPI.
 - Add `dgf.learning.train_node_embedding_model` and `NodeEmbeddingModel` (GraphMAE self-supervised node embeddings).
+- Add the `random_seed` argument to `train_node_model`, `train_link_model` and
+  `train_node_embedding_model`.
 - Add GraphSAGE and GCN architectures (`architecture="graphsage"` and `architecture="gcn"`).
 - Add `model.analyze()` for feature importance and structural sensitivity analysis.
 - Add `dgf.sampling.BigQueryGraphSampler` and `dgf.sampling.create_bigquery_view_from_spanner` for BigQuery and Spanner Graph sampling.

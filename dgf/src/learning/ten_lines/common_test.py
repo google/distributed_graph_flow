@@ -164,6 +164,15 @@ class TenLines(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "Expected Architecture or str"):
       common.parse_architecture(123)  # pyrefly: ignore[bad-argument-type]
 
+  @parameterized.parameters(0, 42, 2**63 - 1)
+  def test_check_random_seed_valid(self, random_seed):
+    common.check_random_seed(random_seed)
+
+  @parameterized.parameters(-1, 2**63, True, 1.5)
+  def test_check_random_seed_invalid(self, random_seed):
+    with self.assertRaisesRegex(ValueError, "random_seed"):
+      common.check_random_seed(random_seed)  # pyrefly: ignore[bad-argument-type]
+
   @parameterized.named_parameters(
       ("cnn", "cnn", common.TimeseriesEncoder.CNN),
       ("cnn_upper", "CNN", common.TimeseriesEncoder.CNN),

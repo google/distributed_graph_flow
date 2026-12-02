@@ -941,17 +941,42 @@ class NodePredictionRealLooking(parameterized.TestCase):
     logging.info("label_classes: %s", classes)
 
   def test_manual_seed_nodes(self):
-    model = node_prediction_lib.train_node_model(
-        graph=self.graph,
-        schema=self.schema,
-        target_nodeset="client",
-        target_column="categorical_label",
-        train_seed_nodes=list(range(200)),
-        valid_seed_nodes=list(range(200, 210)),
-        **RAPID_TRAINING_KWARGS,
-    )
+    with mock.patch.object(
+        jax.random, "PRNGKey", wraps=jax.random.PRNGKey
+    ) as prng_key:
+      model = node_prediction_lib.train_node_model(
+          graph=self.graph,
+          schema=self.schema,
+          target_nodeset="client",
+          target_column="categorical_label",
+          train_seed_nodes=list(range(200)),
+          valid_seed_nodes=list(range(200, 210)),
+          random_seed=7,
+          **RAPID_TRAINING_KWARGS,
+      )
+    # The seed initializes the random generator of the training.
+    prng_key.assert_any_call(7)
+    self.assertEqual(model.data().hparams.random_seed, 7)
     self.assertEqual(model.data().training_stats.num_train_seed_nodes, 200)
     self.assertEqual(model.data().training_stats.num_valid_seed_nodes, 10)
+
+  @parameterized.parameters(-1, 2**63)
+  def test_invalid_random_seed_fails_before_dataset_preparation(
+      self, random_seed
+  ):
+    with mock.patch.object(
+        node_prediction_lib.node_prediction_dataset, "prepare_datasets"
+    ) as prepare_datasets:
+      with self.assertRaisesRegex(ValueError, "random_seed"):
+        node_prediction_lib.train_node_model(
+            graph=self.graph,
+            schema=self.schema,
+            target_nodeset="client",
+            target_column="categorical_label",
+            random_seed=random_seed,
+            **RAPID_TRAINING_KWARGS,
+        )
+    prepare_datasets.assert_not_called()
 
   def test_checkpoint_every_n_minutes(self):
     work_dir = self.create_tempdir().full_path

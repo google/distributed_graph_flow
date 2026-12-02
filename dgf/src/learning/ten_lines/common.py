@@ -183,6 +183,18 @@ def enable_fast_compile() -> None:
     ).strip()
 
 
+def check_random_seed(random_seed: int) -> None:
+  """Checks that random_seed is an integer in [0, 2**63)."""
+  if (
+      isinstance(random_seed, bool)
+      or not isinstance(random_seed, int)
+      or not 0 <= random_seed < 2**63
+  ):
+    raise ValueError(
+        f"random_seed must be an integer in [0, 2**63). Got {random_seed!r}."
+    )
+
+
 class TFFunctionInputFormat(enum.Enum):
   """Input format of a model exported with `to_tensorflow_function`.
 

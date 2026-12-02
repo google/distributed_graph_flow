@@ -915,19 +915,44 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         num_n1_nodes=60, num_n2_nodes=40
     )
 
+  @parameterized.parameters(-1, 2**63)
+  def test_invalid_random_seed_fails_before_dataset_preparation(
+      self, random_seed
+  ):
+    with unittest.mock.patch.object(
+        node_embedding_train.node_prediction_dataset, "prepare_datasets"
+    ) as prepare_datasets:
+      with self.assertRaisesRegex(ValueError, "random_seed"):
+        node_embedding_train.train_node_embedding_model(
+            self.graph,
+            self.schema,
+            target_nodeset="N1",
+            exclude_features={"N1": ["label"]},
+            random_seed=random_seed,
+            **RAPID_TRAINING_KWARGS,
+        )
+    prepare_datasets.assert_not_called()
+
   def test_train_predict_evaluate_and_save_load(self):
     training_kwargs: dict[str, Any] = {
         **RAPID_TRAINING_KWARGS,
         "evaluate_final_model": True,
     }
-    model = node_embedding_train.train_node_embedding_model(
-        self.graph,
-        self.schema,
-        target_nodeset="N1",
-        exclude_features={"N1": ["label"]},
-        **training_kwargs,
-    )
+    with unittest.mock.patch.object(
+        jax.random, "PRNGKey", wraps=jax.random.PRNGKey
+    ) as prng_key:
+      model = node_embedding_train.train_node_embedding_model(
+          self.graph,
+          self.schema,
+          target_nodeset="N1",
+          exclude_features={"N1": ["label"]},
+          random_seed=7,
+          **training_kwargs,
+      )
+    # The seed initializes the random generator of the training.
+    prng_key.assert_any_call(7)
     self.assertIsInstance(model, node_embedding_model.NodeEmbeddingModel)
+    self.assertEqual(model.data().hparams.random_seed, 7)
     self.assertEqual(model.target_nodeset, "N1")
     self.assertEqual(model.embedding_dim, 8)
     self.assertEqual(
