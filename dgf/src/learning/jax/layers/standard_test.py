@@ -14,11 +14,22 @@
 
 """Tests for standard layers."""
 
+import dataclasses
 from absl.testing import absltest
 from absl.testing import parameterized
+import dataclasses_json
+from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers import standard
+from dgf.src.learning.jax.layers.registry import registry as layer_registry
 import jax
 import jax.numpy as jnp
+import numpy as np
+
+
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass
+class _LayerHolder:
+  block: common.GenericLayer = layer_registry.field()
 
 
 class StandardTest(parameterized.TestCase):
@@ -280,6 +291,174 @@ class GenericBlockTest(parameterized.TestCase):
     variables = model.init(rngs, x, training=True)
     y = model.apply(variables, x, training=True, rngs=rngs)
     self.assertEqual(y.shape, (2, 4, 8))
+
+
+class ResidualHelpersAndSequentialTest(parameterized.TestCase):
+
+  @parameterized.parameters(None, 0.0)
+  def test_modern_residual_mlp_without_dropout(
+      self, dropout_rate: float | None
+  ):
+    config = standard.modern_residual_mlp(
+        dims=16,
+        dropout_rate=dropout_rate,
+        expansion_ratio=2,
+        norm="layer_norm",
+        activation="relu",
+    )
+    self.assertEqual(
+        config.architecture(),
+        "X = ...\n"
+        "Norm(layer_norm)\n"
+        "Dense(32)\n"
+        "Activation(relu)\n"
+        "Dense(16)\n"
+        "Residual(X)",
+    )
+    model = config.make()
+    x = jnp.ones((3, 16))
+    variables = model.init(jax.random.PRNGKey(0), x, training=True)
+    y = model.apply(variables, x, training=True)
+    self.assertEqual(y.shape, (3, 16))
+
+  def test_modern_residual_mlp_negative_dropout_raises(self):
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      standard.modern_residual_mlp(dims=16, dropout_rate=-0.1)
+
+  def test_sequential_empty_and_multistage_execution_grad_and_json(self):
+    empty_cfg = standard.SequentialConfig(layers=[])
+    self.assertEqual(empty_cfg.architecture(), "Identity")
+    x_in = jax.random.normal(jax.random.PRNGKey(5), (3, 5))
+    empty_model = empty_cfg.make()
+    empty_vars = empty_model.init(jax.random.PRNGKey(0), x_in, training=False)
+    np.testing.assert_array_equal(
+        empty_model.apply(empty_vars, x_in, training=False), x_in
+    )
+
+    seq_cfg = standard.SequentialConfig(
+        layers=[
+            standard.GenericBlockConfig(
+                "LAND", dims=12, norm="layer_norm", dropout_rate=0.3
+            ),
+            standard.modern_residual_mlp(
+                dims=12, dropout_rate=0.3, expansion_ratio=2
+            ),
+            standard.GenericBlockConfig("NL", dims=4, norm="layer_norm"),
+        ]
+    )
+    restored = standard.SequentialConfig.from_json(seq_cfg.to_json())
+    self.assertEqual(restored, seq_cfg)
+
+    holder = _LayerHolder(block=seq_cfg)
+    self.assertEqual(_LayerHolder.from_json(holder.to_json()), holder)
+
+    model = restored.make()
+    init_rngs = {
+        "params": jax.random.PRNGKey(0),
+        "dropout": jax.random.PRNGKey(1),
+    }
+    variables = model.init(init_rngs, x_in, training=True)
+    self.assertEqual(
+        set(variables["params"].keys()), {"layer_0", "layer_1", "layer_2"}
+    )
+
+    eval_a = model.apply(variables, x_in, training=False)
+    eval_b = model.apply(variables, x_in, training=False)
+    self.assertEqual(eval_a.shape, (3, 4))
+    np.testing.assert_array_equal(eval_a, eval_b)
+
+    train_a = model.apply(
+        variables,
+        x_in,
+        training=True,
+        rngs={"dropout": jax.random.PRNGKey(2)},
+    )
+    train_b = model.apply(
+        variables,
+        x_in,
+        training=True,
+        rngs={"dropout": jax.random.PRNGKey(3)},
+    )
+    self.assertFalse(np.allclose(train_a, train_b))
+
+    grads = jax.grad(
+        lambda p: jnp.sum(model.apply({"params": p}, x_in, training=False) ** 2)
+    )(variables["params"])
+    for leaf in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(np.all(np.isfinite(leaf)))
+
+  @parameterized.product(
+      num_blocks=[0, 1, 2],
+      dropout_rate=[None, 0.0, 0.2],
+  )
+  def test_residual_ingest_feature(
+      self, num_blocks: int, dropout_rate: float | None
+  ):
+    cfg = standard.residual_ingest_feature(
+        dims=16,
+        dropout_rate=dropout_rate,
+        num_blocks=num_blocks,
+        expansion_ratio=2,
+    )
+    if num_blocks == 0:
+      self.assertIsInstance(cfg, standard.GenericBlockConfig)
+    else:
+      self.assertIsInstance(cfg, standard.SequentialConfig)
+
+    holder = _LayerHolder(block=cfg)
+    self.assertEqual(_LayerHolder.from_json(holder.to_json()), holder)
+
+    model = cfg.make()
+    x = jax.random.normal(jax.random.PRNGKey(10), (2, 4, 5))
+    rngs = {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)}
+    variables = model.init(rngs, x, training=True)
+    if num_blocks > 0:
+      self.assertEqual(
+          set(variables["params"].keys()),
+          {f"layer_{i}" for i in range(num_blocks + 1)},
+      )
+    y = model.apply(variables, x, training=True, rngs=rngs)
+    self.assertEqual(y.shape, (2, 4, 16))
+    self.assertTrue(np.all(np.isfinite(y)))
+
+  @parameterized.product(
+      num_blocks=[0, 1, 2],
+      dropout_rate=[0.0, 0.2],
+  )
+  def test_residual_projection(self, num_blocks: int, dropout_rate: float):
+    cfg = standard.residual_projection(
+        dims=16,
+        dropout_rate=dropout_rate,
+        num_blocks=num_blocks,
+        expansion_ratio=2,
+    )
+    if num_blocks == 0:
+      self.assertIsInstance(cfg, standard.GenericBlockConfig)
+    else:
+      self.assertIsInstance(cfg, standard.SequentialConfig)
+    self.assertTrue(cfg.architecture().endswith("Norm(layer_norm)\nDense(16)"))
+
+    holder = _LayerHolder(block=cfg)
+    self.assertEqual(_LayerHolder.from_json(holder.to_json()), holder)
+
+    model = cfg.make()
+    x = jax.random.normal(jax.random.PRNGKey(20), (2, 4, 16))
+    rngs = {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)}
+    variables = model.init(rngs, x, training=True)
+    y = model.apply(variables, x, training=False)
+    self.assertEqual(y.shape, (2, 4, 16))
+    self.assertTrue(np.any(y > 0.0))
+    self.assertTrue(np.any(y < 0.0))
+
+  def test_residual_helpers_validation_errors(self):
+    with self.assertRaisesRegex(ValueError, "num_blocks must be non-negative"):
+      standard.residual_ingest_feature(dims=16, num_blocks=-1)
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      standard.residual_ingest_feature(dims=16, dropout_rate=-0.2)
+    with self.assertRaisesRegex(ValueError, "num_blocks must be non-negative"):
+      standard.residual_projection(dims=16, num_blocks=-1)
+    with self.assertRaisesRegex(ValueError, "non-negative"):
+      standard.residual_projection(dims=16, num_blocks=0, dropout_rate=-0.2)
 
 
 if __name__ == "__main__":
