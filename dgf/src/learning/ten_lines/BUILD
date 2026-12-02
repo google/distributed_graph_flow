@@ -366,14 +366,19 @@ py_library(
 
 py_library(
     name = "embedding_analysis",
-    srcs = ["embedding_analysis.py"],
+    srcs = [
+        "embedding_analysis.py",
+        "embedding_analysis_report.py",
+    ],
     deps = [
+        ":report",
         "//dgf/src/analyse:embedding",
         "//dgf/src/analyse:schema",
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/io:feature_format",
         "//dgf/src/util:log",
+        "//dgf/src/util:util_py",
         # numpy dep,
         # pandas dep,
     ],
@@ -384,6 +389,7 @@ py_library(
     srcs = ["node_embedding_model.py"],
     deps = [
         ":common",
+        ":embedding_analysis",
         ":evaluation",
         ":inference",
         ":node_embedding_core_model",
@@ -691,6 +697,21 @@ py_test(
 )
 
 py_test(
+    name = "embedding_analysis_report_test",
+    srcs = ["embedding_analysis_report_test.py"],
+    data = ["//test_data"],
+    deps = [
+        ":embedding_analysis",
+        # absl/testing:absltest dep,
+        "//dgf/src/data:in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/util:test_util",
+        # numpy dep,
+        # pandas dep,
+    ],
+)
+
+py_test(
     name = "node_embedding_test",
     timeout = "long",
     srcs = ["node_embedding_test.py"],
@@ -728,6 +749,7 @@ py_test(
         # flax:core dep,
         # jax dep,
         # numpy dep,
+        # pandas dep,
         # tensorflow dep,
     ],
 )

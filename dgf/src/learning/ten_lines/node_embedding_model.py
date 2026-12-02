@@ -21,6 +21,7 @@ import dataclasses
 import html
 import itertools
 import textwrap
+import time
 from typing import Any, ClassVar
 
 import dataclasses_json
@@ -32,6 +33,7 @@ from dgf.src.data import tf_in_memory_graph as tf_in_memory_graph_lib
 from dgf.src.io import jax as jax_lib
 from dgf.src.io import tf as io_tf_lib
 from dgf.src.learning.ten_lines import common
+from dgf.src.learning.ten_lines import embedding_analysis
 from dgf.src.learning.ten_lines import evaluation
 from dgf.src.learning.ten_lines import inference
 from dgf.src.learning.ten_lines import node_embedding_core_model
@@ -64,6 +66,9 @@ mode_registry = dataclass_registry.create_registry("node_embedding_mode")
 
 # Number of batches sampled and normalized in advance during inference.
 _PREDICT_PREFETCH_SIZE = 2
+# Fraction of the maximum duration of an analysis given to the computation of
+# the embeddings. The rest is for the clustering and the projection.
+_ANALYZE_EMBEDDING_DURATION_RATIO = 0.7
 
 # Interpretable (not optimized) metrics returned by
 # `CoreModelConfig.compute_loss` and reported by `NodeEmbeddingModel.evaluate`.
@@ -281,6 +286,19 @@ class ModelLiveResource:
   valid_step: Callable[[Any, Any, Batch], dict[str, jax.Array]]
   normalized_schema: schema_lib.GraphSchema
   normalizer: normalize_lib.GraphNormalizer
+
+
+@dataclasses.dataclass(frozen=True)
+class _NodeEmbeddings:
+  """Embeddings of a subset of the nodes of the target nodeset.
+
+  Attributes:
+    node_idxs: Sorted indices of the nodes, of shape [N].
+    embeddings: Embeddings of the nodes, of shape [N, embedding_dim].
+  """
+
+  node_idxs: np.ndarray
+  embeddings: np.ndarray
 
 
 class NodeEmbeddingModel(common.Model):
@@ -714,6 +732,177 @@ class NodeEmbeddingModel(common.Model):
     )
     return self._evaluate_normalized_batches(
         live, normalized_batches, verbose=verbose
+    )
+
+  def _embed_nodes_in_random_order(
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      *,
+      max_duration: float | None,
+      random_seed: int,
+      verbose: int,
+  ) -> _NodeEmbeddings:
+    """Computes the embeddings of as many nodes as a duration allows.
+
+    Args:
+      graph: The input graph.
+      max_duration: Duration in seconds after which no more embeddings are
+        computed. If None, the embeddings of all the nodes are computed.
+      random_seed: Seed of the order of the nodes and of the sampling of their
+        neighborhoods.
+      verbose: Verbosity level (2+ displays a progress bar).
+
+    Returns:
+      The embeddings of a random subset of the nodes of the target nodeset, or
+      of all the nodes if max_duration allows it.
+    """
+    start_time = time.time()
+    num_nodes = graph.node_sets[self.target_nodeset].num_nodes
+    node_idxs = (
+        np.random.default_rng(random_seed)
+        .permutation(num_nodes)
+        .astype(np.int32)
+    )
+    live = self._get_live()
+    normalized_batches = self._generate_normalized_batches(
+        graph,
+        node_idxs,
+        random_seed=random_seed,
+        verbose=verbose,
+        progress_bar_desc="Computing embeddings",
+    )
+    embeddings = []
+    for normalized_batch in normalized_batches:
+      embeddings.append(
+          self._embed_normalized_batch(
+              live, normalized_batch, verbose=verbose
+          ).embeddings
+      )
+      if max_duration is not None and time.time() - start_time >= max_duration:
+        # Out of time: the remaining nodes are skipped.
+        normalized_batches.close()
+        break
+    embeddings = np.concatenate(embeddings)
+    node_idxs = node_idxs[: len(embeddings)]
+    if len(node_idxs) < num_nodes:
+      # Out of time: the analysis describes a subset of the nodes.
+      log.warning(
+          "Analyzing %d of the %d nodes because max_duration was reached."
+          " Increase max_duration to analyze more nodes.",
+          len(node_idxs),
+          num_nodes,
+      )
+    order = np.argsort(node_idxs)
+    return _NodeEmbeddings(
+        node_idxs=node_idxs[order], embeddings=embeddings[order]
+    )
+
+  def analyze(
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      schema: schema_lib.GraphSchema | None = None,
+      *,
+      num_clusters: int = 6,
+      num_projected_nodes: int = 10_000,
+      max_duration: float | None = 120.0,
+      random_seed: int = 42,
+      verbose: int = 2,
+  ) -> embedding_analysis.EmbeddingAnalysis:
+    """Analyzes the embeddings of the model to help with their interpretation.
+
+    The nodes of the target nodeset are grouped into clusters of close
+    embeddings and projected in 2 dimensions with UMAP. The distribution of
+    the node features in each cluster, including the features not used by the
+    model, tells what the nodes of a cluster have in common.
+
+    Usage example:
+
+      ```python
+      model = dgf.learning.train_node_embedding_model(graph, schema, ...)
+      analysis = model.analyze(graph, schema)
+      analysis  # Interactive report in a notebook.
+      print(analysis)  # Text report.
+      analysis.cluster_idxs  # The cluster of each node.
+      analysis.clusters  # The average of each feature in each cluster.
+      analysis.separability  # How well each feature separates each cluster.
+      analysis.projection  # The 2d coordinates of the projected nodes.
+      analysis.features["my_feature"].distribution
+      ```
+
+    Args:
+      graph: Input graph matching the model's training schema.
+      schema: Schema of graph, to interpret the features that are not used by
+        the model. If None, their semantic is inferred like
+        dgf.analyse.infer_schema_semantic does.
+      num_clusters: The number of clusters.
+      num_projected_nodes: Number of nodes, selected at random, in the
+        projection.
+      max_duration: Approximate maximum duration of the analysis in seconds. If
+        the embeddings of all the nodes cannot be computed in time, a random
+        subset of the nodes is analyzed (see EmbeddingAnalysis.node_idxs). If
+        None, no time limit.
+      random_seed: Seed of the analysis. On GPU, the embeddings can still differ
+        slightly between two analyses: JAX is not exactly reproducible by
+        default.
+      verbose: Verbosity level (0=silent, 1=logs, 2=logs and progress bar).
+
+    Returns:
+      The analysis of the embeddings.
+    """
+    common.check_random_seed(random_seed)
+    if self.target_nodeset not in graph.node_sets:
+      raise ValueError(
+          f"Target nodeset {self.target_nodeset!r} not found in graph."
+          f" Available nodesets: {sorted(graph.node_sets)}."
+      )
+    num_nodes = graph.node_sets[self.target_nodeset].num_nodes
+    if num_nodes < 1:
+      raise ValueError(
+          f"Target nodeset {self.target_nodeset!r} has no nodes."
+      )
+    if num_clusters < 1 or num_clusters > num_nodes:
+      raise ValueError(
+          "num_clusters must be between 1 and the number of nodes in"
+          f" {self.target_nodeset!r} ({num_nodes}). Got {num_clusters}."
+      )
+    if num_projected_nodes < 1:
+      raise ValueError(
+          f"num_projected_nodes must be positive. Got {num_projected_nodes}."
+      )
+    if max_duration is not None and max_duration < 0:
+      raise ValueError(
+          f"max_duration must be non-negative. Got {max_duration}."
+      )
+    start_time = time.time()
+    if verbose >= 1:
+      log.info(
+          "Computing the embeddings of the nodes of nodeset %r",
+          self.target_nodeset,
+      )
+    node_embeddings = self._embed_nodes_in_random_order(
+        graph,
+        max_duration=(
+            None
+            if max_duration is None
+            else max_duration * _ANALYZE_EMBEDDING_DURATION_RATIO
+        ),
+        random_seed=random_seed,
+        verbose=verbose,
+    )
+    return embedding_analysis.analyze_embeddings(
+        embeddings=node_embeddings.embeddings,
+        node_idxs=node_embeddings.node_idxs,
+        nodeset_name=self.target_nodeset,
+        nodeset=graph.node_sets[self.target_nodeset],
+        model_nodeset_schema=self._data.schema.node_sets[self.target_nodeset],
+        graph_nodeset_schema=(
+            None if schema is None else schema.node_sets[self.target_nodeset]
+        ),
+        num_clusters=num_clusters,
+        num_projected_nodes=num_projected_nodes,
+        start_time=start_time,
+        random_seed=random_seed,
+        verbose=verbose,
     )
 
   def evaluate_generator(

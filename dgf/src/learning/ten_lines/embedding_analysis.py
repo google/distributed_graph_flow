@@ -188,6 +188,20 @@ class EmbeddingAnalysis:
         axis=1,
     )
 
+  def __repr__(self) -> str:
+    from dgf.src.learning.ten_lines import embedding_analysis_report  # pylint: disable=g-import-not-at-top
+
+    return embedding_analysis_report.text_embedding_analysis(self)
+
+  def _repr_html_(self) -> str:
+    return self.html()
+
+  def html(self) -> str:
+    """Gets the HTML representation of the analysis."""
+    from dgf.src.learning.ten_lines import embedding_analysis_report  # pylint: disable=g-import-not-at-top
+
+    return embedding_analysis_report.html_embedding_analysis(self)
+
 
 def _feature_schemas(
     nodeset_name: str,

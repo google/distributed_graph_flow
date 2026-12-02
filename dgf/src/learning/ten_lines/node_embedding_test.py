@@ -54,6 +54,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 import tensorflow as tf
 
 
@@ -637,6 +638,34 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
     assert eval_cached.loss is not None and eval_uncached.loss is not None
     self.assertAlmostEqual(eval_cached.loss, eval_uncached.loss, places=5)
 
+  def test_embed_nodes_in_random_order(self):
+    node_embeddings = self.model._embed_nodes_in_random_order(
+        self.graph, max_duration=None, random_seed=1, verbose=0
+    )
+    np.testing.assert_array_equal(node_embeddings.node_idxs, np.arange(300))
+    # The sampling of the model is deterministic.
+    np.testing.assert_allclose(
+        node_embeddings.embeddings,
+        self.model.predict(self.graph, np.arange(300), verbose=0),
+        atol=1e-5,
+    )
+
+  def test_embed_nodes_in_random_order_with_max_duration(self):
+    with self.assertLogs(level="WARNING"):
+      node_embeddings = self.model._embed_nodes_in_random_order(
+          self.graph, max_duration=0.0, random_seed=1, verbose=0
+      )
+    # Only the nodes of the first batch are embedded.
+    node_idxs = node_embeddings.node_idxs
+    self.assertLen(node_idxs, 8)
+    np.testing.assert_array_equal(node_idxs, np.unique(node_idxs))
+    self.assertFalse(np.array_equal(node_idxs, np.arange(8)))
+    np.testing.assert_allclose(
+        node_embeddings.embeddings,
+        self.model.predict(self.graph, node_idxs, verbose=0),
+        atol=1e-5,
+    )
+
   def test_evaluate(self):
     eval_res = self.model.evaluate(
         self.graph, seed_node_idxs=[0, 1, 2, 3], verbose=0
@@ -930,9 +959,7 @@ def _strip_all_raw_features(
         for k, v in nodeset_schema.features.items()
         if v.semantic == schema_lib.FeatureSemantic.PRIMARY_ID
     }
-    node_schemas[nodeset_name] = schema_lib.NodeSchema(
-        features=feature_schemas
-    )
+    node_schemas[nodeset_name] = schema_lib.NodeSchema(features=feature_schemas)
     node_sets[nodeset_name] = in_memory_graph_lib.InMemoryNodeSet(
         num_nodes=nodeset.num_nodes,
         features={k: nodeset.features[k] for k in feature_schemas},
@@ -1385,6 +1412,85 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
           mode="NOT_A_MODE",
           **RAPID_TRAINING_KWARGS,
       )
+
+  def test_analyze(self):
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        **RAPID_TRAINING_KWARGS,
+    )
+    analysis = model.analyze(
+        self.graph,
+        self.schema,
+        num_clusters=3,
+        num_projected_nodes=20,
+        verbose=0,
+    )
+    self.assertEqual(analysis.target_nodeset, "N1")
+    self.assertEqual(analysis.centroids.shape, (3, 8))
+    np.testing.assert_array_equal(analysis.node_idxs, np.arange(60))
+    self.assertEqual(analysis.cluster_idxs.shape, (60,))
+    self.assertEqual(list(analysis.clusters.index), [0, 1, 2, "all"])
+    self.assertLen(analysis.projection, 20)
+    self.assertTrue(analysis.features["f1"].used_by_model)
+    # The excluded label is analyzed with the semantic of the schema.
+    self.assertFalse(analysis.features["label"].used_by_model)
+    self.assertEqual(
+        analysis.features["label"].semantic,
+        self.schema.node_sets["N1"].features["label"].semantic,
+    )
+    self.assertIn("Visualization", analysis.html())
+
+    # Without schema, the semantic of the excluded label is inferred.
+    other = model.analyze(
+        self.graph, num_clusters=3, num_projected_nodes=20, verbose=0
+    )
+    self.assertIn("label", other.features)
+    # The analysis is deterministic.
+    np.testing.assert_array_equal(other.centroids, analysis.centroids)
+    np.testing.assert_array_equal(other.cluster_idxs, analysis.cluster_idxs)
+    pd.testing.assert_frame_equal(other.projection, analysis.projection)
+
+  def test_analyze_max_duration(self):
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph, self.schema, target_nodeset="N1", **RAPID_TRAINING_KWARGS
+    )
+    with self.assertLogs(level="WARNING") as logs:
+      analysis = model.analyze(
+          self.graph,
+          num_clusters=2,
+          num_projected_nodes=20,
+          max_duration=0.0,
+          verbose=0,
+      )
+    self.assertIn("because max_duration was reached", "\n".join(logs.output))
+    # Only the nodes of the first batch are analyzed.
+    num_nodes = len(analysis.node_idxs)
+    self.assertBetween(num_nodes, 2, 4)
+    self.assertLen(np.unique(analysis.node_idxs), num_nodes)
+    self.assertEqual(analysis.cluster_idxs.shape, (num_nodes,))
+    self.assertEqual(list(analysis.projection.index), list(analysis.node_idxs))
+
+  def test_analyze_validates_inputs_before_embedding(self):
+    model = node_embedding_train.train_node_embedding_model(
+        self.graph, self.schema, target_nodeset="N1", **RAPID_TRAINING_KWARGS
+    )
+    with unittest.mock.patch.object(
+        model, "_embed_nodes_in_random_order"
+    ) as embed_mock:
+      with self.assertRaises(ValueError):
+        model.analyze(self.graph, num_clusters=0, verbose=0)
+      with self.assertRaises(ValueError):
+        model.analyze(self.graph, num_clusters=61, verbose=0)
+      with self.assertRaises(ValueError):
+        model.analyze(self.graph, num_projected_nodes=0, verbose=0)
+      with self.assertRaises(ValueError):
+        model.analyze(self.graph, max_duration=-1.0, verbose=0)
+      with self.assertRaises(ValueError):
+        model.analyze(self.graph, random_seed=-1, verbose=0)
+      embed_mock.assert_not_called()
 
   def test_warns_on_label_feature(self):
     model = node_embedding_train.train_node_embedding_model(
@@ -1988,9 +2094,7 @@ class NodeEmbeddingGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
     self.assertEqual(embeddings.shape, (1, 8))
     self.assertTrue(np.all(np.isfinite(embeddings)))
 
-    eval_res = self.model.evaluate_generator(
-        iter([self.sample] * 4), verbose=0
-    )
+    eval_res = self.model.evaluate_generator(iter([self.sample] * 4), verbose=0)
     self.assertEqual(eval_res.num_examples, 4)
 
   def test_to_tensorflow_function(self):

@@ -1,0 +1,448 @@
+<div id="dgf-embedding-analysis-ID">
+
+<style>
+  #dgf-embedding-analysis-ID .dgf-title { margin: 0 0 10px 0; }
+  #dgf-embedding-analysis-ID .dgf-controls {
+    display: flex; gap: 24px; align-items: center; margin: 0 0 12px 0;
+  }
+  #dgf-embedding-analysis-ID .dgf-controls select {
+    margin-left: 6px; padding: 3px 6px; font-size: 13px;
+    border: 1px solid #dadce0; border-radius: 4px; background: #ffffff;
+  }
+  #dgf-embedding-analysis-ID .dgf-controls input { vertical-align: middle; }
+  #dgf-embedding-analysis-ID .dgf-note { color: #5f6368; margin: 8px 0; }
+  #dgf-embedding-analysis-ID .dgf-projection {
+    display: flex; gap: 16px; align-items: flex-start; position: relative;
+  }
+  #dgf-embedding-analysis-ID .dgf-projection canvas { border: 1px solid #e0e0e0; }
+  #dgf-embedding-analysis-ID .dgf-legend { min-width: 140px; }
+  #dgf-embedding-analysis-ID .dgf-swatch {
+    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    margin-right: 6px;
+  }
+  #dgf-embedding-analysis-ID .dgf-gradient {
+    width: 140px; height: 12px; border-radius: 2px;
+  }
+  #dgf-embedding-analysis-ID .dgf-gradient-labels {
+    display: flex; justify-content: space-between; width: 140px;
+  }
+  #dgf-embedding-analysis-ID .dgf-tooltip {
+    display: none; position: absolute; pointer-events: none; z-index: 1;
+    grid-auto-flow: column; column-gap: 20px;
+    background: #202124; color: #ffffff; padding: 6px 8px; border-radius: 4px;
+    font-size: 12px; white-space: nowrap;
+  }
+  #dgf-embedding-analysis-ID .dgf-tooltip div {
+    display: flex; justify-content: space-between; gap: 12px;
+  }
+  #dgf-embedding-analysis-ID .dgf-tooltip span:first-child { color: #bdc1c6; }
+  #dgf-embedding-analysis-ID .dgf-item { margin-right: 14px; white-space: nowrap; }
+  #dgf-embedding-analysis-ID .dgf-plots {
+    display: flex; flex-wrap: wrap; gap: 14px 28px;
+  }
+  #dgf-embedding-analysis-ID .dgf-plot { width: 340px; }
+  #dgf-embedding-analysis-ID .dgf-plot-title { font-weight: 600; margin-bottom: 2px; }
+  #dgf-embedding-analysis-ID .dgf-clusters-table { overflow-x: auto; }
+  #dgf-embedding-analysis-ID .dgf-matrix {
+    border-collapse: collapse; font-size: inherit; margin-bottom: 16px;
+  }
+  #dgf-embedding-analysis-ID .dgf-matrix th {
+    padding: 6px 10px; text-align: right; font-weight: 600; color: #5f6368;
+    border-bottom: 1px solid #e0e0e0; white-space: nowrap;
+  }
+  #dgf-embedding-analysis-ID .dgf-matrix td {
+    padding: 4px 10px; text-align: right; white-space: nowrap;
+    font-variant-numeric: tabular-nums; border-top: 1px solid #f1f3f4;
+  }
+  #dgf-embedding-analysis-ID .dgf-matrix th:first-child,
+  #dgf-embedding-analysis-ID .dgf-matrix td:first-child { text-align: left; }
+  #dgf-embedding-analysis-ID .dgf-median { font-weight: 600; margin: 0 6px; }
+  #dgf-embedding-analysis-ID .dgf-table td b { display: inline; }
+  #dgf-embedding-analysis-ID svg text { font-size: 12px; fill: #3c4043; }
+</style>
+
+<div id="tabs-ID">
+
+<style>
+  #tabs-ID {
+    font-family: 'Roboto', sans-serif;
+    font-size: 13px;
+    color: #202124;
+    margin: 20px 0;
+    line-height: 1.5;
+  }
+  #tabs-ID .tab-header {
+    display: flex;
+    border-bottom: 1px solid #e0e0e0;
+    margin-bottom: 15px;
+    font-family: 'Roboto', sans-serif;
+  }
+  #tabs-ID .tab-btn {
+    padding: 10px 20px;
+    cursor: pointer;
+    border: none;
+    background: none;
+    font-family: 'Roboto', sans-serif;
+    font-size: 13px;
+    font-weight: normal;
+    color: #5f6368;
+    transition: color 0.2s, border-bottom 0.2s;
+    margin-bottom: -1px;
+  }
+  #tabs-ID .tab-btn:hover {
+    color: #1a73e8;
+  }
+  #tabs-ID .tab-btn.active {
+    color: #1a73e8;
+    border-bottom: 2px solid #1a73e8;
+  }
+  #tabs-ID .tab-content {
+    display: none;
+    padding: 10px 0;
+    animation: fadeIn 0.3s;
+  }
+  #tabs-ID .tab-content.active {
+    display: block;
+  }
+  #tabs-ID pre, #tabs-ID code {
+    font-family: 'Roboto Mono', monospace;
+    font-size: 13px;
+  }
+  #tabs-ID pre {
+    margin: 0 0 20px 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  #tabs-ID b {
+    font-weight: 600;
+    display: block;
+    margin-bottom: 4px;
+    font-family: 'Roboto', sans-serif;
+  }
+  #tabs-ID ul {
+    list-style-type: none;
+    padding-left: 0;
+    margin: 0;
+  }
+  #tabs-ID li {
+    margin: 0;
+    padding: 0;
+  }
+  #tabs-ID .lbl-key {
+    color: #5f6368;
+    font-weight: 600;
+  }
+  #tabs-ID .dgf-table {
+    border-collapse: collapse;
+    width: 100%;
+    margin-bottom: 20px;
+    font-size: inherit;
+    font-family: 'Roboto', sans-serif;
+  }
+  #tabs-ID .dgf-table td {
+    padding: 4px 8px;
+    text-align: left;
+  }
+  #tabs-ID .dgf-table td:first-child {
+    white-space: nowrap;
+  }
+  #tabs-ID .dgf-table td:last-child {
+    width: 100%;
+  }
+  #tabs-ID .dgf-table tr:nth-child(odd) {
+    background-color: #f8f9fa;
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+</style>
+
+<div class="tab-header">
+<button class="tab-btn active" onclick="openTab_tabs-ID(event, 'tabs-ID-tab-0')">Visualization</button>
+<button class="tab-btn" onclick="openTab_tabs-ID(event, 'tabs-ID-tab-1')">Clusters</button>
+<button class="tab-btn" onclick="openTab_tabs-ID(event, 'tabs-ID-tab-2')">Setup</button>
+</div>
+<div id="tabs-ID-tab-0" class="tab-content active">
+<p class="dgf-title">UMAP projection of the embeddings from
+3 to 2 dimensions</p>
+<div class="dgf-controls"><label>Color by
+<select class="dgf-projection-select"><option value="cluster">cluster</option>
+<option value="0">age (numerical)</option><option value="1">label (categorical)</option>
+</select></label></div>
+<div class="dgf-projection">
+  <canvas></canvas>
+  <div class="dgf-legend"></div>
+  <div class="dgf-tooltip"></div>
+</div>
+
+<script>
+(function() {
+  var data = {"points":[[0.0,0.25],[0.25,0.75],[1.0,0.5]],"centroids":[[0.125,0.5],[1.0,0.625]],"nodeIdxs":[0,1,2],"cluster":{"name":"cluster","type":"CATEGORICAL","categories":["0","1"],"values":[0,0,1]},"features":[{"name":"age","type":"NUMERICAL","low":10.4,"high":58.4,"values":[10.0,20.0,60.0]},{"name":"label","type":"CATEGORICAL","categories":["no","yes"],"values":[0,-1,1]}],"palette":["#1f77b4","#ff7f0e"],"gradient":["#440154","#3b528b","#21918c","#5ec962","#fde725"],"missingColor":"#dadce0"};
+  var root = document.getElementById("dgf-embedding-analysis-ID");
+  var canvas = root.querySelector(".dgf-projection canvas");
+  var legend = root.querySelector(".dgf-legend");
+  var tooltip = root.querySelector(".dgf-tooltip");
+  var select = root.querySelector(".dgf-projection-select");
+  var size = 560, margin = 16, radius = 2;
+  var ratio = window.devicePixelRatio || 1;
+  canvas.width = size * ratio;
+  canvas.height = size * ratio;
+  canvas.style.width = size + "px";
+  canvas.style.height = size + "px";
+  var ctx = canvas.getContext("2d");
+  ctx.scale(ratio, ratio);
+
+  function position(point) {
+    return [margin + point[0] * (size - 2 * margin),
+            size - margin - point[1] * (size - 2 * margin)];
+  }
+
+  function escapeHtml(text) {
+    var div = document.createElement("div");
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  // Formats a number like _format_number in Python.
+  function formatNumber(value) {
+    var size = Math.abs(value);
+    if (size >= 999.5) return value.toFixed(0);
+    if (size >= 0.001 || size === 0) {
+      return String(parseFloat(value.toPrecision(3)));
+    }
+    return value.toExponential(2);
+  }
+
+  function gradientColor(value, coloring) {
+    var t = (value - coloring.low) / (coloring.high - coloring.low);
+    t = Math.min(Math.max(t, 0), 1) * (data.gradient.length - 1);
+    var i = Math.min(Math.floor(t), data.gradient.length - 2);
+    var channels = [1, 3, 5].map(function(offset) {
+      var a = parseInt(data.gradient[i].substr(offset, 2), 16);
+      var b = parseInt(data.gradient[i + 1].substr(offset, 2), 16);
+      return Math.round(a + (b - a) * (t - i));
+    });
+    return "rgb(" + channels.join(",") + ")";
+  }
+
+  function unknownType(coloring) {
+    return new Error("Unknown type of coloring: " + coloring.type);
+  }
+
+  function isMissing(coloring, i) {
+    if (coloring.type === "CATEGORICAL") return coloring.values[i] < 0;
+    if (coloring.type === "NUMERICAL") return coloring.values[i] === null;
+    throw unknownType(coloring);
+  }
+
+  function pointColor(coloring, i) {
+    if (isMissing(coloring, i)) return data.missingColor;
+    if (coloring.type === "CATEGORICAL") {
+      return data.palette[coloring.values[i]];
+    }
+    if (coloring.type === "NUMERICAL") {
+      return gradientColor(coloring.values[i], coloring);
+    }
+    throw unknownType(coloring);
+  }
+
+  function pointValue(coloring, i) {
+    if (isMissing(coloring, i)) return "missing";
+    if (coloring.type === "CATEGORICAL") {
+      return coloring.categories[coloring.values[i]];
+    }
+    if (coloring.type === "NUMERICAL") return formatNumber(coloring.values[i]);
+    throw unknownType(coloring);
+  }
+
+  function drawLegend(coloring) {
+    var parts = [];
+    var hasMissing = false;
+    for (var i = 0; i < data.points.length; i++) {
+      hasMissing = hasMissing || isMissing(coloring, i);
+    }
+    if (coloring.type === "CATEGORICAL") {
+      coloring.categories.forEach(function(category, i) {
+        parts.push('<div><span class="dgf-swatch" style="background:' +
+            data.palette[i] + '"></span>' +
+            escapeHtml(category) + '</div>');
+      });
+    } else if (coloring.type === "NUMERICAL") {
+      parts.push('<div class="dgf-gradient" style="background:' +
+          'linear-gradient(to right,' + data.gradient.join(",") + ')"></div>' +
+          '<div class="dgf-gradient-labels"><span>' +
+          formatNumber(coloring.low) + '</span><span>' +
+          formatNumber(coloring.high) + '</span></div>');
+    } else {
+      throw unknownType(coloring);
+    }
+    if (hasMissing) {
+      parts.push('<div><span class="dgf-swatch" style="background:' +
+          data.missingColor + '"></span>missing</div>');
+    }
+    legend.innerHTML = parts.join("");
+  }
+
+  // The drop-down menu selects the cluster or the index of a feature.
+  function selectedColoring() {
+    return select.value === "cluster" ? data.cluster :
+        data.features[select.value];
+  }
+
+  function draw() {
+    var coloring = selectedColoring();
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, size, size);
+    // The nodes with a missing value are drawn below the other ones.
+    [true, false].forEach(function(missing) {
+      for (var i = 0; i < data.points.length; i++) {
+        if (isMissing(coloring, i) !== missing) continue;
+        var xy = position(data.points[i]);
+        ctx.fillStyle = pointColor(coloring, i);
+        ctx.beginPath();
+        ctx.arc(xy[0], xy[1], radius, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    });
+    ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "#ffffff";
+    ctx.fillStyle = "#202124";
+    data.centroids.forEach(function(centroid, clusterIdx) {
+      var xy = position(centroid);
+      ctx.strokeText(clusterIdx, xy[0], xy[1]);
+      ctx.fillText(clusterIdx, xy[0], xy[1]);
+    });
+    drawLegend(coloring);
+  }
+
+  // Lists the cluster and the feature values of a node, in columns.
+  function fillTooltip(i) {
+    var rows = [["node", data.nodeIdxs[i]], ["cluster", data.cluster.values[i]]];
+    data.features.forEach(function(feature) {
+      rows.push([feature.name, pointValue(feature, i)]);
+    });
+    var numColumns = Math.ceil(rows.length / 20);
+    tooltip.style.gridTemplateRows =
+        "repeat(" + Math.ceil(rows.length / numColumns) + ", auto)";
+    tooltip.innerHTML = rows.map(function(row) {
+      return "<div><span>" + escapeHtml(row[0]) + "</span><span>" +
+          escapeHtml(row[1]) + "</span></div>";
+    }).join("");
+  }
+
+  var hovered = -1;
+  canvas.onmousemove = function(event) {
+    var box = canvas.getBoundingClientRect();
+    var x = event.clientX - box.left, y = event.clientY - box.top;
+    var closest = -1, closestDistance = 36;
+    for (var i = 0; i < data.points.length; i++) {
+      var xy = position(data.points[i]);
+      var distance = (xy[0] - x) * (xy[0] - x) + (xy[1] - y) * (xy[1] - y);
+      if (distance < closestDistance) {
+        closest = i;
+        closestDistance = distance;
+      }
+    }
+    if (closest !== hovered) {
+      hovered = closest;
+      if (closest >= 0) fillTooltip(closest);
+    }
+    if (closest < 0) {
+      tooltip.style.display = "none";
+      return;
+    }
+    tooltip.style.display = "grid";
+    // The tooltip stays inside of the report.
+    var left = x + 12;
+    if (left + tooltip.offsetWidth > canvas.parentNode.clientWidth) {
+      left = Math.max(x - 12 - tooltip.offsetWidth, 0);
+    }
+    tooltip.style.left = left + "px";
+    tooltip.style.top =
+        Math.max(Math.min(y + 12, size - tooltip.offsetHeight), 0) + "px";
+  };
+  canvas.onmouseleave = function() {
+    hovered = -1;
+    tooltip.style.display = "none";
+  };
+  select.onchange = draw;
+  draw();
+})();
+</script>
+
+</div>
+<div id="tabs-ID-tab-1" class="tab-content">
+<div class="dgf-controls"><label>Sort features
+<select class="dgf-clusters-order"><option value="alphabetical">alphabetical</option><option value="0">most separable for cluster 0</option><option value="1">most separable for cluster 1</option></select></label>
+<label><input type="checkbox" class="dgf-clusters-as-table"> Table</label></div>
+<table class="dgf-matrix"><thead><tr><th>Cluster</th><th>Nodes</th>
+<th>Percentage</th></tr></thead><tbody><tr><td><span class="dgf-swatch" style="background:#1f77b4"></span>0</td><td>3</td><td>75.0%</td></tr><tr><td><span class="dgf-swatch" style="background:#ff7f0e"></span>1</td><td>1</td><td>25.0%</td></tr></tbody></table>
+<div class="dgf-plots"><div class="dgf-plot" data-feature="0"><div class="dgf-plot-title">age (numerical)</div><svg width="340" height="72"><line x1="34.0" x2="34.0" y1="0" y2="54" stroke="#e8eaed"/><text x="34.0" y="68" text-anchor="start">11</text><line x1="184.0" x2="184.0" y1="0" y2="54" stroke="#e8eaed"/><text x="184.0" y="68" text-anchor="middle">35.5</text><line x1="334.0" x2="334.0" y1="0" y2="54" stroke="#e8eaed"/><text x="334.0" y="68" text-anchor="end">60</text><circle cx="5" cy="9.0" r="4" fill="#9aa0a6"/><text x="13" y="13.0">all</text><g><title>All nodes: 5% 11.5, 25% 17.5, 50% 25, 75% 37.5, 95% 55.5</title><line x1="37.1" x2="306.4" y1="9.0" y2="9.0" stroke="#5f6368"/><rect x="73.8" y="3.0" width="122.4" height="12" fill="#9aa0a6" stroke="#5f6368"/><line x1="119.7" x2="119.7" y1="3.0" y2="15.0" stroke="#202124" stroke-width="2"/></g><circle cx="5" cy="27.0" r="4" fill="#1f77b4"/><text x="13" y="31.0">0</text><g><title>Cluster 0: 5% 11, 25% 15, 50% 20, 75% 25, 95% 29</title><line x1="34.0" x2="144.2" y1="27.0" y2="27.0" stroke="#5f6368"/><rect x="58.5" y="21.0" width="61.2" height="12" fill="#1f77b4" stroke="#5f6368"/><line x1="89.1" x2="89.1" y1="21.0" y2="33.0" stroke="#202124" stroke-width="2"/></g><circle cx="5" cy="45.0" r="4" fill="#ff7f0e"/><text x="13" y="49.0">1</text><g><title>Cluster 1: 5% 60, 25% 60, 50% 60, 75% 60, 95% 60</title><line x1="334.0" x2="334.0" y1="45.0" y2="45.0" stroke="#5f6368"/><rect x="334.0" y="39.0" width="0.0" height="12" fill="#ff7f0e" stroke="#5f6368"/><line x1="334.0" x2="334.0" y1="39.0" y2="51.0" stroke="#202124" stroke-width="2"/></g></svg></div><div class="dgf-plot" data-feature="1"><div class="dgf-plot-title">label (categorical)</div><svg width="340" height="54"><circle cx="5" cy="9.0" r="4" fill="#9aa0a6"/><text x="13" y="13.0">all</text><rect x="34.0" y="3" width="225.0" height="12" fill="#3c4043" stroke="#ffffff" stroke-width="0.5"><title>All nodes, no: 75.0%</title></rect><rect x="259.0" y="3" width="75.0" height="12" fill="#d5d8dc" stroke="#ffffff" stroke-width="0.5"><title>All nodes, yes: 25.0%</title></rect><circle cx="5" cy="27.0" r="4" fill="#1f77b4"/><text x="13" y="31.0">0</text><rect x="34.0" y="21" width="300.0" height="12" fill="#3c4043" stroke="#ffffff" stroke-width="0.5"><title>Cluster 0, no: 100.0%</title></rect><rect x="334.0" y="21" width="0.0" height="12" fill="#d5d8dc" stroke="#ffffff" stroke-width="0.5"><title>Cluster 0, yes: 0.0%</title></rect><circle cx="5" cy="45.0" r="4" fill="#ff7f0e"/><text x="13" y="49.0">1</text><rect x="34.0" y="39" width="0.0" height="12" fill="#3c4043" stroke="#ffffff" stroke-width="0.5"><title>Cluster 1, no: 0.0%</title></rect><rect x="34.0" y="39" width="300.0" height="12" fill="#d5d8dc" stroke="#ffffff" stroke-width="0.5"><title>Cluster 1, yes: 100.0%</title></rect></svg><div><span class="dgf-item"><span class="dgf-swatch" style="background:#3c4043"></span>no</span><span class="dgf-item"><span class="dgf-swatch" style="background:#d5d8dc"></span>yes</span></div></div></div>
+<div class="dgf-clusters-table" style="display:none">
+<table class="dgf-matrix"><thead><tr><th>Feature</th><th>All nodes</th><th><span class="dgf-swatch" style="background:#1f77b4"></span>Cluster 0</th><th><span class="dgf-swatch" style="background:#ff7f0e"></span>Cluster 1</th></tr></thead><tbody data-feature="0"><tr><td>age (numerical)</td><td>17.5<span class="dgf-median">25</span>37.5</td><td>15<span class="dgf-median">20</span>25</td><td>60<span class="dgf-median">60</span>60</td></tr></tbody><tbody data-feature="1"><tr><td>label (categorical)</td><td>no: 75.0%, yes: 25.0%</td><td>no: 100.0%</td><td>yes: 100.0%</td></tr></tbody></table>
+</div>
+
+<script>
+(function() {
+  var orders = {"alphabetical":[0,1],"0":[0,1],"1":[0,1]};
+  var root = document.getElementById("dgf-embedding-analysis-ID");
+  var order = root.querySelector(".dgf-clusters-order");
+  var asTable = root.querySelector(".dgf-clusters-as-table");
+
+  function sort(container) {
+    orders[order.value].forEach(function(featureIdx) {
+      container.appendChild(
+          container.querySelector('[data-feature="' + featureIdx + '"]'));
+    });
+  }
+
+  order.onchange = function() {
+    sort(root.querySelector(".dgf-plots"));
+    sort(root.querySelector(".dgf-clusters-table table"));
+  };
+  asTable.onchange = function() {
+    root.querySelector(".dgf-plots").style.display =
+        asTable.checked ? "none" : "";
+    root.querySelector(".dgf-clusters-table").style.display =
+        asTable.checked ? "" : "none";
+  };
+})();
+</script>
+
+</div>
+<div id="tabs-ID-tab-2" class="tab-content"><table class="dgf-table"><tbody>
+<tr><td><b>Target nodeset</b></td><td>nodes</td></tr>
+<tr><td><b>Analyzed nodes</b></td><td>4</td></tr>
+<tr><td><b>Embedding dimension</b></td><td>3</td></tr>
+<tr><td><b>Clustering</b></td><td>k-means with 2 clusters</td></tr>
+<tr><td><b>Projection</b></td><td>UMAP of 3 random nodes</td></tr>
+<tr><td><b>Analyzed features</b></td><td>2</td></tr>
+<tr><td><b>Features not used by the model</b></td><td>label (categorical)</td></tr>
+<tr><td><b>Ignored features</b></td><td>#id (primary_id)</td></tr>
+<tr><td><b>Duration</b></td><td>1.50s</td></tr>
+</tbody></table></div>
+
+<script>
+function openTab_tabs-ID(evt, tabId) {
+  var i, tabcontent, tablinks;
+  var container = document.getElementById("tabs-ID");
+  tabcontent = container.getElementsByClassName("tab-content");
+  for (i = 0; i < tabcontent.length; i++) {
+    tabcontent[i].style.display = "none";
+  }
+  tablinks = container.getElementsByClassName("tab-btn");
+  for (i = 0; i < tablinks.length; i++) {
+    tablinks[i].className = tablinks[i].className.replace(" active", "");
+  }
+  document.getElementById(tabId).style.display = "block";
+  evt.currentTarget.className += " active";
+}
+</script>
+
+</div>
+</div>
