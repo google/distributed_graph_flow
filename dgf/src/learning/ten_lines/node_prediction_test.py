@@ -23,6 +23,7 @@ from unittest import mock
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
@@ -1278,6 +1279,27 @@ class NodePredictionRealLookingStandaloneTest(parameterized.TestCase):
         target_column="categorical_label",
         **my_args,  # pyrefly: ignore[bad-keyword-argument, potential-bad-keyword-argument]
     )
+
+  def test_graph_snapshots_are_not_supported(self):
+    graph, schema = _gen_graph_real_looking()
+    snapshots = graph_snapshots.GraphSnapshots(
+        timestamps=np.array([100, 200], dtype=np.int64),
+        snapshot_ids=["first", "second"],
+        schema=schema,
+        graphs=[graph, graph],
+    )
+    for train_graph, valid_graph in ((snapshots, None), (graph, snapshots)):
+      with self.assertRaisesRegex(
+          ValueError, "graph snapshots is not supported yet"
+      ):
+        node_prediction_lib.train_node_model(
+            graph=train_graph,
+            valid_graph=valid_graph,
+            schema=schema,
+            target_nodeset="client",
+            target_column="categorical_label",
+            **RAPID_TRAINING_KWARGS,
+        )
 
 
 # This test trains a model on a toy patter. While this is a toy pattern, this

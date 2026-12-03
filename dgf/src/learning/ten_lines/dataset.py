@@ -14,11 +14,14 @@
 
 """Utilities to convert user input data into batched graph samples."""
 
+import collections
 from collections.abc import Callable, Iterator, Sequence
+import concurrent.futures
 import dataclasses
 import enum
 import itertools
 from typing import TypeAlias
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
@@ -29,6 +32,14 @@ from dgf.src.transform import merge as merge_lib
 from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
 import numpy as np
+
+# Default number of snapshots of a GraphSnapshots the nodes of a batch come
+# from, if the batch has at least this number of nodes. The batch size is not
+# changed. The samples of a batch are independent: Each one is the neighborhood
+# of a node in its snapshot, and there are no edges between two snapshots.
+# Twice this number of snapshots can be in memory: The snapshots of the batch,
+# and the next ones, which are read in parallel ahead of their sampling.
+DEFAULT_NUM_SNAPSHOTS_PER_BATCH = 16
 
 # Generator of batched graph samples.
 BatchSampleGeneratorIteratorFn = Callable[
@@ -43,6 +54,7 @@ SingleSampleGeneratorIteratorFn = Callable[
 # The types of graphs supported.
 Graph: TypeAlias = (
     in_memory_graph.InMemoryGraph
+    | graph_snapshots.GraphSnapshots
     | str
     | Sequence[str]
     | SingleSampleGeneratorIteratorFn
@@ -56,6 +68,9 @@ class GraphFormat(enum.Enum):
     AUTO: Automatically infer the format from the input graph.
     IN_MEMORY_GRAPH: The input graph is an InMemoryGraph e.g. the result of
       dgf.io.read_graph.
+    GRAPH_SNAPSHOTS: The input is a GraphSnapshots e.g. the result of
+      dgf.io.read_graph_snapshots. Each snapshot is sampled as an independent
+      graph, a few snapshots in memory at a time.
     GRAPH_SAMPLE_GENERATOR: The input graph is a function that yields graph
       samples, e.g. the result of dgf.io.read_tfgnn_graphs.
     PATH_TF_SAMPLE_BAGZ: The input is a path to a bagz file (or sharded set of
@@ -66,6 +81,7 @@ class GraphFormat(enum.Enum):
 
   AUTO = "AUTO"
   IN_MEMORY_GRAPH = "IN_MEMORY_GRAPH"
+  GRAPH_SNAPSHOTS = "GRAPH_SNAPSHOTS"
   GRAPH_SAMPLE_GENERATOR = "GRAPH_SAMPLE_GENERATOR"
   PATH_TF_SAMPLE_BAGZ = "PATH_TF_SAMPLE_BAGZ"
   PATH_TF_SAMPLE_TF_RECORD = "PATH_TF_SAMPLE_TF_RECORD"
@@ -109,6 +125,8 @@ def resolve_graph_format(
     return resolve_graph_format(graph[0], format=format)
   if isinstance(graph, in_memory_graph.InMemoryGraph):
     return GraphFormat.IN_MEMORY_GRAPH
+  if isinstance(graph, graph_snapshots.GraphSnapshots):
+    return GraphFormat.GRAPH_SNAPSHOTS
   if callable(graph):
     return GraphFormat.GRAPH_SAMPLE_GENERATOR
   if isinstance(graph, str):
@@ -132,6 +150,32 @@ def resolve_graph_format(
   )
 
 
+@dataclasses.dataclass(frozen=True)
+class _SnapshotSampler:
+  """Samples the neighborhood of nodes of a snapshot of a GraphSnapshots.
+
+  Attributes:
+    sampler: Sampler of the graph of the snapshot.
+    num_seed_nodes: Number of nodes of the snapshot in the seed nodeset.
+    rng: Selects the seed nodes.
+  """
+
+  sampler: in_memory_sampler_lib.Sampler
+  num_seed_nodes: int
+  rng: np.random.Generator
+
+  def sample(self, num_samples: int) -> list[in_memory_graph.InMemoryGraph]:
+    """Samples the neighborhood of random seed nodes of the snapshot."""
+    return self.sampler.sample(
+        self.rng.choice(
+            self.num_seed_nodes,
+            num_samples,
+            # A snapshot can have fewer seed nodes than samples.
+            replace=self.num_seed_nodes < num_samples,
+        )
+    )
+
+
 @dataclasses.dataclass
 class SampleGeneratorFromAnything:
   """Converts a user input graph into a generator of batched graph samples.
@@ -147,6 +191,10 @@ class SampleGeneratorFromAnything:
     - AUTO: Automatically infer the format from the input graph.
     - IN_MEMORY_GRAPH: The input graph is an InMemoryGraph e.g. the result of
       dgf.io.read_graph.
+    - GRAPH_SNAPSHOTS: The input is a GraphSnapshots e.g. the result of
+      dgf.io.read_graph_snapshots. Each snapshot is sampled as an independent
+      graph, and a batch mixes the nodes of several snapshots. A few snapshots
+      are read in parallel and are in memory at the same time.
     - PATH_TF_SAMPLE_BAGZ: The input is a path to a bagz file (or sharded set of
       files) containing graph samples in the tfgnn format.
     - PATH_TF_SAMPLE_TF_RECORD: The input is a path to a tfrecord file (or
@@ -185,6 +233,10 @@ class SampleGeneratorFromAnything:
     sampler_returns_node_idxs_only: If `True`, the sampler returns only node
       indices without feature values. If `False` (default), the sampler returns
       feature values.
+    num_snapshots_per_batch: For GRAPH_SNAPSHOTS, the number of snapshots whose
+      nodes are mixed in each batch (capped at batch_size). Up to twice this
+      number of snapshots can be in memory at a time: the snapshots of the
+      batch and the next ones read in parallel ahead of sampling.
   """
 
   graph: Graph
@@ -209,6 +261,7 @@ class SampleGeneratorFromAnything:
       default_factory=dict
   )
   sampler_returns_node_idxs_only: bool = False
+  num_snapshots_per_batch: int = DEFAULT_NUM_SNAPSHOTS_PER_BATCH
 
   num_seed_nodes: int | None = dataclasses.field(init=False)
   num_skipped_samples: int = dataclasses.field(init=False, default=0)
@@ -389,6 +442,137 @@ class SampleGeneratorFromAnything:
 
     return batch_generator, single_generator
 
+  def _generator_from_graph_snapshots(
+      self,
+  ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
+    """Creates a SampleGenerator from a GraphSnapshots.
+
+    A batch mixes the nodes of num_snapshots_per_batch snapshots, or of one
+    snapshot for each of its nodes if the batch is smaller. After each batch,
+    the oldest of these snapshots is replaced by the next snapshot, so that a
+    snapshot is sampled in this number of consecutive batches. The next
+    snapshots are read in parallel, ahead of their sampling.
+
+    Returns:
+      The generators of batched and of individual graph samples.
+    """
+    snapshots = self.graph
+    if not isinstance(snapshots, graph_snapshots.GraphSnapshots):
+      raise TypeError(
+          "GraphFormat.GRAPH_SNAPSHOTS requires a GraphSnapshots, got"
+          f" {type(snapshots).__name__}."
+      )
+    if self.seed_node_idxs is not None:
+      raise ValueError(
+          "seed_node_idxs is not supported with graph snapshots: The nodes of"
+          " two snapshots do not have the same indices."
+      )
+    if not snapshots:
+      raise ValueError("There are no graph snapshots to sample from.")
+    if self.num_snapshots_per_batch < 1:
+      raise ValueError(
+          "num_snapshots_per_batch must be positive, got"
+          f" {self.num_snapshots_per_batch}."
+      )
+    target_nodeset = self._target_nodeset
+    assert target_nodeset is not None
+
+    def num_snapshots_per_batch() -> int:
+      # Each snapshot of a batch is sampled.
+      return min(self.num_snapshots_per_batch, self.batch_size)
+
+    def read_snapshot(snapshot_idx: int) -> _SnapshotSampler:
+      graph = snapshots.graphs[snapshot_idx]
+      return _SnapshotSampler(
+          sampler=in_memory_sampler_lib.create_sampler(
+              graph=graph,
+              plan=self.sampling_config,
+              schema=self.schema,
+              batch_size=self.batch_size,
+              # The sampler of each of the snapshots in memory would have its
+              # own threads, to sample a few nodes in a batch.
+              num_threads=0,
+          ),
+          num_seed_nodes=graph.node_sets[target_nodeset].num_nodes,
+          # Without shuffling, each iteration samples the same seed nodes.
+          rng=np.random.default_rng(None if self.shuffle else snapshot_idx),
+      )
+
+    def snapshot_samplers() -> Iterator[_SnapshotSampler]:
+      """Yields the sampler of each snapshot, read ahead of time."""
+      snapshot_idxs = np.arange(len(snapshots))
+      if self.shuffle:
+        np.random.shuffle(snapshot_idxs)
+      num_pending_snapshots = num_snapshots_per_batch()
+      executor = concurrent.futures.ThreadPoolExecutor(
+          max_workers=num_pending_snapshots
+      )
+      # The snapshots being read and the ones waiting to be sampled.
+      pending: collections.deque[
+          concurrent.futures.Future[_SnapshotSampler]
+      ] = collections.deque()
+      try:
+        for snapshot_idx in snapshot_idxs:
+          if len(pending) == num_pending_snapshots:
+            yield pending.popleft().result()
+          pending.append(executor.submit(read_snapshot, int(snapshot_idx)))
+        while pending:
+          yield pending.popleft().result()
+      finally:
+        # The iteration can stop before the last snapshot.
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    def snapshots_of_batches() -> Iterator[Sequence[_SnapshotSampler]]:
+      """Yields the snapshots whose nodes are mixed in each batch."""
+      num_batch_snapshots = num_snapshots_per_batch()
+      batch_snapshots: collections.deque[_SnapshotSampler] = collections.deque(
+          maxlen=num_batch_snapshots
+      )
+      for snapshot_sampler in snapshot_samplers():
+        if not snapshot_sampler.num_seed_nodes:
+          continue
+        batch_snapshots.append(snapshot_sampler)
+        if len(batch_snapshots) == num_batch_snapshots:
+          yield batch_snapshots
+      if 0 < len(batch_snapshots) < num_batch_snapshots:
+        # There are fewer snapshots than in a batch: They make a single batch.
+        yield batch_snapshots
+
+    def sample_batch(
+        batch_snapshots: Sequence[_SnapshotSampler],
+    ) -> list[in_memory_graph.InMemoryGraph]:
+      """Samples a batch split evenly between the snapshots."""
+      num_samples, num_extra_samples = divmod(
+          self.batch_size, len(batch_snapshots)
+      )
+      samples = []
+      for index, snapshot_sampler in enumerate(batch_snapshots):
+        samples.extend(
+            snapshot_sampler.sample(
+                num_samples + 1 if index < num_extra_samples else num_samples
+            )
+        )
+      return samples
+
+    def batch_generator():
+      graph_merger = None
+      for batch_snapshots in snapshots_of_batches():
+        if graph_merger is None:
+          # Note: The padding can change after the creation of the generator.
+          graph_merger = merge_lib.GraphMerger(
+              schema=batch_snapshots[0].sampler.output_schema(),
+              padding=self.padding,
+          )
+        yield from self._merge_batch(
+            graph_merger, sample_batch(batch_snapshots)
+        )
+
+    def single_generator():
+      for batch_snapshots in snapshots_of_batches():
+        yield from sample_batch(batch_snapshots)
+
+    return batch_generator, single_generator
+
   def _merge_batch(
       self,
       graph_merger: merge_lib.GraphMerger,
@@ -450,6 +634,9 @@ class SampleGeneratorFromAnything:
 
     if self.format == GraphFormat.IN_MEMORY_GRAPH:
       return self._generator_from_in_memory_graph()
+
+    elif self.format == GraphFormat.GRAPH_SNAPSHOTS:
+      return self._generator_from_graph_snapshots()
 
     elif self.format == GraphFormat.GRAPH_SAMPLE_GENERATOR:
       if not callable(self.graph):

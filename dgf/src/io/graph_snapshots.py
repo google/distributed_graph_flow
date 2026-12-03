@@ -14,12 +14,15 @@
 
 """IO functions to read and write a DGF Graph Snapshots dataset."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Sequence
 import concurrent.futures
 import dataclasses
 import os
 from typing import TypeVar, overload
 
+from dgf.src.analyse import schema as analyse_schema
 from dgf.src.data import gf_metadata as gf_metadata_lib
 from dgf.src.data import graph_snapshots as graph_snapshots_lib
 from dgf.src.data import graph_snapshots_metadata as snapshots_metadata_lib
@@ -30,6 +33,7 @@ from dgf.src.io import graph_in_memory
 from dgf.src.io import graph_snapshots_metadata as io_snapshots_metadata
 from dgf.src.io import schema as io_schema
 from dgf.src.transform import combine_graph_snapshots as combine_lib
+from dgf.src.transform import schema as transform_schema
 from dgf.src.util import filesystem
 from dgf.src.util import log
 from dgf.src.validate import graph_snapshots as snapshots_validate_lib
@@ -133,7 +137,7 @@ class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
   """The graphs of the snapshots of a dataset, read from disk when accessed.
 
   A graph is read each time it is accessed and it is not kept: Only the graphs
-  held by the caller are in memory.
+  held by the caller are in memory. A slice of the graphs does not read them.
   """
 
   def __init__(
@@ -154,17 +158,14 @@ class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
     ...
 
   @overload
-  def __getitem__(
-      self, index: slice
-  ) -> list[in_memory_graph_lib.InMemoryGraph]:
+  def __getitem__(self, index: slice) -> _SnapshotGraphsOnDisk:
     ...
 
   def __getitem__(self, index):
     if isinstance(index, slice):
-      return [
-          _read_snapshot_graph(self._dataset_path, snapshot_id, self._schema)
-          for snapshot_id in self._snapshot_ids[index]
-      ]
+      return _SnapshotGraphsOnDisk(
+          self._dataset_path, self._snapshot_ids[index], self._schema
+      )
     return _read_snapshot_graph(
         self._dataset_path, self._snapshot_ids[index], self._schema
     )
@@ -176,6 +177,7 @@ def read_graph_snapshots(
     num_workers: int = _DEFAULT_NUM_WORKERS,
     lazy: bool = False,
     validate: bool = False,
+    schema_filter: schema_lib.GraphSchemaFilter | None = None,
 ) -> graph_snapshots_lib.GraphSnapshots:
   """Reads a DGF Graph Snapshots dataset from disk.
 
@@ -205,6 +207,15 @@ def read_graph_snapshots(
   )
   for timestamp, graph in zip(snapshots.timestamps, snapshots.graphs):
     ...
+
+  # Only reads the features that are used, which is faster.
+  snapshots = dgf.io.read_graph_snapshots(
+      "/path/to/snapshot_dataset",
+      lazy=True,
+      schema_filter=dgf.data.GraphSchemaFilter(
+          feature_fn=lambda name, feature_schema: name != "description"
+      ),
+  )
   ```
 
   Args:
@@ -216,6 +227,10 @@ def read_graph_snapshots(
       time it is accessed.
     validate: If True, validates the dataset layout before returning. Set to
       False for a faster loading.
+    schema_filter: Optional filter of the schema of the dataset. Only the
+      matching nodesets, edgesets and features are read, and they are the
+      schema of the returned snapshots. The primary ID feature of each nodeset
+      should be kept.
 
   Returns:
     The graph snapshots, sorted by increasing timestamp.
@@ -226,6 +241,11 @@ def read_graph_snapshots(
   if verbose:
     log.info("Reading global schema from %s", schema_path)
   schema = io_schema.read_schema(schema_path)
+  if schema_filter is not None:
+    schema = transform_schema.filter_schema(schema, schema_filter)
+  # Reading a graph fixes its schema in place: The schema is fixed before it is
+  # shared by the snapshots, whose graphs can be read in parallel.
+  analyse_schema.fix_schema(schema)
 
   if validate:
     if verbose:

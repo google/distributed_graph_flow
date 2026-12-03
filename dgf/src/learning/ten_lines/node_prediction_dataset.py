@@ -24,6 +24,7 @@ import itertools
 from typing import Literal
 from dgf.src.analyse import in_process_feature_statistics as in_process_feature_statistics_lib
 from dgf.src.analyse import padding as padding_lib
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import padding as padding_data_lib
@@ -151,6 +152,8 @@ class GNNDatasetPreparator:
     target_column: Optional name of the target feature column on the seed
       nodeset. When specified, feature statistics for this column are computed
       over seed nodes only rather than all sampled neighbor nodes.
+    num_snapshots_per_batch: For graph snapshots, the number of snapshots whose
+      nodes are mixed in each batch (capped at batch_size).
   """
 
   # Required arguments
@@ -182,6 +185,7 @@ class GNNDatasetPreparator:
   cache_normalized_features_device: Literal["host", "device"] = "device"
   padding_margin: float = 0.1
   target_column: str | None = None
+  num_snapshots_per_batch: int = dataset.DEFAULT_NUM_SNAPSHOTS_PER_BATCH
 
   # The is_prepared data computed by the `prepare()` method.
   live: LiveData | None = dataclasses.field(init=False, default=None)
@@ -243,6 +247,7 @@ class GNNDatasetPreparator:
         temporal=self.temporal_sampling,
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
+        num_snapshots_per_batch=self.num_snapshots_per_batch,
     )
 
     # If the normalizer requires seed_timestamps or the schema has timeseries
@@ -319,6 +324,7 @@ class GNNDatasetPreparator:
         temporal=self.temporal_sampling,
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
+        num_snapshots_per_batch=self.num_snapshots_per_batch,
     )
 
     target_nodeset = sample_generator.sampling_config.root.nodeset  # pyrefly: ignore[missing-attribute]
@@ -742,6 +748,28 @@ def compute_train_and_valid_node_idxs(
   return train_seed_node_idxs, valid_seed_node_idxs
 
 
+def _split_train_valid_snapshots(
+    snapshots: graph_snapshots.GraphSnapshots, validation_ratio: float
+) -> tuple[
+    graph_snapshots.GraphSnapshots, graph_snapshots.GraphSnapshots
+]:
+  """Splits snapshots into the oldest ones, for training, and the other ones."""
+  train_snapshot_idxs, valid_snapshot_idxs = util.split_train_valid_temporal(
+      snapshots.timestamps, validation_ratio, verbose=False
+  )
+  log.info(
+      "Splitting the graph snapshots chronologically: the %d oldest snapshots"
+      " are used for training and the %d most recent ones for validation.",
+      len(train_snapshot_idxs),
+      len(valid_snapshot_idxs),
+  )
+  # The snapshots are sorted by increasing timestamp.
+  return (
+      snapshots[: len(train_snapshot_idxs)],
+      snapshots[len(train_snapshot_idxs) :],
+  )
+
+
 def prepare_datasets(
     graph: common.Graph,
     valid_graph: common.Graph,
@@ -769,8 +797,16 @@ def prepare_datasets(
     auto_normalize_config: normalize_lib.AutoNormalizeConfig | None = None,
     keep_raw_features: set[tuple[str, str]] | None = None,
     target_column: str | None = None,
+    num_snapshots_per_batch: int = dataset.DEFAULT_NUM_SNAPSHOTS_PER_BATCH,
 ) -> tuple[GNNDatasetPreparator, GNNDatasetPreparator | None]:
   """Prepares the training dataset by sampling, normalizing, and padding."""
+  if (
+      isinstance(graph, graph_snapshots.GraphSnapshots)
+      and valid_graph is None
+      and validation_ratio > 0
+  ):
+    graph, valid_graph = _split_train_valid_snapshots(graph, validation_ratio)
+
   if not cache_valid_dataset or num_valid_steps is None:
     max_num_valid_examples = None
   else:
@@ -841,6 +877,7 @@ def prepare_datasets(
       "cache_normalized_features_device": cache_normalized_features_device,
       "padding_margin": padding_margin,
       "target_column": target_column,
+      "num_snapshots_per_batch": num_snapshots_per_batch,
   }
 
   train_dataset = GNNDatasetPreparator(

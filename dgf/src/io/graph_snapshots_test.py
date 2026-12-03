@@ -15,6 +15,7 @@
 """Unit tests for graph_snapshots."""
 
 from collections.abc import Sequence
+import copy
 import dataclasses
 import os
 from unittest import mock
@@ -311,6 +312,60 @@ class GraphSnapshotsTest(absltest.TestCase):
           graphs=[g1, g1],
       )
 
+  def test_slicing_snapshots(self):
+    graphs = [
+        _create_graph([b"1"], [float(index)], timestamp=100 * index)
+        for index in range(1, 5)
+    ]
+    snapshots = data_graph_snapshots.GraphSnapshots(
+        timestamps=np.array([100, 200, 300, 400], dtype=np.int64),
+        snapshot_ids=["s1", "s2", "s3", "s4"],
+        schema=_create_schema(),
+        graphs=graphs,
+    )
+
+    sliced_snapshots = snapshots[1:][:-1]
+
+    self.assertLen(sliced_snapshots, 2)
+    test_util.assert_are_equal(
+        self, sliced_snapshots.timestamps, np.array([200, 300], dtype=np.int64)
+    )
+    self.assertEqual(list(sliced_snapshots.snapshot_ids), ["s2", "s3"])
+    test_util.assert_are_equal(self, sliced_snapshots.schema, snapshots.schema)
+    self.assertLen(sliced_snapshots.graphs, 2)
+    self.assertIs(sliced_snapshots.graphs[0], graphs[1])
+    self.assertIs(sliced_snapshots.graphs[1], graphs[2])
+    self.assertEmpty(snapshots[:0])
+
+  def test_slicing_lazy_snapshots_does_not_read_the_graphs(self):
+    dataset_dir = self.create_tempdir().full_path
+    self._create_sample_dataset(dataset_dir)
+    expected = graph_snapshots.read_graph_snapshots(dataset_dir)
+    snapshots = graph_snapshots.read_graph_snapshots(dataset_dir, lazy=True)
+
+    with mock.patch.object(
+        graph_in_memory, "read_graph", wraps=graph_in_memory.read_graph
+    ) as read_graph:
+      sliced_snapshots = snapshots[1:][:1]
+      self.assertLen(sliced_snapshots, 1)
+      self.assertLen(sliced_snapshots.graphs, 1)
+      self.assertLen(snapshots.graphs[1:], 2)
+      self.assertEqual(read_graph.call_count, 0)
+
+      # The graph is read when it is accessed.
+      test_util.assert_are_equal(
+          self, sliced_snapshots.graphs[0], expected.graphs[1]
+      )
+      self.assertEqual(read_graph.call_count, 1)
+
+  def test_indexing_snapshots_without_a_slice_raises(self):
+    snapshots = _create_two_snapshots([
+        _create_graph([b"1"], [1.0], timestamp=100),
+        _create_graph([b"1"], [2.0], timestamp=200),
+    ])
+    with self.assertRaisesRegex(TypeError, "only be indexed with a slice"):
+      _ = snapshots[0]  # pyrefly: ignore[bad-index]
+
   def test_read_graph_snapshots_lazy_reads_the_graphs_when_accessed(self):
     dataset_dir = self.create_tempdir().full_path
     self._create_sample_dataset(dataset_dir)
@@ -339,7 +394,45 @@ class GraphSnapshotsTest(absltest.TestCase):
 
     for graph, expected_graph in zip(snapshots.graphs, expected.graphs):
       test_util.assert_are_equal(self, graph, expected_graph)
-    self.assertLen(snapshots.graphs[1:], 2)
+
+  def test_read_graph_snapshots_with_schema_filter_reads_matching_features(
+      self,
+  ):
+    dataset_dir = self.create_tempdir().full_path
+    self._create_sample_dataset(dataset_dir)
+    schema_filter = schema_lib.GraphSchemaFilter(
+        feature_fn=lambda name, feature_schema: name != "f1"
+    )
+
+    for lazy in (False, True):
+      snapshots = graph_snapshots.read_graph_snapshots(
+          dataset_dir, lazy=lazy, schema_filter=schema_filter
+      )
+      self.assertEqual(list(snapshots.schema.node_sets["n1"].features), ["#id"])
+      self.assertLen(snapshots, 3)
+      for graph in snapshots.graphs:
+        self.assertEqual(list(graph.node_sets["n1"].features), ["#id"])
+
+  def test_read_graph_snapshots_fixes_the_schema_before_reading_graphs(self):
+    dataset_dir = self.create_tempdir().full_path
+    schema = self._create_sample_dataset(dataset_dir)
+    # Reading a graph with a schema without primary ID sets it in the schema.
+    schema.node_sets["n1"].features["#id"].semantic = (
+        schema_lib.FeatureSemantic.UNKNOWN
+    )
+    io_schema.write_schema(
+        schema, os.path.join(dataset_dir, graph_constants.FILENAME_SCHEMA)
+    )
+
+    snapshots = graph_snapshots.read_graph_snapshots(dataset_dir, lazy=True)
+
+    self.assertEqual(
+        snapshots.schema.node_sets["n1"].features["#id"].semantic,
+        schema_lib.FeatureSemantic.PRIMARY_ID,
+    )
+    schema_before_reading = copy.deepcopy(snapshots.schema)
+    self.assertLen(snapshots.graphs[0].node_sets["n1"].features, 2)
+    test_util.assert_are_equal(self, snapshots.schema, schema_before_reading)
 
   def test_lazy_snapshots_combine_into_the_same_temporal_graph(self):
     dataset_dir = self.create_tempdir().full_path

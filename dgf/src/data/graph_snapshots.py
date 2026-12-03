@@ -19,6 +19,8 @@ capturing the state of the same graph at a different point in time. This
 dataclass holds those graphs together with the metadata that orders them.
 """
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 import dataclasses
 
@@ -74,3 +76,36 @@ class GraphSnapshots:
   def __len__(self) -> int:
     """Returns the number of snapshots."""
     return len(self.graphs)
+
+  def __getitem__(self, index: slice) -> GraphSnapshots:
+    """Returns the snapshots of a slice.
+
+    The graphs are sliced like the timestamps. No graph is read when the graphs
+    are in a list, or are read lazily from disk (e.g. with
+    dgf.io.read_graph_snapshots(path, lazy=True)).
+
+    Usage example:
+
+    ```python
+    snapshots = dgf.io.read_graph_snapshots(path, lazy=True)
+    # All the snapshots but the 10 most recent ones. No graph is read.
+    past_snapshots = snapshots[:-10]
+    ```
+
+    Args:
+      index: The slice of the snapshots to return.
+
+    Returns:
+      The snapshots of the slice.
+    """
+    if not isinstance(index, slice):
+      raise TypeError(
+          "GraphSnapshots can only be indexed with a slice, e.g."
+          f" snapshots[:-10]. Got {index!r}."
+      )
+    return GraphSnapshots(
+        timestamps=self.timestamps[index],
+        snapshot_ids=self.snapshot_ids[index],
+        schema=self.schema,
+        graphs=self.graphs[index],
+    )

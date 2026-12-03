@@ -18,6 +18,7 @@ import os
 import unittest.mock
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import jax as jax_io_lib
@@ -735,6 +736,47 @@ class RepeatToBatchSizeTest(absltest.TestCase):
     seeds = np.arange(10)
     self.assertIs(node_prediction_dataset.repeat_to_batch_size(seeds, 5), seeds)
     self.assertIsNone(node_prediction_dataset.repeat_to_batch_size(None, 5))
+
+
+class SplitTrainValidSnapshotsTest(absltest.TestCase):
+
+  def _snapshots(
+      self, num_snapshots: int
+  ) -> graph_snapshots.GraphSnapshots:
+    return graph_snapshots.GraphSnapshots(
+        timestamps=100 * np.arange(num_snapshots, dtype=np.int64),
+        snapshot_ids=[str(index) for index in range(num_snapshots)],
+        schema=gen_test_graph.generate_schema(),
+        graphs=[gen_test_graph.generate_in_memory_graph()] * num_snapshots,
+    )
+
+  def test_most_recent_snapshots_are_used_for_validation(self):
+    train_snapshots, valid_snapshots = (
+        node_prediction_dataset._split_train_valid_snapshots(
+            self._snapshots(10), validation_ratio=0.2
+        )
+    )
+    np.testing.assert_array_equal(
+        train_snapshots.timestamps, 100 * np.arange(8)
+    )
+    np.testing.assert_array_equal(valid_snapshots.timestamps, [800, 900])
+    self.assertLen(train_snapshots.graphs, 8)
+    self.assertLen(valid_snapshots.graphs, 2)
+
+  def test_at_least_one_snapshot_is_used_for_validation(self):
+    train_snapshots, valid_snapshots = (
+        node_prediction_dataset._split_train_valid_snapshots(
+            self._snapshots(3), validation_ratio=0.1
+        )
+    )
+    self.assertLen(train_snapshots, 2)
+    self.assertLen(valid_snapshots, 1)
+
+  def test_single_snapshot_raises(self):
+    with self.assertRaisesRegex(ValueError, "Cannot split 1 values"):
+      node_prediction_dataset._split_train_valid_snapshots(
+          self._snapshots(1), validation_ratio=0.1
+      )
 
 
 if __name__ == "__main__":

@@ -23,11 +23,13 @@ import unittest.mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.generate import graphs as synthetic_lib
+from dgf.src.io import graph_snapshots as graph_snapshots_io
 from dgf.src.io import tf as tf_io
 from dgf.src.io import tf_graph_sample as tf_graph_sample_lib
 from dgf.src.learning.jax import common as jax_common
@@ -2162,6 +2164,104 @@ class NodeEmbeddingGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
     )
     embeddings = model.predict(self.graph, [0, 1, 2], verbose=0)
     self.assertEqual(embeddings.shape, (3, 8))
+
+
+class NodeEmbeddingGraphSnapshotsTest(absltest.TestCase):
+  """Trains on the snapshots of a graph."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    graphs = []
+    for index in range(5):
+      graph, cls.schema = gen_test_graph.gen_toy_classification_dataset(
+          num_n1_nodes=60, num_n2_nodes=40, random_seed=index
+      )
+      graphs.append(graph)
+    cls.snapshots = graph_snapshots.GraphSnapshots(
+        timestamps=100 * np.arange(5, dtype=np.int64),
+        snapshot_ids=[f"snapshot_{index}" for index in range(5)],
+        schema=cls.schema,
+        graphs=graphs,
+    )
+
+  def test_train_on_lazy_snapshots_and_predict(self):
+    path = self.create_tempdir().full_path
+    graph_snapshots_io.write_graph_snapshots(self.snapshots, path)
+    snapshots = graph_snapshots_io.read_graph_snapshots(path, lazy=True)
+    training_kwargs: dict[str, Any] = {
+        **RAPID_TRAINING_KWARGS,
+        "evaluate_final_model": True,
+    }
+
+    with unittest.mock.patch.object(
+        node_prediction_dataset,
+        "_split_train_valid_snapshots",
+        wraps=node_prediction_dataset._split_train_valid_snapshots,
+    ) as split_train_valid_snapshots:
+      model = node_embedding_train.train_node_embedding_model(
+          graph=snapshots,
+          schema=snapshots.schema,
+          target_nodeset="N1",
+          exclude_features=["label"],
+          validation_ratio=0.4,
+          **training_kwargs,
+      )
+
+    split_train_valid_snapshots.assert_called_once()
+    self.assertIs(split_train_valid_snapshots.call_args.args[0], snapshots)
+    self.assertEqual(split_train_valid_snapshots.call_args.args[1], 0.4)
+    # The snapshots are sampled with the sampling plan of the model.
+    self.assertIsNotNone(model.data().sampling_plan)
+    self.assertIsNone(model.data().training_stats.num_train_seed_nodes)
+    self.assertIsNotNone(model.data().final_evaluation)
+    self.assertFalse(
+        any(
+            "`sampling_plan`" in message.text
+            for message in model.metadata.captured_logs or []
+        )
+    )
+
+    embeddings = model.predict(self.snapshots.graphs[-1], verbose=0)
+    self.assertEqual(embeddings.shape, (60, 8))
+    self.assertTrue(np.all(np.isfinite(embeddings)))
+
+  def test_dae_mode_with_validation_snapshots(self):
+    model = node_embedding_train.train_node_embedding_model(
+        graph=self.snapshots[:3],
+        valid_graph=self.snapshots[3:],
+        schema=self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        mode="DAE",
+        **RAPID_TRAINING_KWARGS,
+    )
+    self.assertEqual(
+        model.data().hparams.mode.MODE, common_lib.NodeEmbeddingMode.DAE
+    )
+    embeddings = model.predict(self.snapshots.graphs[0], [0, 1, 2], verbose=0)
+    self.assertEqual(embeddings.shape, (3, 8))
+
+  def test_seed_nodes_raise(self):
+    with self.assertRaisesRegex(ValueError, "'train_seed_nodes'"):
+      node_embedding_train.train_node_embedding_model(
+          graph=self.snapshots,
+          schema=self.schema,
+          target_nodeset="N1",
+          exclude_features=["label"],
+          train_seed_nodes=[0, 1, 2, 3],
+          **RAPID_TRAINING_KWARGS,
+      )
+
+  def test_single_snapshot_without_validation_snapshots_raises(self):
+    with self.assertRaisesRegex(ValueError, "Cannot split 1 values"):
+      node_embedding_train.train_node_embedding_model(
+          graph=self.snapshots[:1],
+          schema=self.schema,
+          target_nodeset="N1",
+          exclude_features=["label"],
+          **RAPID_TRAINING_KWARGS,
+      )
 
 
 class NodeEmbeddingTemporalAndTimeseriesTest(parameterized.TestCase):

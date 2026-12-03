@@ -24,6 +24,7 @@ import textwrap
 import time
 from typing import Literal
 from dgf.src.analyse import print_schema as print_schema_lib
+from dgf.src.data import graph_snapshots
 from dgf.src.data import in_memory_graph
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
@@ -391,6 +392,19 @@ def train_node_model(
             " than one nodeset. Found nodesets:"
             f" {list(schema.node_sets.keys())}"
         )
+
+    graph_is_snapshots = (
+        dataset.resolve_graph_format(graph, graph_format)
+        == dataset.GraphFormat.GRAPH_SNAPSHOTS
+    )
+    if graph_is_snapshots or isinstance(
+        valid_graph, graph_snapshots.GraphSnapshots
+    ):
+      raise ValueError(
+          "Training a node prediction model on graph snapshots is not"
+          " supported yet. Graph snapshots are only supported by"
+          " train_node_embedding_model."
+      )
 
     # The user provides already sampled graph samples instead of a full graph.
     graph_is_pre_sampled = (
