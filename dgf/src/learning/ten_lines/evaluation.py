@@ -142,9 +142,10 @@ def compute_ranking_metrics(
   hit_at_1 = hit_at_k(1)
   hit_at_5 = hit_at_k(5)
 
+  float_dtype = xp.result_type(pos_scores, xp.float32)
   auc_matrix = (pos_scores[:, None] > neg_scores_reshaped).astype(
-      xp.float32
-  ) + 0.5 * (pos_scores[:, None] == neg_scores_reshaped).astype(xp.float32)
+      float_dtype
+  ) + 0.5 * (pos_scores[:, None] == neg_scores_reshaped).astype(float_dtype)
   # Per-positive-edge AUC, reduced over the positive edges.
   auc = reduce_fn(xp.mean(auc_matrix, axis=-1))
 

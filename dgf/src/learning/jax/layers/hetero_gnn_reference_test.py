@@ -306,6 +306,50 @@ class HeteroGNNReferenceTest(parameterized.TestCase):
     expected = dense(update_params(params), np.concatenate([h2, combined], 1))
     self.assert_close(out.node_sets["n2"].features["embedding"], expected)
 
+  @parameterized.parameters(False, True)
+  def test_mean_std_count_aggregation(self, consumes_target: bool):
+    config = Config(
+        plan=[("e1", False)],
+        dims=DIMS,
+        message_aggregation=hetero_gnn.MessageAggregation.MEAN_STD_COUNT,
+        message_consumes_target=consumes_target,
+        residual=False,
+        message=(
+            standard.GenericBlockConfig("LAL", dims=DIMS)
+            if consumes_target
+            else standard.identity()
+        ),
+        update=standard.GenericBlockConfig("L", dims=DIMS),
+        post=standard.identity(),
+    )
+    graph, params, out = self.apply(config)
+    h1, h2 = embedding(graph, "n1"), embedding(graph, "n2")
+    src, dst = edges(graph, "e1")
+
+    if consumes_target:
+      hidden = (
+          dense(params["msg_e1_fwd_src"], h1)[src]
+          + dense(params["msg_e1_fwd_dst"], h2)[dst]
+      )
+      hidden = hidden / (1.0 + np.exp(-hidden))
+      edge_messages = dense(params["msg_e1_fwd_out"], hidden)
+    else:
+      edge_messages = h1[src]
+
+    mean = np.zeros((NUM_N2_NODES, DIMS))
+    variance = np.zeros((NUM_N2_NODES, DIMS))
+    count = np.zeros((NUM_N2_NODES, 1))
+    for node in range(NUM_N2_NODES):
+      incoming = edge_messages[dst == node]
+      count[node] = incoming.shape[0]
+      if incoming.shape[0] > 0:
+        mean[node] = incoming.mean(axis=0)
+        variance[node] = incoming.var(axis=0)
+    std = np.sqrt(variance + 1e-6)
+    pooled = np.concatenate([mean, std, np.log1p(count)], axis=-1)
+    expected = dense(update_params(params), np.concatenate([h2, pooled], 1))
+    self.assert_close(out.node_sets["n2"].features["embedding"], expected)
+
 
 if __name__ == "__main__":
   absltest.main()

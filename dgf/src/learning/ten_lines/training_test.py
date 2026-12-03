@@ -122,6 +122,32 @@ class LearningRateScheduleTest(absltest.TestCase):
     np.testing.assert_allclose(schedule(500), 0.05, rtol=1e-5)
     np.testing.assert_allclose(schedule(1000), 0.0, atol=1e-7)
 
+  def test_single_step_training_clamps_warmup(self):
+    schedule = training_lib.learning_rate_schedule(0.1, num_train_steps=1)
+    np.testing.assert_allclose(schedule(0), 0.1, rtol=1e-5)
+    schedule_explicit = training_lib.learning_rate_schedule(
+        0.1, num_train_steps=1, warmup_steps=5
+    )
+    np.testing.assert_allclose(schedule_explicit(0), 0.1, rtol=1e-5)
+    schedule_negative = training_lib.learning_rate_schedule(
+        0.1, num_train_steps=10, warmup_steps=-5
+    )
+    np.testing.assert_allclose(schedule_negative(0), 0.1, rtol=1e-5)
+
+  def test_clamp_and_resolve_warmup_steps(self):
+    self.assertIsNone(training_lib.clamp_warmup_steps(None, 100))
+    self.assertEqual(training_lib.clamp_warmup_steps(50, None), 50)
+    self.assertEqual(training_lib.clamp_warmup_steps(-5, None), 0)
+    self.assertEqual(training_lib.clamp_warmup_steps(50, 100), 50)
+    self.assertEqual(training_lib.clamp_warmup_steps(50, 1), 0)
+    self.assertEqual(training_lib.clamp_warmup_steps(-5, 10), 0)
+
+    self.assertIsNone(training_lib.resolve_warmup_steps(None, None, 100))
+    self.assertEqual(training_lib.resolve_warmup_steps(None, 1000, 200), 100)
+    self.assertEqual(training_lib.resolve_warmup_steps(None, 1000, 50), 50)
+    self.assertEqual(training_lib.resolve_warmup_steps(None, 1, 50), 0)
+    self.assertEqual(training_lib.resolve_warmup_steps(300, 100, 50), 99)
+
 
 class BuildOptimizerTest(parameterized.TestCase):
 
