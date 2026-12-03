@@ -48,7 +48,6 @@ from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import schema as schema_transform_lib
 from dgf.src.util import log
-from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
 import jax
@@ -62,9 +61,6 @@ import numpy as np
 Batch = node_prediction_core_model.Batch
 CoreModel = node_prediction_core_model.CoreModel
 CoreModelConfig = node_prediction_core_model.CoreModelConfig
-
-# Number of batches sampled and normalized in advance during inference.
-_PREDICT_PREFETCH_SIZE = 2
 
 
 @dataclasses.dataclass
@@ -459,7 +455,7 @@ class NodePredictionModel(common.Model):
     )
     # The next batches are sampled and normalized while the model is applied.
     for normalized_batch in util.prefetch_iterator(
-        normalized_batches, prefetch_size=_PREDICT_PREFETCH_SIZE
+        normalized_batches, prefetch_size=inference.PREDICT_PREFETCH_SIZE
     ):
       yield self._predict_normalized_batch(
           live, normalized_batch, to_host=to_host, verbose=verbose
@@ -470,23 +466,21 @@ class NodePredictionModel(common.Model):
   ) -> bool:
     """Tests if the features of the entire graph should be normalized at once."""
     live = self._get_live()
-    schema = self._data.schema
-    if (
-        self._data.temporal_sampling
-        or "seed_timestamps" in live.normalizer.accepted_kwargs
-        or temporal_util.schema_has_timeseries_features(schema)
-        or any(not nodeset.num_nodes for nodeset in graph.node_sets.values())
-    ):
-      return False
-    num_graph_nodes = sum(n.num_nodes for n in graph.node_sets.values())
-    # The padding is an upper bound of the number of nodes in a batch.
     num_padded_nodes = sum(
         n.num_nodes or 0 for n in self._data.padding.node_sets.values()
     )
-    num_sampled_nodes = (
-        num_seed_nodes * num_padded_nodes / self._data.hparams.batch_size
+    return inference.should_cache_normalized_features(
+        graph,
+        self._data.schema,
+        normalizers=(live.normalizer,),
+        normalized_schemas=(),
+        padded_nodes_per_batch=num_padded_nodes,
+        batch_size=self._data.hparams.batch_size,
+        num_examples=num_seed_nodes,
+        temporal_sampling=self._data.temporal_sampling,
+        num_cached_graphs=1,
+        allow_temporal_edge_only=False,
     )
-    return num_sampled_nodes >= num_graph_nodes
 
   def _predict_normalized_batch(
       self,

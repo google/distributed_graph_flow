@@ -128,6 +128,18 @@ def edgeset_timestamp_features(
   return result
 
 
+def edgeset_has_node_creation_time(
+    schema: schema_lib.GraphSchema, edgeset_name: str
+) -> bool:
+  """Tests if either endpoint nodeset of an edgeset has a creation time."""
+  edgeset_schema = schema.edge_sets[edgeset_name]
+  return any(
+      creation_time_feature_name(schema.node_sets[nodeset_name].features)
+      is not None
+      for nodeset_name in (edgeset_schema.source, edgeset_schema.target)
+  )
+
+
 def _extract_entity_set_timeseries_specs(
     features: dict[str, schema_lib.FeatureSchema],
 ) -> list[TimeseriesGroupSpec]:

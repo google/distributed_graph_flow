@@ -24,7 +24,6 @@ from dgf.src.transform import conform as conform_lib
 import numpy as np
 import pandas as pd
 
-
 # `pd.api.types.infer_dtype` results (missing values skipped) of object
 # columns that hold only numbers and missing values.
 _NULLABLE_NUMERIC_INFERRED_TYPES = (
@@ -64,6 +63,8 @@ def _infer_feature_schema(
         semantic = schema_lib.FeatureSemantic.EMBEDDING
       else:
         semantic = schema_lib.FeatureSemantic.NUMERICAL
+    elif fmt == schema_lib.FeatureFormat.BOOL:
+      semantic = schema_lib.FeatureSemantic.CATEGORICAL
     elif fmt == schema_lib.FeatureFormat.BYTES:
       if text_detection.looks_like_text(arr):
         semantic = schema_lib.FeatureSemantic.TEXT
@@ -81,19 +82,34 @@ def _infer_feature_schema(
 
 def _column_to_numpy(values: Any) -> np.ndarray:
   """Converts a table column to a numpy array, without choosing a format."""
-  if isinstance(values, pd.Series):
+  if isinstance(values, (pd.Series, pd.api.extensions.ExtensionArray)):
+    if pd.api.types.is_bool_dtype(values.dtype):
+      if isinstance(values.dtype, pd.api.extensions.ExtensionDtype):
+        return values.to_numpy(dtype=np.bool_, na_value=False)
+      return values.to_numpy(dtype=np.bool_)
+    if isinstance(values, pd.Series):
+      has_missing = values.hasnans
+    else:
+      has_missing = bool(values.isna().any())
     # Nullable pandas columns (e.g. Int64, Float64, string) hold pd.NA, which
     # numpy cannot store; they become object arrays with None.
-    if values.hasnans and isinstance(
+    if has_missing and isinstance(
         values.dtype, pd.api.extensions.ExtensionDtype
     ):
       return values.to_numpy(dtype=object, na_value=None)
-    return values.to_numpy()
-  return np.asarray(values)
+    arr = values.to_numpy()
+  else:
+    arr = np.asarray(values)
+  if (
+      arr.dtype == np.object_
+      and pd.api.types.infer_dtype(arr, skipna=True) == "boolean"
+  ):
+    return np.where(pd.isna(arr), False, arr).astype(np.bool_)
+  return arr
 
 
 def table2graph(
-    table: dict[str, np.ndarray] | pd.DataFrame,
+    table: dict[str, Any] | pd.DataFrame,
     nodeset_name: str = "nodes",
     detect_semantic: bool = True,
 ) -> tuple[in_memory_graph_lib.InMemoryGraph, schema_lib.GraphSchema]:
@@ -113,22 +129,18 @@ def table2graph(
   ```
 
   Args:
-    table: A dictionary of numpy arrays or a pandas DataFrame.
+    table: A dictionary of array-like column values or a pandas DataFrame.
     nodeset_name: The name of the single nodeset in the output graph.
     detect_semantic: Whether to automatically infer the semantic of the
       features.
 
   Missing values: numeric columns with missing values (None, pd.NA, NaN) get
-  the FLOAT_64 format and NaN for missing. Missing values in string/bytes
-  columns are replaced with `b""`.
+  the FLOAT_64 format and NaN for missing. Missing values in boolean columns
+  are replaced with False while keeping the BOOL format. Missing values in
+  string/bytes columns are replaced with empty bytes.
 
   Returns:
     A tuple of (InMemoryGraph, GraphSchema).
-
-  Raises:
-    TypeError: If the input table is not a dict or pandas DataFrame.
-    ValueError: If the input table is empty, or if the arrays/columns
-      have different lengths.
   """
   if not isinstance(table, (dict, pd.DataFrame)):
     raise TypeError(

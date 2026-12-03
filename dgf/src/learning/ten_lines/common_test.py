@@ -174,6 +174,253 @@ class TenLines(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "Expected NodeEmbeddingMode or str"):
       common.parse_node_embedding_mode(1)  # pyrefly: ignore[bad-argument-type]
 
+  def test_build_gnn_config_mtalbis_message_aggregation_override(self):
+    hparams = common.HParam(
+        node_embedding_dim=8,
+        architecture=common.Architecture.MT_ALBIS,
+    )
+    default_config = common.build_gnn_config(hparams)
+    self.assertIn("Aggregation(mean|sum)", default_config.architecture())
+    mean_std_count_config = common.build_gnn_config(
+        common.HParam(
+            node_embedding_dim=8,
+            architecture=common.Architecture.MT_ALBIS,
+            message_aggregation=hetero_gnn.MessageAggregation.MEAN_STD_COUNT,
+        )
+    )
+    self.assertIn(
+        "Aggregation(mean|std|count)", mean_std_count_config.architecture()
+    )
+
+  def test_resolve_message_aggregation(self):
+    self.assertEqual(
+        common.resolve_message_aggregation(common.Architecture.MT_ALBIS, None),
+        hetero_gnn.MessageAggregation.MEAN_SUM,
+    )
+    self.assertEqual(
+        common.resolve_message_aggregation(
+            common.Architecture.HETEROGENEOUS_MESSAGE_PASSING, None
+        ),
+        hetero_gnn.MessageAggregation.SUM,
+    )
+    self.assertEqual(
+        common.resolve_message_aggregation(
+            common.Architecture.MT_ALBIS, "mean|std|count"
+        ),
+        hetero_gnn.MessageAggregation.MEAN_STD_COUNT,
+    )
+
+  def test_permute_cached_valid_seeds(self):
+    self.assertIsNone(
+        common.permute_cached_valid_seeds(
+            None, None, random_seed=0, max_num_seeds=None
+        )
+    )
+    self.assertIsNone(
+        common.permute_cached_valid_seeds(
+            None, 0, random_seed=0, max_num_seeds=None
+        )
+    )
+    full = common.permute_cached_valid_seeds(
+        None, 10, random_seed=42, max_num_seeds=None
+    )
+    assert full is not None
+    self.assertEqual(sorted(full.tolist()), list(range(10)))
+    bounded = common.permute_cached_valid_seeds(
+        None, 100, random_seed=42, max_num_seeds=10
+    )
+    assert bounded is not None
+    self.assertLen(bounded, 10)
+    self.assertLen(set(bounded.tolist()), 10)
+    explicit = common.permute_cached_valid_seeds(
+        np.array([10, 20, 30]), 100, random_seed=42, max_num_seeds=2
+    )
+    assert explicit is not None
+    self.assertEqual(sorted(explicit.tolist()), [10, 20, 30])
+
+  def test_should_normalize_vector_embeddings(self):
+    scalar_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "x": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertFalse(common.should_normalize_vector_embeddings(scalar_schema))
+
+    vector_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(16,),
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertTrue(common.should_normalize_vector_embeddings(vector_schema))
+
+    text_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "title": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES,
+                        semantic=schema_lib.FeatureSemantic.TEXT,
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertTrue(common.should_normalize_vector_embeddings(text_schema))
+
+    small_embedding_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(4,),
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        common.should_normalize_vector_embeddings(small_embedding_schema)
+    )
+
+    mixed_nodeset_scalar_veto_schema = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(16,),
+                    ),
+                }
+            ),
+            "author": schema_lib.NodeSchema(
+                features={
+                    "x1": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "x2": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            ),
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        common.should_normalize_vector_embeddings(
+            mixed_nodeset_scalar_veto_schema
+        )
+    )
+
+    ignored_semantics_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "cat": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_32,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        num_categorical_values=5,
+                    ),
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        is_creation_time=True,
+                    ),
+                    "series": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(4, 16),
+                        is_timeseries=True,
+                    ),
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        common.should_normalize_vector_embeddings(ignored_semantics_schema)
+    )
+
+    bool_and_multi_num_veto = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(16,),
+                    ),
+                }
+            ),
+            "author": schema_lib.NodeSchema(
+                features={
+                    "flag_a": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                    ),
+                    "flag_b": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                    ),
+                }
+            ),
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        common.should_normalize_vector_embeddings(bool_and_multi_num_veto)
+    )
+
+    multi_col_numerical_veto = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(16,),
+                    ),
+                }
+            ),
+            "author": schema_lib.NodeSchema(
+                features={
+                    "stats": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                        shape=(3,),
+                    ),
+                }
+            ),
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        common.should_normalize_vector_embeddings(multi_col_numerical_veto)
+    )
+
   def test_parse_architecture_invalid_fails(self):
     with self.assertRaisesRegex(ValueError, "Unknown architecture: invalid"):
       common.parse_architecture("invalid")

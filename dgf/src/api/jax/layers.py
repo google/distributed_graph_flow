@@ -51,8 +51,12 @@ from dgf.src.learning.jax.layers.residual_mlp import ResidualMLPV2Config
 
 from dgf.src.learning.jax.layers.standard import GenericBlock
 from dgf.src.learning.jax.layers.standard import GenericBlockConfig
+from dgf.src.learning.jax.layers.standard import Sequential
+from dgf.src.learning.jax.layers.standard import SequentialConfig
 from dgf.src.learning.jax.layers.standard import modern_residual_mlp
 from dgf.src.learning.jax.layers.standard import ingest_feature
+from dgf.src.learning.jax.layers.standard import residual_ingest_feature
+from dgf.src.learning.jax.layers.standard import residual_projection
 from dgf.src.learning.jax.layers.standard import sequential_mlp
 from dgf.src.learning.jax.layers.standard import identity
 

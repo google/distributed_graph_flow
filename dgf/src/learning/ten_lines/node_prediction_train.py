@@ -65,10 +65,66 @@ ModelData = node_prediction_model.ModelData
 TrainingStats = node_prediction_model.TrainingStats
 CoreModelConfig = node_prediction_core_model.CoreModelConfig
 
-# Range of the automatic batch size. See `common.select_batch_size`.
+# Range of the automatic batch size. See common.select_batch_size.
 _AUTO_BATCH_SIZE_RANGE = (64, 128)
 # Default learning rate divided by the batch size (i.e. 4e-3 for a batch of 128).
 _LEARNING_RATE_PER_EXAMPLE = 4e-3 / 128
+
+
+def _select_node_num_train_steps(
+    num_train_examples: int | None, batch_size: int
+) -> int:
+  """Returns an epoch-proportional training step budget.
+
+  Targets 60 epochs clamped to [2000, 20000] steps so small graphs stop before
+  heavy overfitting while large graphs stay within a bounded compute budget.
+  """
+  if num_train_examples is None:
+    return 20_000
+  steps_per_epoch = max(1, num_train_examples // max(1, batch_size))
+  return max(2_000, min(20_000, 60 * steps_per_epoch))
+
+
+def _select_node_valid_every_n_steps(
+    num_train_examples: int | None,
+    batch_size: int,
+    num_train_steps: int | None,
+) -> int:
+  """Returns a validation interval aligned with approximately two epochs.
+
+  Validates every ~2 epochs rounded to 50 and clamped to [50, 500] (and at most
+  a quarter of num_train_steps) so early stopping reacts promptly without
+  validation dominating training time.
+  """
+  if num_train_examples is None:
+    base_interval = 1_000
+  else:
+    two_epochs = max(1, (2 * num_train_examples) // max(1, batch_size))
+    rounded = max(50, ((two_epochs + 25) // 50) * 50)
+    base_interval = min(500, rounded)
+  if num_train_steps is not None:
+    return min(base_interval, max(1, num_train_steps // 4))
+  return base_interval
+
+
+def _select_node_dropout(
+    num_train_examples: int | None, *, has_edges: bool
+) -> float:
+  """Returns a dataset-size-aware default dropout rate.
+
+  Uses heavier dropout on small graphs where GNN message passing overfits
+  quickly, and lighter dropout on larger graphs or zero-edge tabular inputs.
+  """
+  if not has_edges:
+    # Zero-edge tabular MLPs do not aggregate neighbors and need light dropout.
+    return 0.1
+  if num_train_examples is None:
+    return 0.2
+  if num_train_examples < 10_000:
+    return 0.25
+  if num_train_examples < 100_000:
+    return 0.2
+  return 0.1
 
 
 def create_core_model_config(
@@ -76,12 +132,16 @@ def create_core_model_config(
     task: NodePredictionTask,
     label_spec: schema_lib.FeatureSchema,
     max_timeseries_len: int,
-    label_stats: statistics_lib.FeatureStatistics | None = None,
+    label_stats: statistics_lib.FeatureStatistics | None,
+    *,
+    schema: schema_lib.GraphSchema,
+    jumping_knowledge: bool,
+    include_node_degrees: bool,
 ) -> CoreModelConfig:
   """Creates the FLAX core model config from the hyper-parameters.
 
   This function is intended to be used during training. The resulting
-  `CoreModelConfig` is serialized with the model, so this function is not called
+  CoreModelConfig is serialized with the model, so this function is not called
   when the model is reconstructed (e.g., after deserialization).
 
   Args:
@@ -91,6 +151,11 @@ def create_core_model_config(
     max_timeseries_len: Maximum sequence length from the sampling plan.
     label_stats: For regression tasks, the statistics of the label used to
       standardize it. If None, the label is not standardized.
+    schema: Input-feature schema used to enable vector embedding normalization.
+    jumping_knowledge: Whether to concatenate seed embeddings across ego and
+      message-passing layers before post_mlp.
+    include_node_degrees: Whether to append per-relation log1p node degree
+      features in EmbedGraph.
 
   Returns:
     The core model config.
@@ -100,19 +165,32 @@ def create_core_model_config(
     head = classification_lib.ClassificationHeadConfig(
         num_classes=label_spec.num_categorical_values,  # pyrefly: ignore[bad-argument-type]
     )
-  else:
+  elif task.task_type == node_prediction_model.TaskType.NODE_REGRESSION:
     label_mean, label_std = 0.0, 1.0
     if label_stats is not None:
-      # Estimated from the quantiles of the label.
+      # Trim extreme tail quantiles so outliers do not distort scaling.
       quantiles = np.asarray(label_stats.quantiles)
-      label_mean = float(np.mean(quantiles))
-      label_std = float(np.std(quantiles)) or 1.0
+      trimmed = quantiles[2:-2] if len(quantiles) >= 5 else quantiles
+      label_mean = float(np.mean(trimmed))
+      label_std = float(np.std(trimmed)) or 1.0
     head = regression_lib.RegressionHeadConfig(
         num_outputs=label_spec.static_size(),
         label_mean=label_mean,
         label_std=label_std,
     )
+  else:
+    raise ValueError(f"Unsupported task type: {task.task_type}")
 
+  normalize_embeddings = common.should_normalize_vector_embeddings(schema)
+  is_tabular_mlp = hparams.num_layers == 0
+  if is_tabular_mlp:
+    post_mlp = standard.identity()
+  else:
+    post_mlp = standard.residual_ingest_feature(
+        dims=hparams.node_embedding_dim,
+        dropout_rate=hparams.dropout,
+        num_blocks=1,
+    )
   return CoreModelConfig(
       embbed_graph=preprocess.EmbedGraphConfig(
           feature_embedder=preprocess.EmbedFeatureSetConfig(
@@ -120,15 +198,22 @@ def create_core_model_config(
                   hparams,
                   max_timeseries_len=max_timeseries_len,
               ),
-          )
+              normalize_embeddings=normalize_embeddings,
+          ),
+          include_node_degrees=include_node_degrees,
       ),
-      pre_mlp=standard.ingest_feature(hparams.node_embedding_dim),
-      graph_conv=common.build_gnn_config(hparams),  # pyrefly: ignore[bad-argument-type]
-      post_mlp=standard.identity(),
+      pre_mlp=standard.residual_ingest_feature(
+          dims=hparams.node_embedding_dim,
+          dropout_rate=hparams.dropout,
+          num_blocks=2 if is_tabular_mlp else 0,
+      ),
+      graph_conv=common.build_gnn_config(hparams),
+      post_mlp=post_mlp,
       head=head,
       target_nodeset=task.target_nodeset,
       num_layers=hparams.num_layers,
       dropout=hparams.dropout,
+      jumping_knowledge=jumping_knowledge and hparams.num_layers > 0,
   )
 
 
@@ -183,23 +268,26 @@ def train_node_model(
     validation_ratio: float = 0.1,
     train_seed_nodes: common.SeedNodeIdxs | None = None,
     valid_seed_nodes: common.SeedNodeIdxs | None = None,
-    num_train_steps: int | None = 20_000,
-    num_valid_steps: int | None = 1_000,
-    valid_every_n_steps: int = 1000,
+    num_train_steps: int | None = None,
+    num_valid_steps: int | None = 128,
+    valid_every_n_steps: int | None = None,
     graph_format: dataset.GraphFormat | str = dataset.GraphFormat.AUTO,
     valid_graph: common.Graph | None = None,
-    num_sampling_hops: int = 2,
+    num_sampling_hops: int | None = None,
     sampling_width: int = 15,
-    num_layers: int = 3,
+    num_layers: int | None = None,
     batch_size: int | None = None,
     node_embedding_dim: int = 128,
     learning_rate: float | None = None,
+    dropout: float | None = None,
     weight_decay: float = 1e-4,
     warmup_steps: int | None = None,
     gradient_clip_norm: float | None = 1.0,
     cache_valid_dataset: bool = True,
     time_aware: bool = False,
-    message_aggregation: hetero_gnn.MessageAggregation | str = "sum",
+    message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
+    jumping_knowledge: bool = True,
+    include_node_degrees: bool | None = None,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -262,41 +350,57 @@ def train_node_model(
       validation. If None, the validation set is determined based on
       `validation_ratio` and `train_nodes`. If both `train_nodes` and
       `valid_nodes` are None, the data is split according to `validation_ratio`.
-    num_train_steps: Optional. The number of training steps to perform.
+    num_train_steps: Optional. The number of training steps to perform. If None,
+      scaled to approximately 60 epochs and clamped to [2000, 20000].
     num_valid_steps: Optional. Maximum number of validation steps. If validation
       caching is enabled (cache_valid_dataset=True), the same validation batch
       will be used each time. Otherwise, the validation batch will be sampled
       without replacement for each validation.
     valid_every_n_steps: The number of training steps between each validation.
+      If None, aligned with approximately two training epochs and clamped to
+      [50, 500] (or 1000 when the training set size is unknown, e.g. for
+      pre-sampled graphs).
     graph_format: Optional. The format of the input graph. If set to AUTO, the
       format is inferred automatically.
     valid_graph: Optional. The graph to use for validation. If not provided, the
       validation set is split from the training graph.
-    num_sampling_hops: The number of hops to sample around the seed nodes.
+    num_sampling_hops: The number of hops to sample around the seed nodes. If
+      None, uses 0 for zero-edge tabular graphs and 2 otherwise.
     sampling_width: The number of nodes to sample at each hop.
-    num_layers: The number of message passing layers in the GNN.
+    num_layers: The number of message passing layers in the GNN. If None, uses 0
+      for zero-edge tabular graphs and max(3, num_sampling_hops) otherwise.
     batch_size: The batch size to use for training. If None, it is selected
       automatically: 128, or 64 for small training sets (see
-        `common.select_batch_size`).
+      common.select_batch_size).
     node_embedding_dim: The dimension of the node embeddings.
     learning_rate: The learning rate to use for training. If None, it scales
       linearly with the batch size (4e-3 for a batch size of 128).
+    dropout: Dropout rate applied to hidden layers. If None, selected from the
+      training set size (0.1 for zero-edge tabular inputs or >=100k examples,
+      0.25 for <10k examples, 0.2 otherwise).
     weight_decay: The decoupled weight decay of the AdamW optimizer.
-    warmup_steps: The number of linear learning rate warmup steps. If None, uses
-      `min(200, 1 + num_train_steps // 5)`. If 0, there is no warmup.
+    warmup_steps: The number of linear learning rate warmup steps. If None,
+      capped by min(200, max(1, min(num_train_steps // 10,
+      valid_every_n_steps))). If 0, there is no warmup.
     gradient_clip_norm: The maximum global norm of the gradients. If None, the
       gradients are not clipped.
     cache_valid_dataset: Whether to cache the validation dataset in memory. This
       can speed up validation if sample generation and normalization are
       time-consuming, but it will increase memory usage.
-    time_aware: Enables temporal-aware training. If `False` (default), no
-      temporal masking is applied. If `True`, timestamp features are inferred
+    time_aware: Enables temporal-aware training. If False (default), no
+      temporal masking is applied. If True, timestamp features are inferred
       from the schema (via features marked as creation timestamps), the target
       nodeset is required to have a creation timestamp, and the train and
       validation sets are split temporally instead of randomly.
     message_aggregation: How the messages received by a node are aggregated. One
-      of `hetero_gnn.MessageAggregation` or its string value ("sum", "mean" or
-      "symmetric").
+      of hetero_gnn.MessageAggregation or its string value (e.g. "sum", "mean",
+      "mean|sum", "mean|std|count", or "symmetric"). If None, defaults to
+      "mean|sum" for mtalbis and "sum" for other architectures.
+    jumping_knowledge: Whether to concatenate ego and intermediate layer seed
+      embeddings before post_mlp when num_layers > 0.
+    include_node_degrees: Whether to append per-relation log1p node degree
+      features in EmbedGraph. If None, enabled automatically for multi-nodeset
+      graphs with edges when num_sampling_hops > 0.
     experimental_preprocess_core_model_config: Advanced option. An optional
       callable to modify the `CoreModelConfig` before it is used to build the
       core model.
@@ -442,22 +546,64 @@ def train_node_model(
               valid_graph, schema, raise_on_warning=False
           )
 
+    num_train_examples = common.estimate_num_train_seed_nodes(
+        graph,
+        valid_graph,
+        target_nodeset,
+        train_seed_nodes,
+        validation_ratio,
+    )
+    if num_sampling_hops is None:
+      if not schema.edge_sets:
+        # Zero-edge tabular input needs no graph neighborhood sampling.
+        num_sampling_hops = 0
+      else:
+        num_sampling_hops = 2
+
+    if num_layers is None:
+      if not schema.edge_sets or num_sampling_hops == 0:
+        num_layers = 0
+      else:
+        num_layers = max(3, num_sampling_hops)
+
     batch_size, learning_rate = common.resolve_batch_size_and_learning_rate(
-        batch_size,
-        learning_rate,
-        num_train_examples=common.estimate_num_train_seed_nodes(
-            graph,
-            valid_graph,
-            target_nodeset,
-            train_seed_nodes,
-            validation_ratio,
+        batch_size=batch_size,
+        learning_rate=learning_rate,
+        num_train_examples=num_train_examples,
+        num_train_steps=(
+            num_train_steps if num_train_steps is not None else 20_000
         ),
-        num_train_steps=num_train_steps,
         batch_size_range=_AUTO_BATCH_SIZE_RANGE,
         learning_rate_per_example=_LEARNING_RATE_PER_EXAMPLE,
     )
+    if num_train_steps is None:
+      num_train_steps = _select_node_num_train_steps(
+          num_train_examples, batch_size
+      )
+    if valid_every_n_steps is None:
+      valid_every_n_steps = _select_node_valid_every_n_steps(
+          num_train_examples, batch_size, num_train_steps
+      )
+    warmup_steps = training.resolve_warmup_steps(
+        warmup_steps, num_train_steps, valid_every_n_steps
+    )
+    if dropout is None:
+      dropout = _select_node_dropout(
+          num_train_examples, has_edges=bool(schema.edge_sets)
+      )
+    effective_message_aggregation = common.resolve_message_aggregation(
+        architecture, message_aggregation
+    )
 
-    # TODO(gbm): Parametrize.
+    if include_node_degrees is not None:
+      effective_include_node_degrees = include_node_degrees
+    else:
+      effective_include_node_degrees = (
+          num_sampling_hops > 0
+          and len(schema.node_sets) > 1
+          and bool(schema.edge_sets)
+      )
+
     hparams = HParam(
         random_seed=random_seed,
         max_training_time_seconds=max_training_time_seconds,
@@ -467,11 +613,12 @@ def train_node_model(
         batch_size=batch_size,
         node_embedding_dim=node_embedding_dim,
         learning_rate=learning_rate,
+        dropout=dropout,
         opt_weight_decay=weight_decay,
         warmup_steps=warmup_steps,
         gradient_clip_norm=gradient_clip_norm,
         num_layers=num_layers,
-        message_aggregation=hetero_gnn.MessageAggregation(message_aggregation),
+        message_aggregation=effective_message_aggregation,
         architecture=architecture,
         timeseries_encoder=timeseries_encoder,
         timeseries_embedding_dim=timeseries_embedding_dim,
@@ -578,12 +725,27 @@ def train_node_model(
         label_stats = dataset_preparator.feature_stats.node_sets[
             task.target_nodeset
         ].features[task.target_column]
-        if label_stats.minimum < 0:
+        min_label = label_stats.minimum
+        for ds in (train_dataset, valid_dataset):
+          if (
+              min_label >= 0
+              and ds is not None
+              and isinstance(ds.graph, in_memory_graph.InMemoryGraph)
+          ):
+            # Validate all train/valid seed labels directly (never test nodes).
+            ds_labels = ds.graph.node_sets[task.target_nodeset].features[
+                task.target_column
+            ]
+            if ds.seed_node_idxs is not None:
+              ds_labels = ds_labels[ds.seed_node_idxs]
+            if len(ds_labels) > 0:
+              min_label = min(min_label, float(np.min(ds_labels)))
+        if min_label < 0:
           raise ValueError(
               f"Target column '{task.target_column}' in nodeset"
               f" '{task.target_nodeset}' is an integer categorical feature, so"
               " its values should be non-negative. However, its minimum value"
-              f" is {label_stats.minimum:g}. Negative values generally indicate"
+              f" is {min_label:g}. Negative values generally indicate"
               " missing labels. Make sure that all the nodes have a valid"
               " label."
           )
@@ -611,6 +773,10 @@ def train_node_model(
     ) -> Batch:
       return graph, merge_offsets[task.target_nodeset][:-1]
 
+    input_feature_schema = node_prediction_model.schema_to_input_feature_schema(
+        schema=schema,
+        task=task,
+    )
     core_model_config = create_core_model_config(
         hparams,
         task,
@@ -619,6 +785,9 @@ def train_node_model(
         label_stats=dataset_preparator.feature_stats.node_sets[
             task.target_nodeset
         ].features[task.target_column],
+        schema=input_feature_schema,
+        jumping_knowledge=jumping_knowledge,
+        include_node_degrees=effective_include_node_degrees,
     )
     if experimental_preprocess_core_model_config is not None:
       core_model_config = experimental_preprocess_core_model_config(
@@ -662,10 +831,13 @@ def train_node_model(
         assert isinstance(head_config, regression_lib.RegressionHeadConfig)
         # The loss is computed on the standardized labels, and the metric on
         # the (un-standardized) labels.
-        loss = optax.squared_error(
-            regression_lib.RegressionHead.logits_to_predictions(logits),  # pyrefly: ignore[bad-argument-type]
-            head_config.standardize_labels(labels),  # pyrefly: ignore[bad-argument-type]
+        standardized_preds = (
+            regression_lib.RegressionHead.logits_to_predictions(
+                logits  # pyrefly: ignore[bad-argument-type]
+            )
         )
+        standardized_labels = head_config.standardize_labels(labels)  # pyrefly: ignore[bad-argument-type]
+        loss = optax.squared_error(standardized_preds, standardized_labels)
         predictions = head_config.logits_to_predictions(logits)  # pyrefly: ignore[bad-argument-type]
         metrics = {"rmse": jnp.sqrt(jnp.mean(jnp.square(predictions - labels)))}
       else:
@@ -751,7 +923,7 @@ def train_node_model(
             checkpoint_every_n_minutes=checkpoint_every_n_minutes,
             disable_progress_bar=verbose == 0,
             display_model_structure=verbose >= 3,
-            train_log_every_n_steps=100,
+            train_log_every_n_steps=min(100, valid_every_n_steps),
             valid_every_n_steps=valid_every_n_steps,
             print_logs=verbose >= 2,
             max_training_time_seconds=max_training_time_seconds,

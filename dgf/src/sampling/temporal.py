@@ -223,7 +223,7 @@ def propagate_timestamps_to_edges(
       name
       for name in sorted(edgesets)
       if name not in edgeset_timestamp_features
-      and _has_node_creation_time(schema, name)
+      and temporal_util.edgeset_has_node_creation_time(schema, name)
   ]
   if not targets:
     return graph, edgeset_timestamp_features
@@ -241,18 +241,4 @@ def propagate_timestamps_to_edges(
   return (
       dataclasses.replace(graph, edge_sets=new_graph.edge_sets),
       new_timestamp_features,
-  )
-
-
-def _has_node_creation_time(
-    schema: schema_lib.GraphSchema, edgeset_name: str
-) -> bool:
-  """Tests if a nodeset connected to an edgeset has a creation time."""
-  edgeset_schema = schema.edge_sets[edgeset_name]
-  return any(
-      temporal_util.creation_time_feature_name(
-          schema.node_sets[nodeset].features
-      )
-      is not None
-      for nodeset in (edgeset_schema.source, edgeset_schema.target)
   )
