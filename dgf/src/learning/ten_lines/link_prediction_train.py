@@ -605,6 +605,7 @@ def create_core_model_config(
                   normalize_embeddings=common.should_normalize_vector_embeddings(
                       schema
                   ),
+                  pbld=preprocess.PBLDConfig() if hparams.pbld else None,
               ),
               include_node_degrees=has_sampled_edges,
           ),
@@ -661,6 +662,7 @@ def train_link_model(
     random_walk_num_walks_per_negative: int = 10,
     diagnostic_dir: str | None = None,
     message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
+    pbld: bool = True,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -771,6 +773,9 @@ def train_link_model(
       One of hetero_gnn.MessageAggregation, its string value ("sum", "mean",
       "mean|sum", "mean|std|count", or "symmetric"), or None to use the
       architecture default.
+    pbld: Whether to enable learned periodic embeddings (PBLD:
+      Periodic-Bias-Linear-DenseNet) for scalar numerical features in each node
+      set.
     experimental_preprocess_core_model_config: An optional function to
       preprocess the `CoreModelConfig` before it is used to create the core
       model.
@@ -975,6 +980,7 @@ def train_link_model(
         warmup_steps=effective_warmup_steps,
         gradient_clip_norm=gradient_clip_norm,
         padding_margin=padding_margin,
+        pbld=pbld,
         num_layers=num_layers,
         num_negative_nodes=num_negative_nodes,
         message_passing_on_target_edgeset=message_passing_on_target_edgeset,

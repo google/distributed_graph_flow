@@ -667,6 +667,8 @@ class HParam:
     padding_margin: Relative margin added to observed maximum node and edge
       counts when estimating static graph padding. The margin is estimated from
       the training data and decreases with batch size.
+    pbld: Whether to embed scalar numerical features with learned periodic
+      embeddings (PBLD: Periodic-Bias-Linear-DenseNet).
   """
 
   num_sampling_hops: int = 1
@@ -690,6 +692,7 @@ class HParam:
       None
   )
   padding_margin: float = 0.1
+  pbld: bool = False
 
 
 def save_model(model: Model, path: str) -> None:
