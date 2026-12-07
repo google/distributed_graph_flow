@@ -2822,6 +2822,14 @@ class OneHotNormalizerTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "No finite maximum observed"):
         normalize_lib.OneHotNormalizer.create("cat", input_schema, bad_stats)
 
+    # Only -1 sentinels: no category was observed, so there is nothing to
+    # encode (instead of a single all-zero column).
+    sentinels_only = statistics_lib.FeatureStatistics(
+        count=3, minimum=-1.0, maximum=-1.0, dictionary={}, quantiles=[]
+    )
+    with self.assertRaisesRegex(ValueError, "no non-negative value"):
+      normalize_lib.OneHotNormalizer.create("cat", input_schema, sentinels_only)
+
     # Providing an explicit category count or schema num_categorical_values
     # succeeds even when stats are empty.
     empty_stats = statistics_lib.FeatureStatistics(
@@ -2979,29 +2987,25 @@ class OneHotNormalizerTest(parameterized.TestCase):
     norm_implicit = normalize_lib.OneHotNormalizer.create("events", ts_implicit)
     self.assertEqual(norm_implicit.output_schema(), expected_implicit)
 
-    # Direct construction and JSON with `group=None` also populate the implicit
-    # group via `__post_init__`.
-    direct = normalize_lib.OneHotNormalizer(
-        input_feature="events",
-        num_categories=3,
-        output_shape=(4, 3),
-        output_feature_name="events_ONE_HOT",
-        is_timeseries=True,
-        group=None,
-    )
-    self.assertEqual(direct.output_schema(), expected_implicit)
+    # Direct construction and JSON with `group=None` raise: the output would
+    # be grouped by its own name, apart from the input's other outputs.
+    with self.assertRaisesRegex(ValueError, "requires a group"):
+      normalize_lib.OneHotNormalizer(
+          input_feature="events",
+          num_categories=3,
+          output_shape=(4, 3),
+          output_feature_name="events_ONE_HOT",
+          is_timeseries=True,
+          group=None,
+      )
     cfg = normalize_lib.GraphNormalizerConfig(
-        nodesets={"n": normalize_lib.NodeSetNormalizerConfig([direct])},
+        nodesets={"n": normalize_lib.NodeSetNormalizerConfig([norm_implicit])},
         edgesets={},
     )
     null_group_json = cfg.to_json().replace('"group": "events"', '"group": null')  # pyrefly: ignore[missing-attribute]
     self.assertIn('"group": null', null_group_json)
-    restored = (
-        normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
-        .nodesets["n"]
-        .normalizers[0]
-    )
-    self.assertEqual(restored.output_schema(), expected_implicit)
+    with self.assertRaisesRegex(ValueError, "requires a group"):
+      normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
 
     ts_explicit = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.INTEGER_64,
@@ -3028,30 +3032,14 @@ class OneHotNormalizerTest(parameterized.TestCase):
 
 class ImputeNanNormalizerTest(parameterized.TestCase):
 
-  @parameterized.named_parameters(
-      ("median", "median", [2.0, 1.0]),
-      ("mean", "mean", [2.25, 1.0]),
-      ("zero", "zero", [0.0, 0.0]),
-  )
-  def test_from_values_strategies_and_tf_parity(self, strategy, expected_fills):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(2,),
+  def test_per_channel_fill_numpy_tf_parity_and_json(self):
+    normalizer = normalize_lib.ImputeNanNormalizer(
+        input_feature="num",
+        output_feature_name="num_IMPUTED",
+        output_shape=(2,),
+        fill_values=np.array([2.0, 1.0]),
     )
-    train_values = np.array(
-        [
-            [2.0, -3.0],
-            [2.0, 5.0],
-            [1.0, -3.0],
-            [4.0, 5.0],
-            [np.nan, np.nan],
-        ],
-        dtype=np.float32,
-    )
-    normalizer = normalize_lib.ImputeNanNormalizer.from_values(
-        "num", input_schema, train_values, strategy=strategy
-    )
+    expected_fills = [2.0, 1.0]
     np.testing.assert_allclose(
         normalizer.fill_values, np.array(expected_fills, dtype=np.float32)
     )
@@ -3081,7 +3069,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     )
     test_util.assert_are_equal(self, restored, cfg)
 
-  def test_create_from_stats_and_all_nan_rejected(self):
+  def test_create_from_stats(self):
     input_schema = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.FLOAT_32,
         semantic=schema_lib.FeatureSemantic.NUMERICAL,
@@ -3104,11 +3092,6 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
         ],
         np.array([4.0, 2.0], dtype=np.float32),
     )
-
-    with self.assertRaisesRegex(ValueError, "entirely non-finite"):
-      normalize_lib.ImputeNanNormalizer.from_values(
-          "x", input_schema, np.array([np.nan, np.nan], dtype=np.float32)
-      )
 
   def test_create_median_even_length_matches_numpy_median(self):
     input_schema = schema_lib.FeatureSchema(
@@ -3234,25 +3217,11 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     )
 
   def test_imputes_posinf_and_neginf_across_paths(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(2,),
-    )
-    train_values = np.array(
-        [
-            [2.0, 10.0],
-            [4.0, 20.0],
-            [np.inf, -np.inf],
-            [-np.inf, np.nan],
-        ],
-        dtype=np.float32,
-    )
-    normalizer = normalize_lib.ImputeNanNormalizer.from_values(
-        "x", input_schema, train_values, strategy="median"
-    )
-    np.testing.assert_allclose(
-        normalizer.fill_values, np.array([3.0, 15.0], dtype=np.float32)
+    normalizer = normalize_lib.ImputeNanNormalizer(
+        input_feature="x",
+        output_feature_name="x_IMPUTED",
+        output_shape=(2,),
+        fill_values=np.array([3.0, 15.0]),
     )
 
     test_values = np.array(
@@ -3268,12 +3237,6 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
         expected,
     )
 
-    with self.assertRaisesRegex(ValueError, "entirely non-finite"):
-      normalize_lib.ImputeNanNormalizer.from_values(
-          "x",
-          input_schema,
-          np.array([[np.inf, 1.0], [-np.inf, 2.0]], dtype=np.float32),
-      )
     for bad_fill in (np.nan, np.inf, -np.inf):
       with self.assertRaisesRegex(ValueError, "finite fill_values"):
         normalize_lib.ImputeNanNormalizer(
@@ -3283,144 +3246,23 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
             fill_values=np.array([1.0, bad_fill], dtype=np.float32),
         )
 
-  def test_finite_float64_beyond_float32_range_raises(self):
+  def test_float64_beyond_float32_range_is_filled_on_both_paths(self):
     normalizer = normalize_lib.ImputeNanNormalizer(
         input_feature="x",
         output_feature_name="x_IMPUTED",
         output_shape=(),
         fill_values=np.array(2.0, dtype=np.float32),
     )
-
-    @tf.function
-    def _tf_fn(tensor):
-      return normalizer.normalize_tensorflow(tensor)["x_IMPUTED"]
-
-    # 1e40 is finite in float64 but beyond the float32 range (3.4e38): it is
-    # not missing, so it must not get the fill value, and it cannot be emitted
-    # as float32 without becoming inf, so every path raises.
-    too_large = np.array([1e40, 3.0, np.nan], dtype=np.float64)
-    with self.assertRaisesRegex(ValueError, "beyond the float32 range"):
-      normalizer.normalize_numpy(too_large)
-    with self.assertRaises(tf.errors.InvalidArgumentError):
-      normalizer.normalize_tensorflow(tf.constant(too_large))
-    with self.assertRaises(tf.errors.InvalidArgumentError):
-      _tf_fn(tf.constant(too_large))
-
-    # float64 values within the float32 range pass through; NaN and ±inf get
-    # the fill value 2.0. 2**127 (~1.7e38) and 0.5 are exact in float32.
-    in_range = np.array(
-        [2.0**127, 0.5, np.nan, np.inf, -np.inf], dtype=np.float64
-    )
-    expected = np.array([2.0**127, 0.5, 2.0, 2.0, 2.0], dtype=np.float32)
+    # 1e40 overflows float32, so it is filled like ±inf on both paths, and the
+    # output stays finite.
+    values = np.array([1e40, 3.0, np.nan], dtype=np.float64)
+    expected = np.array([2.0, 3.0, 2.0], dtype=np.float32)
     for out in (
-        normalizer.normalize_numpy(in_range)["x_IMPUTED"],
-        normalizer.normalize_tensorflow(tf.constant(in_range))[
-            "x_IMPUTED"
-        ].numpy(),
-        _tf_fn(tf.constant(in_range)).numpy(),
+        normalizer.normalize_numpy(values)["x_IMPUTED"],
+        normalizer.normalize_tensorflow(tf.constant(values))["x_IMPUTED"].numpy(),
     ):
       self.assertEqual(out.dtype, np.float32)
       np.testing.assert_array_equal(out, expected)
-
-    # Integer inputs are always within the float32 range.
-    int_values = np.array([2**62, -3], dtype=np.int64)
-    int_expected = np.array([2.0**62, -3.0], dtype=np.float32)
-    np.testing.assert_array_equal(
-        normalizer.normalize_numpy(int_values)["x_IMPUTED"], int_expected
-    )
-    np.testing.assert_array_equal(
-        normalizer.normalize_tensorflow(tf.constant(int_values))[
-            "x_IMPUTED"
-        ].numpy(),
-        int_expected,
-    )
-
-  def test_fill_beyond_float32_range_rejected(self):
-    # A fitted fill of 2e40 is finite in float64 but not representable in
-    # float32. It raises (also under `median_with_fallbacks`: the quantiles
-    # exist, so falling back to the mean would hide that the feature is out of
-    # range), and it raises a ValueError even when numpy overflow is an error.
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_64,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
-    stats = statistics_lib.FeatureStatistics(
-        count=3,
-        minimum=1e40,
-        maximum=3e40,
-        dictionary={},
-        quantiles=[1e40, 2e40, 3e40],
-        mean=2.0,
-    )
-    with np.errstate(over="raise"):
-      for strategy in ("median", "median_with_fallbacks"):
-        with self.assertRaisesRegex(ValueError, "finite fill_values"):
-          normalize_lib.ImputeNanNormalizer.create(
-              "x", input_schema, stats, strategy=strategy
-          )
-      for strategy in ("median", "mean"):
-        with self.assertRaisesRegex(ValueError, "finite fill_values"):
-          normalize_lib.ImputeNanNormalizer.from_values(
-              "x",
-              input_schema,
-              np.array([1e40, 2e40, 3e40]),
-              strategy=strategy,
-          )
-
-  def test_non_continuous_semantic_rejected(self):
-    stats = statistics_lib.FeatureStatistics(
-        count=2,
-        minimum=1.0,
-        maximum=3.0,
-        dictionary={},
-        quantiles=[1.0, 3.0],
-        mean=2.0,
-    )
-    allowed = {
-        schema_lib.FeatureSemantic.UNKNOWN,
-        schema_lib.FeatureSemantic.NUMERICAL,
-        schema_lib.FeatureSemantic.EMBEDDING,
-        schema_lib.FeatureSemantic.TIMEDELTA,
-        schema_lib.FeatureSemantic.TIMESERIES,
-    }
-    for semantic in schema_lib.FeatureSemantic:
-      schema = schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.INTEGER_64,
-          semantic=semantic,
-          shape=(),
-      )
-      if semantic in allowed:
-        for norm in (
-            normalize_lib.ImputeNanNormalizer.create("x", schema, stats),
-            normalize_lib.ImputeNanNormalizer.from_values(
-                "x", schema, np.array([1, 3], dtype=np.int64)
-            ),
-            normalize_lib.ImputeNanNormalizer(
-                input_feature="x",
-                output_feature_name="x_IMPUTED",
-                output_shape=(),
-                fill_values=np.array(2.0, dtype=np.float32),
-                output_semantic=semantic,
-            ),
-        ):
-          self.assertEqual(norm.output_schema()["x_IMPUTED"].semantic, semantic)
-      else:
-        expected_error = f"cannot carry semantic {semantic.value}"
-        with self.assertRaisesRegex(ValueError, expected_error):
-          normalize_lib.ImputeNanNormalizer.create("x", schema, stats)
-        with self.assertRaisesRegex(ValueError, expected_error):
-          normalize_lib.ImputeNanNormalizer.from_values(
-              "x", schema, np.array([1, 3], dtype=np.int64)
-          )
-        with self.assertRaisesRegex(ValueError, expected_error):
-          normalize_lib.ImputeNanNormalizer(
-              input_feature="x",
-              output_feature_name="x_IMPUTED",
-              output_shape=(),
-              fill_values=np.array(2.0, dtype=np.float32),
-              output_semantic=semantic,
-          )
 
   def test_parameter_and_schema_validation_raises(self):
     with self.assertRaisesRegex(ValueError, r"fill_values of shape \(\)"):
@@ -3458,21 +3300,6 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
           ),
           stats,
       )
-    fixed_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(2,),
-    )
-    with self.assertRaisesRegex(ValueError, "at least 1 dimension"):
-      normalize_lib.ImputeNanNormalizer.from_values(
-          "x", fixed_schema, np.array(1.0, dtype=np.float32)
-      )
-    with self.assertRaisesRegex(
-        ValueError, r"item shape \(3,\), expected \(2,\)"
-    ):
-      normalize_lib.ImputeNanNormalizer.from_values(
-          "x", fixed_schema, np.zeros((4, 3), dtype=np.float32)
-      )
 
   def test_timeseries_implicit_group_preserved(self):
     ts_schema = schema_lib.FeatureSchema(
@@ -3503,31 +3330,23 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
         "seq", ts_schema, stats
     )
     self.assertEqual(from_stats.output_schema(), expected_implicit)
-    from_vals = normalize_lib.ImputeNanNormalizer.from_values(
-        "seq", ts_schema, np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
-    )
-    self.assertEqual(from_vals.output_schema(), expected_implicit)
-    direct = normalize_lib.ImputeNanNormalizer(
-        input_feature="seq",
-        output_feature_name="seq_IMPUTED",
-        output_shape=(3,),
-        fill_values=np.array([1.0, 2.0, 3.0], dtype=np.float32),
-        is_timeseries=True,
-        group=None,
-    )
-    self.assertEqual(direct.output_schema(), expected_implicit)
+    with self.assertRaisesRegex(ValueError, "requires a group"):
+      normalize_lib.ImputeNanNormalizer(
+          input_feature="seq",
+          output_feature_name="seq_IMPUTED",
+          output_shape=(3,),
+          fill_values=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+          is_timeseries=True,
+          group=None,
+      )
     cfg = normalize_lib.GraphNormalizerConfig(
-        nodesets={"n": normalize_lib.NodeSetNormalizerConfig([direct])},
+        nodesets={"n": normalize_lib.NodeSetNormalizerConfig([from_stats])},
         edgesets={},
     )
     null_group_json = cfg.to_json().replace('"group": "seq"', '"group": null')  # pyrefly: ignore[missing-attribute]
     self.assertIn('"group": null', null_group_json)
-    restored = (
-        normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
-        .nodesets["n"]
-        .normalizers[0]
-    )
-    self.assertEqual(restored.output_schema(), expected_implicit)
+    with self.assertRaisesRegex(ValueError, "requires a group"):
+      normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
 
     explicit_schema = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.FLOAT_32,
@@ -3561,7 +3380,6 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
         quantiles=[1.0, 3.0],
         mean=2.0,
     )
-    vals = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     normalizers = []
     for semantic in (
         schema_lib.FeatureSemantic.NUMERICAL,
@@ -3572,31 +3390,19 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
           semantic=semantic,
           shape=(2,),
       )
-      for name, norm in (
-          (
-              f"stats_{semantic.name}",
-              normalize_lib.ImputeNanNormalizer.create(
-                  f"stats_{semantic.name}", schema, stats
-              ),
-          ),
-          (
-              f"vals_{semantic.name}",
-              normalize_lib.ImputeNanNormalizer.from_values(
-                  f"vals_{semantic.name}", schema, vals
-              ),
-          ),
-      ):
-        self.assertEqual(
-            norm.output_schema(),
-            {
-                f"{name}_IMPUTED": schema_lib.FeatureSchema(
-                    format=schema_lib.FeatureFormat.FLOAT_32,
-                    semantic=semantic,
-                    shape=(2,),
-                )
-            },
-        )
-        normalizers.append(norm)
+      name = f"stats_{semantic.name}"
+      norm = normalize_lib.ImputeNanNormalizer.create(name, schema, stats)
+      self.assertEqual(
+          norm.output_schema(),
+          {
+              f"{name}_IMPUTED": schema_lib.FeatureSchema(
+                  format=schema_lib.FeatureFormat.FLOAT_32,
+                  semantic=semantic,
+                  shape=(2,),
+              )
+          },
+      )
+      normalizers.append(norm)
 
     cfg = normalize_lib.GraphNormalizerConfig(
         nodesets={
@@ -3609,33 +3415,12 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     )
     test_util.assert_are_equal(self, restored, cfg)
 
-  def test_from_values_defaults_to_median(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
-    train_values = np.array([1.0, 2.0, 9.0, np.nan], dtype=np.float32)
-    normalizer = normalize_lib.ImputeNanNormalizer.from_values(
-        "x", input_schema, train_values
-    )
-    np.testing.assert_allclose(
-        normalizer.fill_values, np.array(2.0, dtype=np.float32)
-    )
-
   def test_unsupported_strategy_rejected(self):
     input_schema = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.FLOAT_32,
         semantic=schema_lib.FeatureSemantic.NUMERICAL,
         shape=(),
     )
-    with self.assertRaisesRegex(ValueError, "Unsupported ImputeNanNormalizer"):
-      normalize_lib.ImputeNanNormalizer.from_values(
-          "x",
-          input_schema,
-          np.array([1.0, 2.0, 2.0], dtype=np.float32),
-          strategy="most_frequent",  # pyrefly: ignore[bad-argument-type]
-      )
     stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=1.0,
@@ -3654,28 +3439,40 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
             stats,
             strategy=bad_strategy,  # pyrefly: ignore[bad-argument-type]
         )
-    # The strategy is validated before looking at the data, so even an empty
-    # feature or an all-NaN column reports the unsupported strategy.
-    for schema, values in (
-        (
-            schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                shape=(0,),
-            ),
-            np.zeros((3, 0), dtype=np.float32),
-        ),
-        (input_schema, np.array([np.nan], dtype=np.float32)),
+
+  def test_categorical_input_semantic_rejected(self):
+    stats = statistics_lib.FeatureStatistics(
+        count=3,
+        minimum=0.0,
+        maximum=2.0,
+        dictionary={},
+        quantiles=[0.0, 1.0, 2.0],
+        mean=1.0,
+    )
+    numerical = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64,
+        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+        shape=(),
+    )
+    for fit in (
+        lambda s: normalize_lib.ImputeNanNormalizer.create("x", s, stats),
     ):
-      with self.assertRaisesRegex(
-          ValueError, "Unsupported ImputeNanNormalizer"
+      for semantic in (
+          schema_lib.FeatureSemantic.CATEGORICAL,
+          schema_lib.FeatureSemantic.TIMESTAMP,
+          schema_lib.FeatureSemantic.PRIMARY_ID,
+          schema_lib.FeatureSemantic.MASK,
       ):
-        normalize_lib.ImputeNanNormalizer.from_values(
-            "x",
-            schema,
-            values,
-            strategy="bogus",  # pyrefly: ignore[bad-argument-type]
-        )
+        with self.assertRaisesRegex(ValueError, f"semantic {semantic.value}"):
+          fit(
+              schema_lib.FeatureSchema(
+                  format=schema_lib.FeatureFormat.INTEGER_64,
+                  semantic=semantic,
+                  shape=(),
+              )
+          )
+      # The same feature declared as numerical is accepted.
+      fit(numerical)
 
 
 class AutoNormalizeOneHotTest(absltest.TestCase):

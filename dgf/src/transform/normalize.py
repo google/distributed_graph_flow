@@ -995,7 +995,7 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
   out-of-vocabulary or out-of-range indices encode as all zeros. With
   `drop_if_binary=True`, a feature with `num_categories == 2` is instead
   committed to a single indicator column (`value == 1`); a value outside
-  `[0, 2)` then raises instead of silently looking like category `0`.
+  `[0, 2)` then raises in `normalize_numpy` and `normalize_tensorflow`.
 
   Usage example:
 
@@ -1022,9 +1022,8 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
       False (default), it emits a `(..., 2)` vector and unseen values encode as
       zeros like any other out-of-range index.
     is_timeseries: Whether the feature is a timeseries.
-    group: Feature group name emitted on the output schema. When `is_timeseries`
-      is True and `group` is None, defaults to `input_feature` (its implicit
-      sequence group).
+    group: Feature group of the output. Required for a timeseries; the
+      factories set it to the input's group, or else the input feature name.
   """
 
   num_categories: int
@@ -1036,8 +1035,13 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
   type: str = dataclasses.field(default="OneHotNormalizer", init=False)
 
   def __post_init__(self):
+    # A renamed timeseries output needs the group of its input; the factories
+    # set it, so a missing group means a hand-built or edited config.
     if self.is_timeseries and self.group is None:
-      self.group = self.input_feature
+      raise ValueError(
+          f"OneHotNormalizer for timeseries feature '{self.input_feature}'"
+          " requires a group; use `create`, or set `group`."
+      )
     if self.num_categories < 1:
       raise ValueError(
           "OneHotNormalizer requires num_categories >= 1, got"
@@ -1085,14 +1089,6 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
 
     Returns:
       A configured `OneHotNormalizer`.
-
-    Raises:
-      ValueError: If `input_schema` is not static-shape INTEGER or BOOL,
-        `num_categories` cannot be resolved or is `< 1`, `input_stats` is empty
-        or has a non-finite maximum when inferring `num_categories`, the
-        resolved category count exceeds `max_one_hot_categories`, or
-        `drop_if_binary=True` is paired with out-of-range statistics on a
-        binary feature.
     """
     if (
         not input_schema.format.is_integer()
@@ -1113,15 +1109,13 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
           f" {max_one_hot_categories}."
       )
 
+    inferred_from_stats = False
     if num_categories is not None:
       resolved_categories = num_categories
-      category_source = "explicit"
     elif input_schema.num_categorical_values is not None:
       resolved_categories = input_schema.num_categorical_values
-      category_source = "schema"
     elif input_schema.format == schema_lib.FeatureFormat.BOOL:
       resolved_categories = 2
-      category_source = "bool"
     elif input_stats is not None:
       if input_stats.count == 0 or not math.isfinite(input_stats.maximum):
         raise ValueError(
@@ -1130,8 +1124,15 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
             " num_categories for OneHotNormalizer. Provide explicit"
             " `num_categories` or set `input_schema.num_categorical_values`."
         )
-      resolved_categories = max(1, round(input_stats.maximum) + 1)
-      category_source = "stats"
+      resolved_categories = round(input_stats.maximum) + 1
+      if resolved_categories < 1:
+        raise ValueError(
+            f"Feature '{feature_name}' has no non-negative value in"
+            f" input_stats (maximum={input_stats.maximum}), e.g. only -1"
+            " sentinels; cannot infer num_categories for OneHotNormalizer."
+            " Drop the feature or pass `num_categories`."
+        )
+      inferred_from_stats = True
     else:
       raise ValueError(
           f"Cannot infer num_categories for feature '{feature_name}'; provide"
@@ -1148,24 +1149,20 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
         max_one_hot_categories is not None
         and resolved_categories > max_one_hot_categories
     ):
-      if category_source == "stats":
-        hint = (
-            "set `input_schema.num_categorical_values`, map sparse/hashed IDs"
-            " with `DictionaryIndexNormalizer` (or disable"
-            " `categorical_one_hot` to use learned embeddings), or increase"
-            " `max_one_hot_categories`"
-        )
-      else:
-        hint = (
-            "disable `categorical_one_hot` to use learned embeddings over"
-            " integer indices, or increase `max_one_hot_categories` (or pass"
-            " `max_one_hot_categories=None`)"
-        )
+      # Only a count inferred from the max of raw integer IDs can be fixed by
+      # indexing them densely.
+      index_hint = (
+          " set `input_schema.num_categorical_values`, map sparse/hashed IDs"
+          " with `DictionaryIndexNormalizer`,"
+          if inferred_from_stats
+          else ""
+      )
       raise ValueError(
           f"Feature '{feature_name}' resolved to {resolved_categories}"
           " categories, which exceeds max_one_hot_categories="
           f"{max_one_hot_categories}. To avoid allocating a very wide dense"
-          f" array per entity, {hint}."
+          f" array per entity,{index_hint} disable `categorical_one_hot` to"
+          " use learned embeddings, or increase `max_one_hot_categories`."
       )
 
     is_binary = drop_if_binary and resolved_categories == 2
@@ -1245,43 +1242,6 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
     return {self.output_feature_name: encoded}
 
 
-# Semantics that the float32 output of `ImputeNanNormalizer` can carry. The
-# other semantics promise something a float
-# output cannot be: an int64 index (CATEGORICAL, PRIMARY_ID), an int64
-# timestamp, a boolean mask, or text bytes. UNKNOWN is the schema default.
-_CONTINUOUS_SEMANTICS = frozenset({
-    schema_lib.FeatureSemantic.UNKNOWN,
-    schema_lib.FeatureSemantic.NUMERICAL,
-    schema_lib.FeatureSemantic.EMBEDDING,
-    schema_lib.FeatureSemantic.TIMEDELTA,
-    schema_lib.FeatureSemantic.TIMESERIES,
-})
-
-
-def _check_continuous_semantic(
-    normalizer_name: str,
-    feature_name: str,
-    semantic: schema_lib.FeatureSemantic,
-) -> None:
-  """Raises if `semantic` cannot describe a continuous float32 output.
-
-  Args:
-    normalizer_name: Normalizer class name, used in the error message.
-    feature_name: Input feature name, used in the error message.
-    semantic: The semantic that would be emitted on the output schema.
-
-  Raises:
-    ValueError: If `semantic` is not in `_CONTINUOUS_SEMANTICS`.
-  """
-  if semantic not in _CONTINUOUS_SEMANTICS:
-    allowed = sorted(s.value for s in _CONTINUOUS_SEMANTICS)
-    raise ValueError(
-        f"{normalizer_name} emits continuous float32 values, which cannot"
-        f" carry semantic {semantic.value} (feature '{feature_name}');"
-        f" expected one of {allowed}."
-    )
-
-
 def _validate_fixed_numeric_schema(
     feature_name: str,
     input_schema: schema_lib.FeatureSchema,
@@ -1296,9 +1256,21 @@ def _validate_fixed_numeric_schema(
         f"Feature '{feature_name}' has format '{input_schema.format}', but"
         f" {normalizer_name} only supports INTEGER or FLOAT features."
     )
-  _check_continuous_semantic(
-      normalizer_name, feature_name, input_schema.semantic
-  )
+  # The output is float32, which cannot be an index, ID, timestamp, or mask.
+  if input_schema.semantic not in (
+      schema_lib.FeatureSemantic.UNKNOWN,
+      schema_lib.FeatureSemantic.NUMERICAL,
+      schema_lib.FeatureSemantic.EMBEDDING,
+      schema_lib.FeatureSemantic.TIMEDELTA,
+      schema_lib.FeatureSemantic.TIMESERIES,
+  ):
+    raise ValueError(
+        f"{normalizer_name} outputs continuous float32 values, so feature"
+        f" '{feature_name}' with semantic {input_schema.semantic.value} cannot"
+        " be normalized by it. Use OneHotNormalizer or"
+        " DictionaryIndexNormalizer for categorical features, or keep the"
+        " feature raw."
+    )
   if not input_schema.is_static_shape():
     raise ValueError(
         f"Feature '{feature_name}' has dynamic shape {input_schema.shape};"
@@ -1309,118 +1281,41 @@ def _validate_fixed_numeric_schema(
   return tuple(int(dim) for dim in input_schema.shape if dim is not None)
 
 
-def _validate_fit_values(
-    feature_name: str,
-    schema_shape: tuple[int, ...] | None,
-    values: np.ndarray,
-) -> tuple[np.ndarray, tuple[int, ...]]:
-  """Validates training values and returns them as float64 plus item shape.
-
-  Args:
-    feature_name: Name of the feature, used in error messages.
-    schema_shape: Item shape from the schema, or None to infer it from values.
-    values: Array of shape `(num_entities, *feature_shape)`.
-
-  Returns:
-    A `(vals, output_shape)` tuple where `vals` is a float64 copy of `values`
-    with NaN and ±inf replaced by NaN.
-
-  Raises:
-    ValueError: If `values` is not a dense integer/float array with at least one
-      dimension, or its item shape does not match `schema_shape`.
-  """
-  arr = np.asarray(values)
-  if arr.ndim < 1 or not (
-      np.issubdtype(arr.dtype, np.integer)
-      or np.issubdtype(arr.dtype, np.floating)
-  ):
-    raise ValueError(
-        f"Feature '{feature_name}' must be a dense integer or float array with"
-        f" at least 1 dimension, got dtype={arr.dtype}, shape={arr.shape}."
-    )
-  item_shape = tuple(int(dim) for dim in arr.shape[1:])
-  output_shape = schema_shape if schema_shape is not None else item_shape
-  if item_shape != output_shape:
-    raise ValueError(
-        f"Feature '{feature_name}' values have item shape {item_shape},"
-        f" expected {output_shape}."
-    )
-  vals = arr.astype(np.float64)
-  return np.where(np.isfinite(vals), vals, np.nan), output_shape
-
-
-def _check_param_shape(
-    normalizer_name: str,
-    feature_name: str,
-    param_name: str,
-    param: np.ndarray,
-    output_shape: tuple[int, ...],
-) -> None:
-  """Raises if a per-element parameter does not have shape `output_shape`.
-
-  Without this check a wrongly shaped parameter (e.g. from a hand-edited JSON
-  config) would silently broadcast across entities.
-
-  Args:
-    normalizer_name: Normalizer class name, used in the error message.
-    feature_name: Input feature name, used in the error message.
-    param_name: Parameter name (e.g. `mean`), used in the error message.
-    param: The parameter array to check.
-    output_shape: The expected per-entity shape.
-
-  Raises:
-    ValueError: If `param.shape != output_shape`.
-  """
-  if param.shape != tuple(output_shape):
-    raise ValueError(
-        f"{normalizer_name} for feature '{feature_name}' expects {param_name}"
-        f" of shape {tuple(output_shape)}, got {param.shape}."
-    )
-
-
 @normalizer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(kw_only=True)
 class ImputeNanNormalizer(AbstractFeatureNormalizer):
   """Replaces non-finite (NaN and ±inf) entries in numeric features.
 
-  Supports creating scalar fills from `FeatureStatistics` (`create`) or exact
-  per-channel fills (`median`, `mean`, `zero`) from an array of training values
-  (`from_values`).
-
-  The output is float32 and always finite. A finite float64 input beyond the
-  float32 range (`|x| > 3.4e38`) is neither missing nor representable, so
-  normalization raises (`ValueError` in NumPy, `InvalidArgumentError` in
-  TensorFlow) instead of emitting ±inf or substituting the fill value. A
-  fitted fill value beyond the float32 range raises `ValueError` as well.
+  `create` takes one scalar fill from `FeatureStatistics`. For a fill per
+  channel, compute `fill_values` and construct the normalizer directly.
 
   Usage example:
 
   ```python
-  normalizer = dgf.transform.ImputeNanNormalizer.from_values(
+  normalizer = dgf.transform.ImputeNanNormalizer.create(
       "score",
       dgf.data.FeatureSchema(
           format=dgf.data.FeatureFormat.FLOAT_32,
           semantic=dgf.data.FeatureSemantic.NUMERICAL,
           shape=(2,),
       ),
-      train_values,
+      feature_stats,
       strategy="median",
   )
   outputs = normalizer.normalize_numpy(test_values)
   ```
 
   Attributes:
-    output_feature_name: Name of the imputed float32 output feature.
+    output_feature_name: Name of the imputed output feature. The input may be
+      any numeric feature; the output is float32.
     output_shape: Static shape of each entity's feature value.
     fill_values: Finite float32 array of shape `output_shape` substituted where
       inputs are NaN or ±inf.
-    output_semantic: Feature semantic emitted on the output schema (preserved
-      from `input_schema.semantic` in `create` and `from_values`).
+    output_semantic: Semantic of the output feature, taken from the input.
     is_timeseries: Whether the feature is a timeseries.
-    group: Feature group name emitted on the output schema. When `is_timeseries`
-      is True and `group` is None, defaults to `input_feature` (its implicit
-      sequence group).
+    group: Feature group of the output. Required for a timeseries; `create`
+      sets it to the input's group, or else the input feature name.
   """
 
   output_feature_name: str
@@ -1428,8 +1323,7 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
   fill_values: np.ndarray = dataclasses.field(
       metadata=dataclasses_json.config(
           encoder=lambda x: np.asarray(x, dtype=np.float32).tolist(),
-          # `__post_init__` casts to float32 and validates the range.
-          decoder=lambda x: np.asarray(x, dtype=np.float64),
+          decoder=lambda x: np.asarray(x, dtype=np.float32),
       )
   )
   output_semantic: schema_lib.FeatureSemantic = (
@@ -1440,27 +1334,25 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
   type: str = dataclasses.field(default="ImputeNanNormalizer", init=False)
 
   def __post_init__(self):
+    # See `OneHotNormalizer.__post_init__` for why a timeseries needs a group.
     if self.is_timeseries and self.group is None:
-      self.group = self.input_feature
-    _check_continuous_semantic(
-        "ImputeNanNormalizer", self.input_feature, self.output_semantic
-    )
-    # A fill beyond the float32 range overflows to ±inf here and is rejected
-    # by the finiteness check below, so numpy's overflow warning is redundant.
-    with np.errstate(over="ignore"):
-      self.fill_values = np.asarray(self.fill_values, dtype=np.float32)
-    _check_param_shape(
-        "ImputeNanNormalizer",
-        self.input_feature,
-        "fill_values",
-        self.fill_values,
-        self.output_shape,
-    )
+      raise ValueError(
+          f"ImputeNanNormalizer for timeseries feature '{self.input_feature}'"
+          " requires a group; use `create`, or set `group`."
+      )
+    # create builds a float64 fill and direct construction may pass a list, so
+    # cast here for every path; a float64 fill would make the output float64.
+    self.fill_values = np.asarray(self.fill_values, dtype=np.float32)
+    if self.fill_values.shape != tuple(self.output_shape):
+      raise ValueError(
+          f"ImputeNanNormalizer for feature '{self.input_feature}' expects"
+          f" fill_values of shape {tuple(self.output_shape)}, got"
+          f" {self.fill_values.shape}."
+      )
     if not np.isfinite(self.fill_values).all():
       raise ValueError(
           f"ImputeNanNormalizer for feature '{self.input_feature}' requires"
-          " finite fill_values (no NaN or ±inf, and |fill| <= 3.4e38 so it is"
-          " representable in float32)."
+          " finite fill_values."
       )
 
   @classmethod
@@ -1546,79 +1438,12 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
           f"Unsupported ImputeNanNormalizer.create strategy '{strategy}'."
       )
 
-    # Kept in float64 here: `__post_init__` casts to float32 and rejects a
-    # fill beyond the float32 range.
-    fill_values = np.full(output_shape, scalar_fill, dtype=np.float64)
+    fill_values = np.full(output_shape, scalar_fill, dtype=np.float32)
     return ImputeNanNormalizer(
         input_feature=feature_name,
         output_feature_name=f"{feature_name}_IMPUTED",
         output_shape=output_shape,
         fill_values=fill_values,
-        output_semantic=input_schema.semantic,
-        is_timeseries=input_schema.is_timeseries,
-        group=_output_timeseries_group(feature_name, input_schema),
-    )
-
-  @classmethod
-  def from_values(
-      cls,
-      feature_name: str,
-      input_schema: schema_lib.FeatureSchema,
-      values: np.ndarray,
-      *,
-      strategy: Literal["median", "mean", "zero"] = "median",
-  ) -> "ImputeNanNormalizer":
-    """Fits per-column non-finite replacement statistics from training values.
-
-    Args:
-      feature_name: Name of the numeric input feature.
-      input_schema: Schema of the input feature (static-shape INTEGER or FLOAT).
-      values: Array of shape `(num_entities, *feature_shape)` used to fit
-        per-column fill values. NaN and ±inf entries are ignored when fitting.
-        For pre-padded timeseries features, statistics are computed across all
-        finite entries per position (including numeric padding such as `0.0`),
-        so pad missing steps with `NaN` if padding should be excluded.
-      strategy: Imputation strategy (`median`, `mean`, or `zero`; defaults to
-        `median`).
-
-    Returns:
-      A fitted `ImputeNanNormalizer`.
-    """
-    if strategy not in ("median", "mean", "zero"):
-      raise ValueError(
-          f"Unsupported ImputeNanNormalizer strategy '{strategy}'; expected"
-          " 'median', 'mean', or 'zero'."
-      )
-    schema_shape = _validate_fixed_numeric_schema(
-        feature_name, input_schema, "ImputeNanNormalizer"
-    )
-    vals, output_shape = _validate_fit_values(
-        feature_name, schema_shape, values
-    )
-    num_cols = int(np.prod(output_shape, dtype=np.int64))
-    flat_f64 = vals.reshape(vals.shape[0], num_cols)
-
-    if num_cols == 0 or strategy == "zero":
-      flat_fill = np.zeros(num_cols, dtype=np.float64)
-    else:
-      if flat_f64.shape[0] == 0 or np.isnan(flat_f64).all(axis=0).any():
-        raise ValueError(
-            f"Feature '{feature_name}' has a column that is entirely non-finite"
-            f" (NaN/±inf) and cannot be imputed with strategy='{strategy}'."
-        )
-      # A float64 overflow here yields a non-finite fill, which
-      # `__post_init__` rejects.
-      with np.errstate(over="ignore"):
-        if strategy == "median":
-          flat_fill = np.nanmedian(flat_f64, axis=0)
-        else:
-          flat_fill = np.nanmean(flat_f64, axis=0)
-
-    return ImputeNanNormalizer(
-        input_feature=feature_name,
-        output_feature_name=f"{feature_name}_IMPUTED",
-        output_shape=output_shape,
-        fill_values=flat_fill.reshape(output_shape),
         output_semantic=input_schema.semantic,
         is_timeseries=input_schema.is_timeseries,
         group=_output_timeseries_group(feature_name, input_schema),
@@ -1635,45 +1460,23 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
         )
     }
 
-  def _float32_range_message(self) -> str:
-    return (
-        f"Feature '{self.input_feature}' has finite values beyond the float32"
-        " range (|x| > 3.4e38). ImputeNanNormalizer emits float32 and neither"
-        " turns them into ±inf nor treats them as missing; rescale the"
-        " feature first."
-    )
-
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
-    # Finiteness is tested on the input before downcasting: a finite float64
-    # value beyond the float32 range is not missing, so it is not imputed, and
-    # it cannot be emitted either without becoming ±inf, so it raises.
-    val = np.asarray(value)
-    finite = np.isfinite(val)
+    # Cast first, as in normalize_tensorflow: a float64 value beyond the
+    # float32 range becomes ±inf and is filled, so the output stays finite.
     with np.errstate(over="ignore"):
-      cast = val.astype(np.float32)
-    if (finite & ~np.isfinite(cast)).any():
-      raise ValueError(self._float32_range_message())
-    fill = np.asarray(self.fill_values, dtype=np.float32)
-    return {self.output_feature_name: np.where(finite, cast, fill)}
+      val = value.astype(np.float32)
+    return {
+        self.output_feature_name: np.where(
+            np.isfinite(val), val, self.fill_values
+        )
+    }
 
   def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
-    val = tf.convert_to_tensor(value)
-    cast = tf.cast(val, tf.float32)
-    if val.dtype == tf.float64:
-      finite = tf.math.is_finite(val)
-      in_range = tf.reduce_all(
-          tf.logical_or(tf.logical_not(finite), tf.math.is_finite(cast))
-      )
-      check = tf.debugging.Assert(in_range, [self._float32_range_message()])
-      with tf.control_dependencies([check]):
-        cast = tf.identity(cast)
-    else:
-      # Narrower floats and integers are always within the float32 range.
-      finite = tf.math.is_finite(cast)
+    val = tf.cast(value, tf.float32)
     fill = tf.broadcast_to(
-        tf.constant(self.fill_values, dtype=tf.float32), tf.shape(cast)
+        tf.constant(self.fill_values, dtype=tf.float32), tf.shape(val)
     )
-    return {self.output_feature_name: tf.where(finite, cast, fill)}
+    return {self.output_feature_name: tf.where(tf.math.is_finite(val), val, fill)}
 
 
 @normalizer_registry.register
