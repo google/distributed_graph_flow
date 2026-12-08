@@ -268,3 +268,9 @@ class CoreModel(nn.Module):
   ) -> jax.Array:
     """Computes embeddings for target nodes."""
     return self.trg_encoder((graph, offset), training=False)
+
+  def call_embeddings_to_logits(
+      self, src_embedding: jax.Array, trg_embedding: jax.Array
+  ) -> jax.Array:
+    """Computes edge logits from paired source and target embeddings."""
+    return self._embeddings_to_logits(src_embedding, trg_embedding)

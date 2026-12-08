@@ -34,7 +34,9 @@ from dgf.src.io import jax as jax_lib
 from dgf.src.io import tf as io_tf_lib
 from dgf.src.learning.ten_lines import common
 from dgf.src.learning.ten_lines import evaluation
+from dgf.src.learning.ten_lines import inference
 from dgf.src.learning.ten_lines import link_prediction_core_model
+from dgf.src.learning.ten_lines import link_prediction_dataset
 from dgf.src.learning.ten_lines import report
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
@@ -42,7 +44,6 @@ from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import schema as schema_transform_lib
 from dgf.src.util import log
-from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
 from dgf.src.util import util_ext
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
@@ -143,6 +144,7 @@ class ModelLiveResource:
   apply_core_model: Callable[[InferenceBatch], jnp.ndarray]
   apply_encoder_source: Callable[[object, jax.Array], jax.Array]
   apply_encoder_target: Callable[[object, jax.Array], jax.Array]
+  apply_embeddings_to_logits: Callable[[jax.Array, jax.Array], jax.Array]
   source_normalized_schema: schema_lib.GraphSchema
   target_normalized_schema: schema_lib.GraphSchema
   source_normalizer: normalize_lib.GraphNormalizer
@@ -283,30 +285,12 @@ def _rename_spec(spec: Any, name: str) -> Any:
   raise ValueError(f"Unsupported spec type: {type(spec)}")
 
 
-def _seed_timestamp_kwargs(
-    normalizer: normalize_lib.GraphNormalizer,
-    merged: in_memory_graph.InMemoryGraph,
-    merge_offsets: dict[str, np.ndarray],
-    schema: schema_lib.GraphSchema,
-    seed_timestamps: np.ndarray | None,
-) -> dict[str, dict[str, np.ndarray]]:
-  """Builds the `seed_timestamps` kwarg for `normalize_numpy`, if accepted."""
-  if "seed_timestamps" not in normalizer.accepted_kwargs:
-    return {}
-  if seed_timestamps is None:
-    raise ValueError(
-        "The normalizer requires `seed_timestamps`, but none were provided."
-        " Pass `edge_timestamps` (predict) or `node_timestamps`"
-        " (predict_embedding)."
-    )
-  return {
-      "seed_timestamps": temporal_util.expand_batch_seed_timestamps(
-          sample=merged,
-          merge_offsets=merge_offsets,
-          schema=schema,
-          seed_timestamps=np.asarray(seed_timestamps).reshape(-1),
-      )
-  }
+def _pad_embeddings(embedding: jax.Array, padded_size: int) -> jax.Array:
+  """Zero-pads a 2D embedding array along axis 0 to a static size."""
+  num_seeds = embedding.shape[0]
+  if num_seeds == padded_size:
+    return embedding
+  return jnp.pad(embedding, ((0, padded_size - num_seeds), (0, 0)))
 
 
 class LinkPredictionModel(common.Model):
@@ -453,11 +437,23 @@ class LinkPredictionModel(common.Model):
             method=core_model.call_trg_encoder,
         )
 
+      @jax.jit
+      def apply_embeddings_to_logits(
+          src_embedding: jax.Array, trg_embedding: jax.Array
+      ):
+        return core_model.apply(
+            self._data.model_params,  # pyrefly: ignore[bad-argument-type]
+            src_embedding,
+            trg_embedding,
+            method=core_model.call_embeddings_to_logits,
+        )
+
       self._live = ModelLiveResource(
           core_model=core_model,
           apply_core_model=apply_core_model,
           apply_encoder_source=apply_encoder_source,
           apply_encoder_target=apply_encoder_target,
+          apply_embeddings_to_logits=apply_embeddings_to_logits,
           source_normalized_schema=source_normalized_schema,
           target_normalized_schema=target_normalized_schema,
           source_normalizer=source_normalizer,
@@ -532,66 +528,41 @@ class LinkPredictionModel(common.Model):
       If `all_combinations` is True, returns an array `p` of shape
       `[len(source_node_idxs), len(target_node_idxs)]` with edge probabilities.
     """
-    if not all_combinations:
-      if len(target_node_idxs) % len(source_node_idxs) != 0:
-        raise ValueError(
-            "`len(target_node_idxs)` must be divisible by"
-            " `len(source_node_idxs)` when `all_combinations=False`"
-        )
-
-    prediction_list = []
-    for batch in self.predict_batch(
-        graph,
-        source_node_idxs,
-        target_node_idxs,
-        all_combinations=all_combinations,
-        edge_timestamps=edge_timestamps,
-        verbose=verbose,
-    ):
-      prediction_list.append(batch.predictions)
-
-    predictions = np.concatenate(prediction_list, axis=0)
+    predictions = inference.collect_arrays_on_host(
+        (
+            batch.predictions
+            for batch in self.predict_batch(
+                graph,
+                source_node_idxs,
+                target_node_idxs,
+                all_combinations=all_combinations,
+                edge_timestamps=edge_timestamps,
+                verbose=verbose,
+                to_host=False,
+            )
+        ),
+        empty_shape=(0,),
+    )
 
     if all_combinations:
       return predictions.reshape(len(source_node_idxs), len(target_node_idxs))
     else:
       return predictions
 
-  def execute_with_split_on_error(
-      self, fn: Callable[..., Iterator[Any]], *args
-  ) -> Iterator[Any]:
-    """Executes `fn`, splitting inputs on `InsufficientPaddingError`.
-
-    Args:
-      fn: A callable yielding results from `*args`.
-      *args: Lists of equal length, representing batch elements.
-
-    Yields:
-      Results from `fn`.
-
-    Raises:
-      merge_lib.InsufficientPaddingError: If the error persists with a batch
-        size of 1.
-    """
-    try:
-      yield from fn(*args)
-    except merge_lib.InsufficientPaddingError:
-      if len(args[0]) <= 1:
-        raise
-      mid = len(args[0]) // 2
-      yield from self.execute_with_split_on_error(
-          fn, *[a[:mid] if a is not None else None for a in args]
-      )
-      yield from self.execute_with_split_on_error(
-          fn, *[a[mid:] if a is not None else None for a in args]
-      )
+  def _sampling_schema(self) -> schema_lib.GraphSchema:
+    """Gets the graph schema used by inference samplers."""
+    return link_prediction_dataset.sampling_schema(
+        self._data.schema,
+        self._data.task.target_edgeset,
+        mask_target_edgeset=not self._data.hparams.message_passing_on_target_edgeset,
+    )
 
   def _build_samplers(
       self, graph: in_memory_graph.InMemoryGraph
   ) -> tuple[in_memory_sampler_lib.Sampler, in_memory_sampler_lib.Sampler]:
     sampler_kwargs = {
         "graph": graph,
-        "schema": self._data.schema,
+        "schema": self._sampling_schema(),
         "batch_size": self._data.hparams.batch_size,
         "edgeset_to_mask": (
             self._data.task.target_edgeset
@@ -603,10 +574,126 @@ class LinkPredictionModel(common.Model):
     source_sampler = in_memory_sampler_lib.create_sampler(
         plan=self._data.source_sampling_plan, **sampler_kwargs
     )
-    target_sampler = in_memory_sampler_lib.create_sampler(
-        plan=self._data.target_sampling_plan, **sampler_kwargs
-    )
+    if self._data.source_sampling_plan == self._data.target_sampling_plan:
+      # Share the C++ adjacency index when source and target plans match.
+      target_sampler = source_sampler
+    else:
+      target_sampler = in_memory_sampler_lib.create_sampler(
+          plan=self._data.target_sampling_plan, **sampler_kwargs
+      )
     return source_sampler, target_sampler
+
+  def _should_cache_normalized_features(
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      num_examples: int,
+      *,
+      padded_nodes_per_batch: int,
+      num_cached_graphs: int = 1,
+  ) -> bool:
+    """Tests if normalizing the entire graph once is valid and worthwhile."""
+    live = self._get_live()
+    return inference.should_cache_normalized_features(
+        graph,
+        self._data.schema,
+        normalizers=(live.source_normalizer, live.target_normalizer),
+        normalized_schemas=(
+            live.source_normalized_schema,
+            live.target_normalized_schema,
+        ),
+        padded_nodes_per_batch=padded_nodes_per_batch,
+        batch_size=self._data.hparams.batch_size,
+        num_examples=num_examples,
+        temporal_sampling=self._data.temporal_sampling,
+        num_cached_graphs=num_cached_graphs,
+        allow_temporal_edge_only=True,
+    )
+
+  def _prepare_inference_samplers(
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      num_examples: int,
+  ) -> tuple[in_memory_sampler_lib.Sampler, in_memory_sampler_lib.Sampler, bool]:
+    """Builds padded source and target samplers, pre-normalizing if worthwhile."""
+    live = self._get_live()
+    batch_size = self._data.hparams.batch_size
+    source_padding = self._data.positive_source_padding
+    target_padding = self._data.positive_target_padding
+    padded_nodes_per_batch = sum(
+        node_pad.num_nodes or 0 for node_pad in source_padding.node_sets.values()
+    ) + sum(
+        node_pad.num_nodes or 0 for node_pad in target_padding.node_sets.values()
+    )
+    normalizers_equal = normalize_lib.normalizer_configs_equal(
+        self._data.source_normalizer_config,
+        self._data.target_normalizer_config,
+    )
+    is_normalized = self._should_cache_normalized_features(
+        graph,
+        num_examples,
+        padded_nodes_per_batch=padded_nodes_per_batch,
+        num_cached_graphs=1 if normalizers_equal else 2,
+    )
+    if not is_normalized:
+      source_sampler, target_sampler = self._build_samplers(graph)
+      return (
+          source_sampler.with_padding(source_padding),
+          target_sampler.with_padding(target_padding),
+          False,
+      )
+
+    # Normalize the full graph once so the sampler gathers ready features.
+    sampling_schema = self._sampling_schema()
+    src_norm_graph, src_sampler_schema = inference.prepare_prenormalized_graph(
+        graph,
+        live.source_normalizer,
+        live.source_normalized_schema,
+        sampling_schema,
+        temporal_sampling=self._data.temporal_sampling,
+    )
+    if normalizers_equal:
+      trg_norm_graph = src_norm_graph
+      trg_sampler_schema = src_sampler_schema
+    else:
+      trg_norm_graph, trg_sampler_schema = (
+          inference.prepare_prenormalized_graph(
+              graph,
+              live.target_normalizer,
+              live.target_normalized_schema,
+              sampling_schema,
+              temporal_sampling=self._data.temporal_sampling,
+          )
+      )
+    mask_edges = (
+        self._data.hparams.message_passing_on_target_edgeset
+        and not self._data.temporal_sampling
+    )
+    edgeset_to_mask = self._data.task.target_edgeset if mask_edges else None
+    padded_src_sampler = in_memory_sampler_lib.create_sampler(
+        graph=src_norm_graph,
+        plan=self._data.source_sampling_plan,
+        schema=src_sampler_schema,
+        batch_size=batch_size,
+        edgeset_to_mask=edgeset_to_mask,
+        padding=source_padding,
+    )
+    if (
+        trg_norm_graph is src_norm_graph
+        and self._data.source_sampling_plan == self._data.target_sampling_plan
+        and trg_sampler_schema == src_sampler_schema
+    ):
+      # Share the C++ adjacency index when source and target views match.
+      padded_trg_sampler = padded_src_sampler.with_padding(target_padding)
+    else:
+      padded_trg_sampler = in_memory_sampler_lib.create_sampler(
+          graph=trg_norm_graph,
+          plan=self._data.target_sampling_plan,
+          schema=trg_sampler_schema,
+          batch_size=batch_size,
+          edgeset_to_mask=edgeset_to_mask,
+          padding=target_padding,
+      )
+    return padded_src_sampler, padded_trg_sampler, True
 
   def predict_batch(
       self,
@@ -621,7 +708,7 @@ class LinkPredictionModel(common.Model):
       *,
       to_host: bool = True,
   ) -> Iterator[BatchPrediction]:
-    """Generate batches of predictions.
+    """Generates batches of predictions.
 
     Args:
       graph: The input graph.
@@ -633,7 +720,7 @@ class LinkPredictionModel(common.Model):
       source_sampler: Optional sampler for the source nodes.
       target_sampler: Optional sampler for the target nodes.
       to_host: If true, the predictions are transferred to the host as
-        `np.ndarray`. If false, the predictions stay on device as `jax.Array`,
+        np.ndarray. If false, the predictions stay on device as jax.Array,
         which avoids a device synchronization at each batch.
 
     Yields:
@@ -643,16 +730,6 @@ class LinkPredictionModel(common.Model):
 
     np_source_node_idxs = np.asarray(source_node_idxs)
     np_target_node_idxs = np.asarray(target_node_idxs)
-
-    mask_edges = (
-        self._data.hparams.message_passing_on_target_edgeset
-        and not self._data.temporal_sampling
-    )
-    edge_lookup = None
-    target_edgeset = self._data.task.target_edgeset
-    if mask_edges:
-      edge_set = graph.edge_sets[target_edgeset]
-      edge_lookup = util_ext.CreateEdgeIndexer(edge_set.adjacency)
 
     if all_combinations:
       # TODO(gbm): If all_combinations=true and the model is a two tower model,
@@ -673,8 +750,20 @@ class LinkPredictionModel(common.Model):
       else:
         flat_timestamps = None
     else:
+      num_sources = len(np_source_node_idxs)
       num_examples = len(np_target_node_idxs)
-      m = num_examples // len(np_source_node_idxs)
+      if (num_sources == 0) != (num_examples == 0):
+        raise ValueError(
+            "source_node_idxs and target_node_idxs must both be empty or both"
+            " be non-empty when all_combinations=False, got lengths"
+            f" {num_sources} and {num_examples}."
+        )
+      if num_sources > 0 and num_examples % num_sources != 0:
+        raise ValueError(
+            "len(target_node_idxs) must be divisible by len(source_node_idxs)"
+            " when all_combinations=False"
+        )
+      m = num_examples // num_sources if num_sources > 0 else 0
       flat_sources = np.repeat(np_source_node_idxs, m)
       flat_targets = np_target_node_idxs
       if edge_timestamps is not None:
@@ -688,23 +777,53 @@ class LinkPredictionModel(common.Model):
           "`edge_timestamps` must be provided in `predict()` /"
           " `predict_batch()` when `temporal_sampling=True`."
       )
+    if flat_timestamps is None and (
+        "seed_timestamps" in live.source_normalizer.accepted_kwargs
+        or "seed_timestamps" in live.target_normalizer.accepted_kwargs
+    ):
+      raise ValueError(
+          "The normalizer requires seed_timestamps, but none were provided."
+          " Pass edge_timestamps to predict() / predict_batch()."
+      )
 
-    source_nodeset = self._data.schema.edge_sets[
-        self._data.task.target_edgeset
-    ].source
-    target_nodeset = self._data.schema.edge_sets[
-        self._data.task.target_edgeset
-    ].target
+    if num_examples == 0:
+      return
 
     assert (source_sampler is None) == (target_sampler is None)
     if source_sampler is None:
-      source_sampler, target_sampler = self._build_samplers(graph)
-    assert source_sampler is not None
-    assert target_sampler is not None
+      padded_src_sampler, padded_trg_sampler, is_normalized = (
+          self._prepare_inference_samplers(graph, num_examples)
+      )
+    else:
+      assert target_sampler is not None
+      padded_src_sampler = source_sampler.with_padding(
+          self._data.positive_source_padding
+      )
+      padded_trg_sampler = target_sampler.with_padding(
+          self._data.positive_target_padding
+      )
+      is_normalized = False
+
+    target_edgeset = self._data.task.target_edgeset
+    source_nodeset = self._data.schema.edge_sets[target_edgeset].source
+    target_nodeset = self._data.schema.edge_sets[target_edgeset].target
+    batch_size = self._data.hparams.batch_size
+    sampling_schema = self._sampling_schema()
+
+    mask_edges = (
+        self._data.hparams.message_passing_on_target_edgeset
+        and not self._data.temporal_sampling
+    )
+    edge_lookup = None
+    if mask_edges:
+      edge_set = graph.edge_sets[target_edgeset]
+      edge_lookup = util_ext.CreateEdgeIndexer(edge_set.adjacency)
+
+    max_seeds = max(1, batch_size)
 
     generator = util.batch_indices_generator(
         np.arange(num_examples),
-        batch_size=self._data.hparams.batch_size,
+        batch_size=batch_size,
         drop_remainder=False,
         shuffle=False,
     )
@@ -714,116 +833,116 @@ class LinkPredictionModel(common.Model):
           desc="Inference",
           total=util.num_batches(
               num_examples,
-              batch_size=self._data.hparams.batch_size,
+              batch_size=batch_size,
               drop_remainder=False,
           ),
       )
 
-    source_graph_merger = merge_lib.GraphMerger(
-        schema=self._data.schema,
-        padding=self._data.positive_source_padding,
-        sentinel_offset=True,
-    )
-    target_graph_merger = merge_lib.GraphMerger(
-        schema=self._data.schema,
-        padding=self._data.positive_target_padding,
-        sentinel_offset=True,
-    )
+    def _generate_prepared_batches():
+      for batch_indices in generator:
+        batch_src = flat_sources[batch_indices]
+        batch_trg = flat_targets[batch_indices]
+        batch_timestamps = (
+            flat_timestamps[batch_indices]
+            if flat_timestamps is not None
+            else None
+        )
+        masked_edge_idxs = None
+        if mask_edges:
+          assert edge_lookup is not None
+          queries = np.stack([batch_src, batch_trg], axis=0)
+          masked_edge_idxs = edge_lookup.query_array(queries)
 
-    def merge_and_predict(
-        sub_src: np.ndarray,
-        sub_trg: np.ndarray,
-        sub_src_samples: list[in_memory_graph.InMemoryGraph],
-        sub_trg_samples: list[in_memory_graph.InMemoryGraph],
-        sub_timestamps: np.ndarray | None = None,
+        src_chunks = inference.sample_normalized_sub_batches(
+            padded_src_sampler,
+            batch_src,
+            schema=sampling_schema,
+            normalizer=live.source_normalizer,
+            target_nodeset=source_nodeset,
+            temporal_sampling=self._data.temporal_sampling,
+            is_normalized=is_normalized,
+            seed_timestamps=batch_timestamps,
+            masked_edge_idxs=masked_edge_idxs,
+            timestamp_feature=None,
+            padded_seed_count=max_seeds,
+        )
+        trg_chunks = inference.sample_normalized_sub_batches(
+            padded_trg_sampler,
+            batch_trg,
+            schema=sampling_schema,
+            normalizer=live.target_normalizer,
+            target_nodeset=target_nodeset,
+            temporal_sampling=self._data.temporal_sampling,
+            is_normalized=is_normalized,
+            seed_timestamps=batch_timestamps,
+            masked_edge_idxs=masked_edge_idxs,
+            timestamp_feature=None,
+            padded_seed_count=max_seeds,
+        )
+        yield batch_src, batch_trg, src_chunks, trg_chunks
+
+    for (
+        batch_src,
+        batch_trg,
+        src_chunks,
+        trg_chunks,
+    ) in util.prefetch_iterator(
+        _generate_prepared_batches(),
+        prefetch_size=inference.PREDICT_PREFETCH_SIZE,
     ):
-
-      source_merged, source_offsets = source_graph_merger(sub_src_samples)
-      target_merged, target_offsets = target_graph_merger(sub_trg_samples)
-
-      source_normalized = live.source_normalizer.normalize_numpy(
-          source_merged,
-          **_seed_timestamp_kwargs(
-              live.source_normalizer,
-              source_merged,
-              source_offsets,
-              self._data.schema,
-              sub_timestamps,
-          ),
-      )
-      target_normalized = live.target_normalizer.normalize_numpy(
-          target_merged,
-          **_seed_timestamp_kwargs(
-              live.target_normalizer,
-              target_merged,
-              target_offsets,
-              self._data.schema,
-              sub_timestamps,
-          ),
-      )
-
-      source_jax = jax_lib.graph_to_jax_graph(source_normalized)
-      target_jax = jax_lib.graph_to_jax_graph(target_normalized)
-
-      # sentinel_offset=True produces N+1 offsets; omit trailing sentinel.
-      batch = InferenceBatch(
-          source_graph=source_jax,
-          target_graph=target_jax,
-          source_offset=jnp.asarray(source_offsets[source_nodeset][:-1]),
-          target_offset=jnp.asarray(target_offsets[target_nodeset][:-1]),
-      )
-
-      # The model prints info messages when it is traced.
-      with log.silence_info(verbose == 0):
-        logits = live.apply_core_model(batch)
-      predictions = jax.nn.sigmoid(logits)
+      if len(src_chunks) == 1 and len(trg_chunks) == 1:
+        # Both sides fit in one padded batch; score in a single core-model call.
+        src_graph, src_offsets = src_chunks[0].jax_batch
+        trg_graph, trg_offsets = trg_chunks[0].jax_batch
+        num_seeds = len(src_chunks[0].merged_seed_node_idxs)
+        # The model prints info messages when it is traced.
+        with log.silence_info(verbose == 0):
+          logits = live.apply_core_model(
+              InferenceBatch(
+                  source_graph=src_graph,
+                  target_graph=trg_graph,
+                  source_offset=src_offsets,
+                  target_offset=trg_offsets,
+              )
+          )[:num_seeds]
+        predictions = jax.nn.sigmoid(logits)
+      else:
+        # At least one side split on padding overflow; encode chunks separately.
+        with log.silence_info(verbose == 0):
+          src_embs = [
+              live.apply_encoder_source(*chunk.jax_batch)[
+                  : len(chunk.merged_seed_node_idxs)
+              ]
+              for chunk in src_chunks
+          ]
+          trg_embs = [
+              live.apply_encoder_target(*chunk.jax_batch)[
+                  : len(chunk.merged_seed_node_idxs)
+              ]
+              for chunk in trg_chunks
+          ]
+          src_embedding = (
+              src_embs[0]
+              if len(src_embs) == 1
+              else jnp.concatenate(src_embs, axis=0)
+          )
+          trg_embedding = (
+              trg_embs[0]
+              if len(trg_embs) == 1
+              else jnp.concatenate(trg_embs, axis=0)
+          )
+          logits = live.apply_embeddings_to_logits(
+              _pad_embeddings(src_embedding, max_seeds),
+              _pad_embeddings(trg_embedding, max_seeds),
+          )[: len(batch_src)]
+        predictions = jax.nn.sigmoid(logits)
       if to_host:
         predictions = np.asarray(predictions)
 
       yield BatchPrediction(
-          batch_source_node_idxs=sub_src,
-          batch_target_node_idxs=sub_trg,
+          batch_source_node_idxs=batch_src,
+          batch_target_node_idxs=batch_trg,
           predictions=predictions,
-      )
-
-    for batch_indices in generator:
-      batch_src = flat_sources[batch_indices]
-      batch_trg = flat_targets[batch_indices]
-
-      batch_timestamps = (
-          flat_timestamps[batch_indices]
-          if flat_timestamps is not None
-          else None
-      )
-
-      if self._data.temporal_sampling:
-        source_samples = source_sampler.sample(
-            batch_src, seed_timestamps=batch_timestamps
-        )
-        target_samples = target_sampler.sample(
-            batch_trg, seed_timestamps=batch_timestamps
-        )
-      elif mask_edges:
-        assert edge_lookup is not None
-        queries = np.stack([batch_src, batch_trg], axis=0)
-        masked_edge_idxs = edge_lookup.query_array(queries)
-        source_samples = source_sampler.sample(
-            batch_src, masked_edge_idxs=masked_edge_idxs
-        )
-        target_samples = target_sampler.sample(
-            batch_trg, masked_edge_idxs=masked_edge_idxs
-        )
-      else:
-        source_samples = source_sampler.sample(batch_src)
-        target_samples = target_sampler.sample(batch_trg)
-
-      yield from self.execute_with_split_on_error(
-          merge_and_predict,
-          batch_src,
-          batch_trg,
-          source_samples,
-          target_samples,
-          batch_timestamps,
       )
 
   def predict_embedding(
@@ -838,7 +957,7 @@ class LinkPredictionModel(common.Model):
     """Predicts node embeddings for source or target sides.
 
     Computes the latent representations (embeddings) of the specified
-    `node_idxs`. The `encoder` argument determines whether the embeddings are
+    node_idxs. The encoder argument determines whether the embeddings are
     generated using the "source" or "target" encoder of the model.
 
     Usage example:
@@ -860,7 +979,7 @@ class LinkPredictionModel(common.Model):
     proba = jax.nn.sigmoid(jnp.sum(emb_src * emb_trg, axis=-1))
     # Shape: [2]
 
-    # This `proba` contains the predicted probability for the edge
+    # This proba contains the predicted probability for the edge
     # source 0 -> target 10 and source 1 -> target 11.
     ```
 
@@ -873,34 +992,27 @@ class LinkPredictionModel(common.Model):
       verbose: Verbosity level.
 
     Returns:
-      An array `e` of shape `[len(node_idxs), embedding_dim]` with node
+      An array e of shape [len(node_idxs), embedding_dim] with node
       embeddings.
     """
     live = self._get_live()
-    np_node_idxs = np.asarray(node_idxs)
+    np_node_idxs = np.asarray(node_idxs, dtype=np.int64)
+    batch_size = self._data.hparams.batch_size
 
     if encoder == "source":
-      sampler = in_memory_sampler_lib.create_sampler(
-          plan=self._data.source_sampling_plan,
-          graph=graph,
-          schema=self._data.schema,
-          batch_size=self._data.hparams.batch_size,
-      )
+      sampling_plan = self._data.source_sampling_plan
       padding = self._data.positive_source_padding
       normalizer = live.source_normalizer
+      normalized_schema = live.source_normalized_schema
       apply_fn = live.apply_encoder_source
       nodeset = self._data.schema.edge_sets[
           self._data.task.target_edgeset
       ].source
     elif encoder == "target":
-      sampler = in_memory_sampler_lib.create_sampler(
-          plan=self._data.target_sampling_plan,
-          graph=graph,
-          schema=self._data.schema,
-          batch_size=self._data.hparams.batch_size,
-      )
+      sampling_plan = self._data.target_sampling_plan
       padding = self._data.positive_target_padding
       normalizer = live.target_normalizer
+      normalized_schema = live.target_normalized_schema
       apply_fn = live.apply_encoder_target
       nodeset = self._data.schema.edge_sets[
           self._data.task.target_edgeset
@@ -920,72 +1032,80 @@ class LinkPredictionModel(common.Model):
             " Please provide `node_timestamps` in `predict_embedding()`."
         )
       ts_feature = self._data.nodeset_timestamp_features[nodeset]
-      flat_node_timestamps = graph.node_sets[nodeset].features[ts_feature][
-          np_node_idxs
-      ]
-
-    generator = util.batch_indices_generator(
-        np.arange(len(np_node_idxs)),
-        batch_size=self._data.hparams.batch_size,
-        drop_remainder=False,
-        shuffle=False,
-    )
-    if verbose >= 2:
-      generator = tqdm.tqdm(
-          generator,
-          desc=f"Embedding ({encoder})",
-          total=util.num_batches(
-              len(np_node_idxs),
-              batch_size=self._data.hparams.batch_size,
-              drop_remainder=False,
-          ),
+      flat_node_timestamps = (
+          graph.node_sets[nodeset].features[ts_feature][np_node_idxs]
+          if len(np_node_idxs) > 0
+          else np.empty((0,), dtype=np.int64)
       )
 
-    graph_merger = merge_lib.GraphMerger(
-        schema=self._data.schema,
-        padding=padding,
-        sentinel_offset=True,
-    )
-
-    def merge_and_predict_emb(
-        sub_samples: list[in_memory_graph.InMemoryGraph],
-        sub_timestamps: np.ndarray | None = None,
+    if (
+        flat_node_timestamps is None
+        and "seed_timestamps" in normalizer.accepted_kwargs
     ):
-
-      merged, offsets = graph_merger(sub_samples)
-
-      normalized = normalizer.normalize_numpy(
-          merged,
-          **_seed_timestamp_kwargs(
-              normalizer,
-              merged,
-              offsets,
-              self._data.schema,
-              sub_timestamps,
-          ),
+      raise ValueError(
+          "The normalizer requires seed_timestamps, but none were provided."
+          " Pass node_timestamps to predict_embedding()."
       )
-      jax_graph = jax_lib.graph_to_jax_graph(normalized)
 
-      # sentinel_offset=True produces N+1 offsets; omit trailing sentinel.
-      emb = apply_fn(jax_graph, jnp.asarray(offsets[nodeset][:-1]))
-      yield np.asarray(emb)
-
-    embeddings_list = []
-    for batch_indices in generator:
-      nodes = np_node_idxs[batch_indices]
-      seed_timestamps = (
-          flat_node_timestamps[batch_indices]
-          if flat_node_timestamps is not None
-          else None
+    if len(np_node_idxs) == 0:
+      return np.zeros(
+          (0, self._data.hparams.node_embedding_dim), dtype=np.float32
       )
-      samples = sampler.sample(nodes, seed_timestamps=seed_timestamps)
 
-      for emb in self.execute_with_split_on_error(
-          merge_and_predict_emb, samples, seed_timestamps
+    padded_nodes_per_batch = sum(
+        node_pad.num_nodes or 0 for node_pad in padding.node_sets.values()
+    )
+    is_normalized = self._should_cache_normalized_features(
+        graph,
+        len(np_node_idxs),
+        padded_nodes_per_batch=padded_nodes_per_batch,
+    )
+    sampling_schema = self._sampling_schema()
+    if is_normalized:
+      # Normalize the full graph once so the sampler gathers ready features.
+      sampler_graph, sampler_schema = inference.prepare_prenormalized_graph(
+          graph,
+          normalizer,
+          normalized_schema,
+          sampling_schema,
+          temporal_sampling=self._data.temporal_sampling,
+      )
+    else:
+      sampler_graph, sampler_schema = graph, sampling_schema
+
+    max_seeds = max(1, batch_size)
+    normalized_batches = inference.generate_normalized_batches(
+        sampler_graph,
+        np_node_idxs,
+        schema=sampling_schema,
+        sampling_plan=sampling_plan,
+        padding=padding,
+        normalizer=normalizer,
+        target_nodeset=nodeset,
+        batch_size=batch_size,
+        random_seed=None,
+        temporal_sampling=self._data.temporal_sampling,
+        sampler_schema=sampler_schema,
+        verbose=verbose,
+        progress_bar_desc=f"Embedding ({encoder})",
+        is_normalized=is_normalized,
+        seed_timestamps=flat_node_timestamps,
+        padded_seed_count=max_seeds,
+    )
+
+    def _compute_embedding_batches():
+      for normalized_batch in util.prefetch_iterator(
+          normalized_batches, prefetch_size=inference.PREDICT_PREFETCH_SIZE
       ):
-        embeddings_list.append(emb)
+        with log.silence_info(verbose == 0):
+          yield apply_fn(*normalized_batch.jax_batch)[
+              : len(normalized_batch.merged_seed_node_idxs)
+          ]
 
-    return np.concatenate(embeddings_list, axis=0)
+    return inference.collect_arrays_on_host(
+        _compute_embedding_batches(),
+        empty_shape=(0, self._data.hparams.node_embedding_dim),
+    )
 
   def to_tensorflow_function(
       self,
@@ -1519,7 +1639,19 @@ class LinkPredictionModel(common.Model):
         else self._data.hparams.num_negative_nodes
     )
 
-    source_sampler, target_sampler = self._build_samplers(graph)
+    # Each group contains one positive prediction, followed by
+    # num_negative_nodes corresponding predictions.
+    examples_per_seed_edge = 1 + num_negative_nodes
+    if isinstance(
+        self.data().edge_neighbor_generator,
+        edge_neighbor_generator_lib.RandomWalkEdgeNeighborGeneratorConfig,
+    ):
+      # Random-walk negative sampling needs a graph sampler; reuse it below.
+      source_sampler, target_sampler = self._build_samplers(graph)
+    else:
+      # Let predict_batch build samplers so feature pre-normalization applies.
+      source_sampler = None
+      target_sampler = None
 
     # Create EdgeNeighborGenerator
     neighbor_generator = edge_neighbor_generator_lib.EdgeNeighborGenerator(
@@ -1551,9 +1683,6 @@ class LinkPredictionModel(common.Model):
     # list). This keeps virtually the same speed (one sync every 10k batches).
     batch_metric_sums: list[dict[str, jax.Array]] = []
 
-    # Each group contains one positive prediction, followed by
-    # num_negative_nodes corresponding predictions.
-    examples_per_seed_edge = 1 + num_negative_nodes
     carry_over_probs = jnp.zeros((0,), dtype=jnp.float32)
 
     full_timestamps = None
@@ -1566,8 +1695,8 @@ class LinkPredictionModel(common.Model):
 
     for batch_pred in self.predict_batch(
         graph,
-        full_src.tolist(),
-        full_trg.tolist(),
+        full_src,
+        full_trg,
         all_combinations=False,
         edge_timestamps=full_timestamps,
         verbose=verbose,

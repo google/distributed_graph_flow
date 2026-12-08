@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import math
 
 from absl.testing import absltest
@@ -3891,6 +3892,42 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
       self.assertTrue(out.is_timeseries)
       self.assertEqual(out.group, expected_group)
       self.assertEqual(out.shape, (4, 2))
+
+  def test_normalizer_configs_equal(self):
+    norm_a = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "n": normalize_lib.NodeSetNormalizerConfig(
+                normalizers=[
+                    normalize_lib.SoftQuantileNormalizer(
+                        input_feature="f1",
+                        output_feature_name="f1",
+                        output_shape=(1,),
+                        quantiles=np.array([0.0, 1.0, 2.0], dtype=np.float32),
+                    )
+                ]
+            )
+        },
+        edgesets={},
+    )
+    norm_b = copy.deepcopy(norm_a)
+    norm_c = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "n": normalize_lib.NodeSetNormalizerConfig(
+                normalizers=[
+                    normalize_lib.SoftQuantileNormalizer(
+                        input_feature="f1",
+                        output_feature_name="f1",
+                        output_shape=(1,),
+                        quantiles=np.array([0.0, 1.0, 3.0], dtype=np.float32),
+                    )
+                ]
+            )
+        },
+        edgesets={},
+    )
+    self.assertTrue(normalize_lib.normalizer_configs_equal(norm_a, norm_a))
+    self.assertTrue(normalize_lib.normalizer_configs_equal(norm_a, norm_b))
+    self.assertFalse(normalize_lib.normalizer_configs_equal(norm_a, norm_c))
 
 
 if __name__ == "__main__":
