@@ -16,6 +16,7 @@
 
 import copy
 import dataclasses
+import json
 import os
 import tempfile
 from typing import Literal
@@ -26,6 +27,7 @@ from absl.testing import parameterized
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import padding as padding_data_lib
 from dgf.src.data import schema as schema_lib
+from dgf.src.generate import edge_neighbor_generator as edge_neighbor_generator_lib
 from dgf.src.io import tf as tf_io
 from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.ten_lines import common as common_lib
@@ -1185,9 +1187,11 @@ class LinkPredictionPredictibleModelTest(absltest.TestCase):
     def preprocess_core_model_config(c):
       return dataclasses.replace(
           c,
+          share_encoder=False,
           encoder_config=dataclasses.replace(
               c.encoder_config,
               pre_mlp=standard.identity(),
+              post_mlp=standard.identity(),
           ),
       )
 
@@ -1548,7 +1552,7 @@ class LinkPredictionRealLookingTemporal(parameterized.TestCase):
           all_combinations=True,
       )
 
-    with self.assertRaises(AssertionError):
+    with self.assertRaisesRegex(ValueError, "node_timestamps must have shape"):
       self.model.predict_embedding(
           self.graph,
           node_idxs=[0, 1],
@@ -1948,6 +1952,9 @@ class ComputeTrainAndValidEdgeIdxsTest(parameterized.TestCase):
             train_seed_edges=np.array([2, 3]),
             valid_seed_edges=valid_seed_edges,
             max_num_valid_examples=None,
+            temporal_sampling=False,
+            edgeset_timestamp_features=None,
+            verbose=1,
         )
     )
     test_util.assert_are_equal(self, train_idxs, np.array([2, 3]))
@@ -2397,6 +2404,757 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
     self.assertIn(
         "Aggregation(mean|sum)", model.data().core_model_config.architecture()
     )
+
+
+class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
+
+  def _make_directed_homogeneous_cycle(
+      self,
+  ) -> tuple[in_memory_graph_lib.InMemoryGraph, schema_lib.GraphSchema]:
+    """Creates a 6-node directed cycle graph on a single homogeneous nodeset."""
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "feat": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(4,),
+                    ),
+                }
+            )
+        },
+        edge_sets={
+            "cites": schema_lib.EdgeSchema(
+                source="paper", target="paper", features={}
+            )
+        },
+    )
+    angles = np.linspace(0.0, 2.0 * np.pi, num=6, endpoint=False)
+    feats = np.stack(
+        [
+            np.cos(angles),
+            np.sin(angles),
+            np.cos(2.0 * angles),
+            np.sin(2.0 * angles),
+        ],
+        axis=1,
+    ).astype(np.float32)
+    src = np.arange(6, dtype=np.int64)
+    dst = (src + 1) % 6
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "paper": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=6, features={"feat": feats}
+            )
+        },
+        edge_sets={
+            "cites": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.stack([src, dst], axis=0), features={}
+            )
+        },
+    )
+    return graph, schema
+
+  def test_post_mlp_parameters_created_and_updated(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=30, num_nodes_b=30, num_categorical_values=4
+    )
+    init_model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        num_train_steps=1,
+        valid_every_n_steps=1,
+        batch_size=2,
+        sampling_width=3,
+        num_sampling_hops=1,
+        node_embedding_dim=8,
+        learning_rate=0.0,
+        num_layers=2,
+        early_stopping=False,
+        verbose=0,
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        early_stopping=False,
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    init_leaves = {
+        jax.tree_util.keystr(path): np.asarray(leaf)
+        for path, leaf in jax.tree_util.tree_leaves_with_path(
+            init_model.data().model_params
+        )
+        if "post_mlp" in jax.tree_util.keystr(path)
+    }
+    trained_leaves = {
+        jax.tree_util.keystr(path): np.asarray(leaf)
+        for path, leaf in jax.tree_util.tree_leaves_with_path(
+            model.data().model_params
+        )
+        if "post_mlp" in jax.tree_util.keystr(path)
+    }
+    self.assertNotEmpty(trained_leaves)
+    self.assertTrue(
+        any(
+            not np.allclose(init_leaves[key], trained_leaves[key])
+            for key in trained_leaves
+        )
+    )
+
+  def test_shared_encoder_breaks_symmetry_and_matches_tf_decomposability(self):
+    graph, schema = self._make_directed_homogeneous_cycle()
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        valid_graph=graph,
+        schema=schema,
+        target_edgeset="cites",
+        num_train_steps=80,
+        valid_every_n_steps=40,
+        batch_size=3,
+        num_negative_nodes=4,
+        num_sampling_hops=1,
+        num_layers=1,
+        sampling_width=3,
+        node_embedding_dim=16,
+        learning_rate=0.01,
+        dropout=0.0,
+        verbose=0,
+    )
+    self.assertTrue(model.data().core_model_config.share_encoder)
+    arch = model.data().core_model_config.architecture()
+    self.assertStartsWith(arch, "SharedBackbone\n")
+    self.assertEndsWith(arch, "Scale(d^-0.25)")
+    param_keys = [
+        jax.tree_util.keystr(path)
+        for path, _ in jax.tree_util.tree_leaves_with_path(
+            model.data().model_params
+        )
+    ]
+    self.assertTrue(any("shared_encoder" in key for key in param_keys))
+    self.assertTrue(any("source_post_mlp" in key for key in param_keys))
+    self.assertTrue(any("target_post_mlp" in key for key in param_keys))
+
+    forward_probs = model.predict(
+        graph, source_node_idxs=[0, 1, 2], target_node_idxs=[1, 2, 3], verbose=0
+    )
+    reverse_probs = model.predict(
+        graph, source_node_idxs=[1, 2, 3], target_node_idxs=[0, 1, 2], verbose=0
+    )
+    self.assertGreater(float(np.mean(forward_probs)), 0.5)
+    self.assertGreater(
+        float(np.mean(forward_probs)), float(np.mean(reverse_probs))
+    )
+
+    # Verify exact two-tower dot-product parity on unmasked pair (0 -> 2).
+    pair_prob = model.predict(
+        graph, source_node_idxs=[0], target_node_idxs=[2], verbose=0
+    )
+    src_emb = model.predict_embedding(
+        graph, node_idxs=[0], encoder="source", verbose=0
+    )
+    trg_emb = model.predict_embedding(
+        graph, node_idxs=[2], encoder="target", verbose=0
+    )
+    dot_prob = jsp.expit(np.sum(src_emb * trg_emb, axis=-1))
+    np.testing.assert_allclose(pair_prob, dot_prob, atol=1e-5)
+
+    sampler = in_memory_sampler_lib.create_sampler(
+        plan=model.data().source_sampling_plan,
+        graph=graph,
+        schema=schema,
+        batch_size=2,
+    )
+    src_sample = sampler.sample(0)
+    trg_sample = sampler.sample(2)
+    tf_src = tf_io.graph_to_tf_graph(src_sample, schema=schema)
+    tf_trg = tf_io.graph_to_tf_graph(trg_sample, schema=schema)
+    tf_both = model.to_tensorflow_function(encoder="both")
+    tf_prob = tf_both(
+        source_graph=tf_src,
+        target_graph=tf_trg,
+        source_seed_node_idxs=tf.constant([0]),
+        target_seed_node_idxs=tf.constant([0]),
+    ).numpy()
+    np.testing.assert_allclose(tf_prob, pair_prob, atol=1e-5)
+
+    tf_source = model.to_tensorflow_function(encoder="source")
+    tf_target = model.to_tensorflow_function(encoder="target")
+    tf_src_emb = tf_source(
+        graph=tf_src, seed_node_idxs=tf.constant([0])
+    ).numpy()
+    tf_trg_emb = tf_target(
+        graph=tf_trg, seed_node_idxs=tf.constant([0])
+    ).numpy()
+    np.testing.assert_allclose(tf_src_emb, src_emb, atol=1e-5)
+    np.testing.assert_allclose(tf_trg_emb, trg_emb, atol=1e-5)
+
+    # Verify predict() works cleanly even after TF export populates tf_table.
+    post_tf_prob = model.predict(
+        graph, source_node_idxs=[0], target_node_idxs=[2], verbose=0
+    )
+    np.testing.assert_allclose(post_tf_prob, pair_prob, atol=1e-5)
+
+  def test_chronological_split_and_strict_causal_target_masking(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=25,
+        num_nodes_b=25,
+        num_categorical_values=3,
+        has_timestamp_feature=True,
+    )
+    num_edges = graph.edge_sets["A_to_B"].num_edges()
+    assert num_edges is not None
+    edge_ts = np.arange(100, 100 + num_edges * 10, 10, dtype=np.int64)
+    graph.edge_sets["A_to_B"].features["timestamp"] = edge_ts
+
+    hparams = link_prediction_model.HParam(batch_size=2, random_seed=42)
+    task = link_prediction_model.LinkPredictionTask(target_edgeset="A_to_B")
+    train_idxs, valid_idxs = (
+        link_prediction_train.compute_train_and_valid_edge_idxs(
+            graph=graph,
+            valid_graph=None,
+            hparams=hparams,
+            task=task,
+            validation_ratio=0.2,
+            train_seed_edges=None,
+            valid_seed_edges=None,
+            max_num_valid_examples=None,
+            temporal_sampling=True,
+            edgeset_timestamp_features={"A_to_B": "timestamp"},
+            verbose=0,
+        )
+    )
+    assert train_idxs is not None and valid_idxs is not None
+    self.assertLessEqual(
+        int(np.max(edge_ts[train_idxs])), int(np.min(edge_ts[valid_idxs]))
+    )
+
+    # The chronological split is not capped by max_num_valid_examples.
+    self.assertGreater(len(valid_idxs), 4)
+    capped_train_idxs, capped_valid_idxs = (
+        link_prediction_train.compute_train_and_valid_edge_idxs(
+            graph=graph,
+            valid_graph=None,
+            hparams=hparams,
+            task=task,
+            validation_ratio=0.2,
+            train_seed_edges=None,
+            valid_seed_edges=None,
+            max_num_valid_examples=4,
+            temporal_sampling=True,
+            edgeset_timestamp_features={"A_to_B": "timestamp"},
+            verbose=0,
+        )
+    )
+    np.testing.assert_array_equal(capped_train_idxs, train_idxs)
+    np.testing.assert_array_equal(capped_valid_idxs, valid_idxs)
+
+    # Verify strict causal +1 timestamp shift only affects target_edgeset and
+    # saturates int64 max without mutating input graph.
+    max_i64 = np.iinfo(np.int64).max
+    graph.edge_sets["A_to_B"].features["timestamp"][-1] = max_i64
+    causal_graph = link_prediction_dataset.strict_causal_target_edgeset_graph(
+        graph, "A_to_B", {"A_to_B": "timestamp"}
+    )
+    self.assertEqual(
+        int(causal_graph.edge_sets["A_to_B"].features["timestamp"][0]),
+        int(edge_ts[0]) + 1,
+    )
+    self.assertEqual(
+        int(causal_graph.edge_sets["A_to_B"].features["timestamp"][-1]), max_i64
+    )
+    self.assertEqual(
+        int(graph.edge_sets["A_to_B"].features["timestamp"][0]), int(edge_ts[0])
+    )
+
+    # Verify sampler on causal_graph excludes self-edge at t == seed_ts while
+    # keeping edges strictly before seed_ts.
+    plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="A",
+            num_hops=1,
+            hop_width=10,
+            reverse=False,
+            temporal_sampling=True,
+        ),
+        schema,
+    )
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=causal_graph, plan=plan, schema=schema, batch_size=1
+    )
+    src_0 = int(graph.edge_sets["A_to_B"].adjacency[0, 0])
+    ts_0 = int(edge_ts[0])
+    sample_at_t0 = sampler.sample(
+        np.array([src_0], dtype=np.int64),
+        seed_timestamps=np.array([ts_0], dtype=np.int64),
+    )[0]
+    self.assertEqual(sample_at_t0.edge_sets["A_to_B"].num_edges(), 0)
+    sample_after_t0 = sampler.sample(
+        np.array([src_0], dtype=np.int64),
+        seed_timestamps=np.array([ts_0 + 1], dtype=np.int64),
+    )[0]
+    self.assertGreaterEqual(sample_after_t0.edge_sets["A_to_B"].num_edges(), 1)
+
+  def test_auto_hparams_zero_hops_warmup_clamp_and_exposed_kwargs(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        message_passing_on_target_edgeset=False,
+        train_seed_edges=list(range(12)),
+        valid_seed_edges=list(range(12, 18)),
+        num_train_steps=1,
+        warmup_steps=50,
+        dropout=0.2,
+        weight_decay=5e-4,
+        gradient_clip_norm=0.5,
+        padding_margin=0.25,
+        random_seed=123,
+        verbose=0,
+    )
+    hparams = model.data().hparams
+    self.assertEqual(hparams.num_sampling_hops, 0)
+    self.assertEqual(hparams.num_layers, 0)
+    self.assertLessEqual(hparams.batch_size, 6)
+    self.assertEqual(hparams.warmup_steps, 0)
+    self.assertAlmostEqual(hparams.dropout, 0.2)
+    self.assertAlmostEqual(hparams.opt_weight_decay, 5e-4)
+    assert hparams.gradient_clip_norm is not None
+    self.assertAlmostEqual(hparams.gradient_clip_norm, 0.5)
+    self.assertAlmostEqual(hparams.padding_margin, 0.25)
+    self.assertEqual(hparams.random_seed, 123)
+    self.assertFalse(
+        model.data().core_model_config.encoder_config.embbed_graph.include_node_degrees
+    )
+    self.assertEqual(
+        model.data().edge_neighbor_generator,
+        edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(seed=123),
+    )
+
+  def test_compute_link_bce_loss_masks_colliding_negatives(self):
+    pos_logits = jnp.array([1.0, -0.5], dtype=jnp.float32)
+    neg_logits = jnp.array([[5.0, -1.0], [2.0, 0.5]], dtype=jnp.float32)
+    pos_trg = jnp.array([10, 20], dtype=jnp.int32)
+    neg_trg = jnp.array([[10, 30], [40, 20]], dtype=jnp.int32)
+
+    loss = float(
+        link_prediction_train._compute_link_bce_loss(
+            pos_logits, neg_logits, pos_trg, neg_trg
+        )
+    )
+    # Colliding entries (pos_trg==neg_trg) are excluded: only -1.0 and 2.0 count.
+    expected_pos = 0.5 * (np.logaddexp(0.0, -1.0) + np.logaddexp(0.0, 0.5))
+    expected_neg = 0.5 * (np.logaddexp(0.0, -1.0) + np.logaddexp(0.0, 2.0))
+    self.assertAlmostEqual(loss, 0.5 * (expected_pos + expected_neg), places=5)
+
+    # All-colliding negatives remain finite with zero negative contribution.
+    all_colliding = jnp.array([[10, 10], [20, 20]], dtype=jnp.int32)
+    all_colliding_loss = float(
+        link_prediction_train._compute_link_bce_loss(
+            pos_logits, neg_logits, pos_trg, all_colliding
+        )
+    )
+    self.assertAlmostEqual(all_colliding_loss, 0.5 * expected_pos, places=5)
+
+  def test_predict_embedding_empty_validates_node_timestamps(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    with self.assertRaisesRegex(ValueError, "node_timestamps must have shape"):
+      model.predict_embedding(
+          graph,
+          node_idxs=[],
+          encoder="source",
+          node_timestamps=np.array([1], dtype=np.int64),
+          verbose=0,
+      )
+
+  def test_temporal_preparator_respects_cache_normalized_features_false(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20,
+        num_nodes_b=20,
+        num_categorical_values=3,
+        has_timestamp_feature=True,
+    )
+    preparator = link_prediction_dataset.GNNLinkDatasetPreparator(
+        graph=graph,
+        schema=schema,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="A",
+            num_hops=1,
+            hop_width=2,
+            reverse=True,
+            temporal_sampling=True,
+        ),
+        batch_size=2,
+        drop_remainder=False,
+        shuffle=False,
+        target_edgeset="A_to_B",
+        num_negative_nodes=2,
+        temporal_sampling=True,
+        cache_normalized_features=False,
+        edgeset_timestamp_features={"A_to_B": "timestamp"},
+        edge_neighbor_generator=(
+            edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+                seed=42
+            )
+        ),
+        verbose_preparation=False,
+    )
+    preparator.prepare()
+    live = preparator.get_live()
+    self.assertIsNone(live.normalized_source_graph)
+    self.assertIsNone(live.normalized_jax_source_graph)
+
+  def test_vector_vs_scalar_embedding_normalization_gating(self):
+    vector_schema = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "emb": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(16,),
+                    ),
+                    "year": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            )
+        },
+        edge_sets={
+            "cites": schema_lib.EdgeSchema(source="paper", target="paper")
+        },
+    )
+    scalar_schema = schema_lib.GraphSchema(
+        node_sets={
+            "item": schema_lib.NodeSchema(
+                features={
+                    "f1": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "f2": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            )
+        },
+        edge_sets={
+            "links": schema_lib.EdgeSchema(source="item", target="item")
+        },
+    )
+    vector_config = link_prediction_train.create_core_model_config(
+        link_prediction_model.HParam(),
+        link_prediction_model.LinkPredictionTask(target_edgeset="cites"),
+        vector_schema,
+        max_timeseries_len=0,
+        sampling_schema=vector_schema,
+        shared_normalizer=True,
+    )
+    scalar_config = link_prediction_train.create_core_model_config(
+        link_prediction_model.HParam(),
+        link_prediction_model.LinkPredictionTask(target_edgeset="links"),
+        scalar_schema,
+        max_timeseries_len=0,
+        sampling_schema=scalar_schema,
+        shared_normalizer=True,
+    )
+    self.assertTrue(
+        vector_config.encoder_config.embbed_graph.feature_embedder.normalize_embeddings
+    )
+    self.assertFalse(
+        scalar_config.encoder_config.embbed_graph.feature_embedder.normalize_embeddings
+    )
+
+  def test_legacy_model_data_json_backward_compatibility(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=2
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        verbose=0,
+        **RAPID_TRAINING_KWARGS,
+    )
+    raw = json.loads(
+        dataclasses.replace(model.data(), model_params=None).to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    # Strip newer fields to simulate a legacy saved ModelData payload.
+    raw["hparams"].pop("strict_temporal_target_masking", None)
+    raw["core_model_config"].pop("share_encoder", None)
+    raw["core_model_config"]["encoder_config"].pop("scale_embeddings", None)
+    raw["edge_neighbor_generator"].pop("seed", None)
+    restored = link_prediction_model.ModelData.from_json(json.dumps(raw))  # pyrefly: ignore[missing-attribute]
+    self.assertFalse(restored.hparams.strict_temporal_target_masking)
+    self.assertFalse(restored.core_model_config.share_encoder)
+    self.assertFalse(restored.core_model_config.encoder_config.scale_embeddings)
+
+  def test_link_heuristics_and_helpers(self):
+    # Batch size heuristic: capped at 64 for multi-relational, 128 otherwise.
+    self.assertEqual(
+        link_prediction_train._select_link_batch_size(
+            10_000,
+            1_000,
+            11_000,
+            num_sampling_edgesets=1,
+            uses_internal_split=False,
+        ),
+        128,
+    )
+    self.assertEqual(
+        link_prediction_train._select_link_batch_size(
+            10_000,
+            1_000,
+            11_000,
+            num_sampling_edgesets=3,
+            uses_internal_split=False,
+        ),
+        64,
+    )
+    self.assertEqual(
+        link_prediction_train._select_link_batch_size(
+            100,
+            10,
+            110,
+            num_sampling_edgesets=1,
+            uses_internal_split=False,
+        ),
+        10,
+    )
+
+    # Train steps heuristic.
+    self.assertEqual(
+        link_prediction_train._select_link_num_train_steps(
+            100, 16, num_sampling_edgesets=1, time_aware=False
+        ),
+        200,
+    )
+    self.assertEqual(
+        link_prediction_train._select_link_num_train_steps(
+            1_000_000, 64, num_sampling_edgesets=1, time_aware=False
+        ),
+        3_500,
+    )
+    self.assertEqual(
+        link_prediction_train._select_link_num_train_steps(
+            1_000_000, 64, num_sampling_edgesets=1, time_aware=True
+        ),
+        2_000,
+    )
+    self.assertEqual(
+        link_prediction_train._select_link_num_train_steps(
+            1_000_000, 64, num_sampling_edgesets=3, time_aware=False
+        ),
+        1_200,
+    )
+
+    # Learning rate scaling.
+    self.assertAlmostEqual(
+        link_prediction_train._select_link_learning_rate(16), 1e-3, places=6
+    )
+    self.assertAlmostEqual(
+        link_prediction_train._select_link_learning_rate(64), 2e-3, places=6
+    )
+    self.assertAlmostEqual(
+        link_prediction_train._select_link_learning_rate(1), 5e-4, places=6
+    )
+
+    # Edge count estimation.
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n": in_memory_graph_lib.InMemoryNodeSet(num_nodes=10)},
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array(
+                    [np.arange(10), (np.arange(10) + 1) % 10], dtype=np.int64
+                )
+            )
+        },
+    )
+    counts = link_prediction_train._estimate_num_train_and_valid_seed_edges(
+        graph, None, "e", None, None, validation_ratio=0.2
+    )
+    self.assertEqual(counts.train, 8)
+    self.assertEqual(counts.valid, 2)
+    self.assertEqual(counts.total, 10)
+
+    # _exclude_valid_edges_from_train_graph removes validation edges and
+    # remaps training indices cleanly.
+    simple_schema = schema_lib.GraphSchema(
+        node_sets={"n": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e": schema_lib.EdgeSchema(source="n", target="n", features={})
+        },
+    )
+    train_graph, remapped_train_idxs = (
+        link_prediction_train._exclude_valid_edges_from_train_graph(
+            graph,
+            simple_schema,
+            "e",
+            train_seed_edge_idxs=np.array([0, 2, 4, 6]),
+            valid_seed_edge_idxs=np.array([1, 3]),
+        )
+    )
+    self.assertEqual(train_graph.edge_sets["e"].num_edges(), 8)
+    assert remapped_train_idxs is not None
+    np.testing.assert_array_equal(
+        train_graph.edge_sets["e"].adjacency[:, remapped_train_idxs],
+        graph.edge_sets["e"].adjacency[:, [0, 2, 4, 6]],
+    )
+
+    # _shares_node_features detects shared vs copied buffers.
+    feat_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "x": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    )
+                }
+            )
+        },
+        edge_sets={},
+    )
+    x_buf = np.arange(4, dtype=np.float32)
+    g1 = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4, features={"x": x_buf}
+            )
+        },
+        edge_sets={},
+    )
+    g2_shared = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4, features={"x": x_buf}
+            )
+        },
+        edge_sets={},
+    )
+    g3_copied = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4, features={"x": x_buf.copy()}
+            )
+        },
+        edge_sets={},
+    )
+    self.assertTrue(
+        link_prediction_dataset._shares_node_features(g1, g2_shared, feat_schema)
+    )
+    self.assertFalse(
+        link_prediction_dataset._shares_node_features(g1, g3_copied, feat_schema)
+    )
+
+    # Temporal split without creation timestamps must raise instead of falling
+    # back silently to random split.
+    with self.assertRaisesRegex(ValueError, "must have a creation time"):
+      link_prediction_train.compute_train_and_valid_edge_idxs(
+          graph=graph,
+          valid_graph=None,
+          hparams=link_prediction_model.HParam(batch_size=2),
+          task=link_prediction_model.LinkPredictionTask(target_edgeset="e"),
+          validation_ratio=0.2,
+          train_seed_edges=None,
+          valid_seed_edges=None,
+          max_num_valid_examples=None,
+          temporal_sampling=True,
+          edgeset_timestamp_features={},
+          verbose=0,
+      )
+
+  def test_shared_encoder_enabled_with_numerical_and_bytes_features(self):
+    rng = np.random.default_rng(7)
+    num_nodes = 40
+    src = np.arange(num_nodes, dtype=np.int64)
+    dst = (src + 1) % num_nodes
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "paper": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={
+                    "score": rng.normal(size=(num_nodes,)).astype(np.float32),
+                    "topic": np.array(
+                        [f"t{i % 5}".encode() for i in range(num_nodes)],
+                        dtype=np.bytes_,
+                    ),
+                },
+            )
+        },
+        edge_sets={
+            "cites": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.stack([src, dst], axis=0),
+                features={},
+            )
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "paper": schema_lib.NodeSchema(
+                features={
+                    "score": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "topic": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                    ),
+                }
+            )
+        },
+        edge_sets={
+            "cites": schema_lib.EdgeSchema(
+                source="paper", target="paper", features={}
+            )
+        },
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="cites",
+        num_train_steps=4,
+        valid_every_n_steps=2,
+        batch_size=4,
+        num_negative_nodes=2,
+        num_sampling_hops=1,
+        num_layers=1,
+        sampling_width=3,
+        node_embedding_dim=8,
+        verbose=0,
+    )
+    self.assertTrue(model.data().core_model_config.share_encoder)
+    self.assertTrue(
+        normalize_lib.normalizer_configs_equal(
+            model.data().source_normalizer_config,
+            model.data().target_normalizer_config,
+        )
+    )
+    self.assertIn(
+        "SharedBackbone", model.data().core_model_config.architecture()
+    )
+    eval_a = model.evaluate(graph, num_eval_steps=6, random_seed=99, verbose=0)
+    eval_b = model.evaluate(graph, num_eval_steps=6, random_seed=99, verbose=0)
+    self.assertEqual(eval_a.mrr, eval_b.mrr)
+    self.assertEqual(eval_a.auc, eval_b.auc)
 
 
 if __name__ == "__main__":

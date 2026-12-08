@@ -500,6 +500,34 @@ class GNNLinkDatasetPreparatorTest(parameterized.TestCase):
       num_batches += 1
     self.assertEqual(num_batches, 2)
 
+  def test_num_samples_for_stats_is_a_number_of_samples(self):
+    preparator = link_prediction_dataset.GNNLinkDatasetPreparator(
+        graph=self.graph,
+        schema=self.schema,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1",
+            num_hops=0,
+            hop_width=2,
+            reverse=True,
+        ),
+        batch_size=2,
+        drop_remainder=False,
+        shuffle=True,
+        target_edgeset="e2",
+        num_negative_nodes=3,
+        num_samples_for_stats=2000,
+        edge_neighbor_generator=edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(),
+    )
+    preparator.prepare()
+    live = preparator.get_live()
+    # Without hops, each sample contains only its seed node.
+    self.assertEqual(
+        live.source_feature_stats.node_sets["n1"].features["f1"].count, 2000
+    )
+    self.assertEqual(
+        live.target_feature_stats.node_sets["n2"].features["f2"].count, 2000
+    )
+
   @parameterized.named_parameters(
       ("CacheHost", True, "host"),
       ("CacheDevice", True, "device"),

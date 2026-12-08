@@ -20,7 +20,7 @@ batched graph samples for link prediction.
 Mirrors the in_memory_gnn_dataset_preparator.py utility.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 import copy
 import dataclasses
 import itertools
@@ -46,6 +46,10 @@ from dgf.src.util import util
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+_MIN_PADDING_ESTIMATION_BATCHES = 16
+_NUM_LATE_TEMPORAL_PADDING_BATCHES = 4
+_MIN_TEMPORAL_PADDING_MARGIN = 0.25
 
 
 @dataclasses.dataclass
@@ -104,6 +108,9 @@ class GNNLinkDatasetPreparatorSample:
   positive_target_offsets: dict[str, np.ndarray]
   negative_target_offsets: dict[str, np.ndarray]
 
+  positive_target_node_idxs: np.ndarray | None = None
+  negative_target_node_idxs: np.ndarray | None = None
+
 
 @dataclasses.dataclass(kw_only=True)
 class GNNLinkDatasetPreparatorJaxSample:
@@ -114,6 +121,9 @@ class GNNLinkDatasetPreparatorJaxSample:
   positive_source_offsets: dict[str, jnp.ndarray]
   positive_target_offsets: dict[str, jnp.ndarray]
   negative_target_offsets: dict[str, jnp.ndarray]
+
+  positive_target_node_idxs: jnp.ndarray | None = None
+  negative_target_node_idxs: jnp.ndarray | None = None
 
 
 @dataclasses.dataclass
@@ -135,6 +145,55 @@ def sampling_schema(
     schema = copy.deepcopy(schema)
     del schema.edge_sets[target_edgeset]
   return schema
+
+
+def _shares_node_features(
+    first_graph: in_memory_graph_lib.InMemoryGraph,
+    second_graph: in_memory_graph_lib.InMemoryGraph,
+    schema: schema_lib.GraphSchema,
+) -> bool:
+  """Returns True if both graphs share identical node-set feature buffers."""
+  if first_graph is second_graph:
+    return True
+  for nodeset_name, nodeset_schema in schema.node_sets.items():
+    first_nodeset = first_graph.node_sets[nodeset_name]
+    second_nodeset = second_graph.node_sets[nodeset_name]
+    if first_nodeset.num_nodes != second_nodeset.num_nodes:
+      return False
+    for feature_name in nodeset_schema.features:
+      if (
+          first_nodeset.features[feature_name]
+          is not second_nodeset.features[feature_name]
+      ):
+        return False
+  return True
+
+
+def strict_causal_target_edgeset_graph(
+    graph: in_memory_graph_lib.InMemoryGraph,
+    target_edgeset: str,
+    edgeset_timestamp_features: Mapping[str, str],
+) -> in_memory_graph_lib.InMemoryGraph:
+  """Shifts target_edgeset timestamps by +1 so <= seed_ts enforces < seed_ts."""
+  ts_feature = edgeset_timestamp_features.get(target_edgeset)
+  if ts_feature is None or target_edgeset not in graph.edge_sets:
+    return graph
+  target_edgeset_data = graph.edge_sets[target_edgeset]
+  if ts_feature not in target_edgeset_data.features:
+    raise ValueError(
+        f"Timestamp feature '{ts_feature}' not found in target edgeset"
+        f" '{target_edgeset}'."
+    )
+  raw_ts = np.asarray(target_edgeset_data.features[ts_feature], dtype=np.int64)
+  max_i64 = np.iinfo(np.int64).max
+  shifted_ts = np.where(raw_ts < max_i64, raw_ts + 1, raw_ts)
+  shifted_edgeset = in_memory_graph_lib.InMemoryEdgeSet(
+      adjacency=target_edgeset_data.adjacency,
+      features={**target_edgeset_data.features, ts_feature: shifted_ts},
+  )
+  return dataclasses.replace(
+      graph, edge_sets={**graph.edge_sets, target_edgeset: shifted_edgeset}
+  )
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -195,6 +254,9 @@ class GNNLinkDatasetPreparator:
       if the "padding" is not large enought. If
       skip_overflow_padding_error=True, such batch is skipped. If
       skip_overflow_padding_error=False, and error is raised.
+    padding_margin: Extra fractional margin added to estimated padding sizes.
+    strict_temporal_target_masking: When temporal_sampling is True, shifts
+      target edgeset timestamps by +1 so edges at t == seed_ts are excluded.
   """
 
   # Required arguments
@@ -220,18 +282,21 @@ class GNNLinkDatasetPreparator:
 
   # Optional arguments
   num_samples_for_stats: int | None = 10000
+  padding_margin: float = 0.1
   auto_normalize_config: normalize_lib.AutoNormalizeConfig = dataclasses.field(
       default_factory=normalize_lib.AutoNormalizeConfig
   )
   verbose_preparation: bool = True
   skip_overflow_padding_error: bool = False
   temporal_sampling: bool = False
+  strict_temporal_target_masking: bool = True
   edgeset_timestamp_features: dict[str, str] = dataclasses.field(
       default_factory=dict
   )
 
   # The is_prepared data computed by the `prepare()` method.
   live: LiveData | None = dataclasses.field(init=False, default=None)
+  _generator_call_idx: int = dataclasses.field(init=False, default=0)
 
   def __post_init__(self):
     if self.batch_size <= 0:
@@ -292,10 +357,15 @@ class GNNLinkDatasetPreparator:
     # If the normalizer requires seed_timestamps or the schema has timeseries
     # features, we cannot cache the normalized features because the
     # normalization depends on the seed timestamps.
+    has_empty_nodeset = any(
+        not self.graph.node_sets[nodeset_name].num_nodes
+        for nodeset_name in self.schema.node_sets
+    )
     cannot_cache_normalized_features = (
         "seed_timestamps" in other_live.source_normalizer.accepted_kwargs
         or "seed_timestamps" in other_live.target_normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
+        or has_empty_nodeset
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -308,9 +378,10 @@ class GNNLinkDatasetPreparator:
 
     return_features = not self.cache_normalized_features
     return_node_idxs = self.cache_normalized_features
+    sampler_graph = self._sampler_graph()
 
     source_sampler = in_memory_sampler_lib.create_sampler(
-        graph=self.graph,
+        graph=sampler_graph,
         plan=other_live.source_sampling_plan,
         schema=sampling_schema,
         batch_size=self.batch_size,
@@ -319,7 +390,7 @@ class GNNLinkDatasetPreparator:
         return_node_idxs=return_node_idxs,
     )
     target_sampler = in_memory_sampler_lib.create_sampler(
-        graph=self.graph,
+        graph=sampler_graph,
         plan=other_live.target_sampling_plan,
         schema=sampling_schema,
         batch_size=self.batch_size * self.num_negative_nodes,
@@ -347,7 +418,12 @@ class GNNLinkDatasetPreparator:
     )
 
     if self.cache_normalized_features:
-      if self.graph is other.graph:
+      if other.cache_normalized_features and _shares_node_features(
+          self.graph, other.graph, self.schema
+      ):
+        self.cache_normalized_features_device = (
+            other.cache_normalized_features_device
+        )
         self.live.normalized_source_graph = other_live.normalized_source_graph
         self.live.normalized_target_graph = other_live.normalized_target_graph
         self.live.normalized_jax_source_graph = (
@@ -357,41 +433,99 @@ class GNNLinkDatasetPreparator:
             other_live.normalized_jax_target_graph
         )
       else:
-        if self.cache_normalized_features_device == "host":
-          self.live.normalized_source_graph = (
-              other_live.source_normalizer.normalize_numpy(self.graph)
-          )
-          self.live.normalized_target_graph = (
-              other_live.target_normalizer.normalize_numpy(self.graph)
-          )
-        elif self.cache_normalized_features_device == "device":
-          self.live.normalized_jax_source_graph = (
-              other_live.source_normalizer.normalize_numpy_to_jax(
-                  self.graph, include_adjacencies=False
-              )
-          )
-          self.live.normalized_jax_target_graph = (
-              other_live.target_normalizer.normalize_numpy_to_jax(
-                  self.graph, include_adjacencies=False
-              )
-          )
+        self._populate_normalized_feature_cache(
+            self.live,
+            other_live.source_normalizer,
+            other_live.target_normalizer,
+        )
+
+  def _populate_normalized_feature_cache(
+      self,
+      live: LiveData,
+      source_normalizer: normalize_lib.GraphNormalizer,
+      target_normalizer: normalize_lib.GraphNormalizer,
+  ) -> None:
+    """Populates host or device normalized feature caches on live."""
+    same_norm_cfg = normalize_lib.normalizer_configs_equal(
+        source_normalizer.config, target_normalizer.config
+    )
+    if self.cache_normalized_features_device == "device":
+      try:
+        live.normalized_jax_source_graph = (
+            source_normalizer.normalize_numpy_to_jax(
+                self.graph, include_adjacencies=False
+            )
+        )
+        if same_norm_cfg:
+          live.normalized_jax_target_graph = live.normalized_jax_source_graph
         else:
-          raise ValueError(
-              "Unsupported `cache_normalized_features_device`: "
-              f"{self.cache_normalized_features_device}"
+          live.normalized_jax_target_graph = (
+              target_normalizer.normalize_numpy_to_jax(
+                  self.graph, include_adjacencies=False
+              )
           )
+        return
+      except (jax.errors.JaxRuntimeError, RuntimeError) as e:
+        if "RESOURCE_EXHAUSTED" not in str(e):
+          raise
+        log.warning(
+            "Out of device memory caching normalized graph features; falling"
+            " back to host cache."
+        )
+        self.cache_normalized_features_device = "host"
+        live.normalized_jax_source_graph = None
+        live.normalized_jax_target_graph = None
+
+    if self.cache_normalized_features_device == "host":
+      live.normalized_source_graph = source_normalizer.normalize_numpy(
+          self.graph
+      )
+      live.normalized_target_graph = (
+          live.normalized_source_graph
+          if same_norm_cfg
+          else target_normalizer.normalize_numpy(self.graph)
+      )
+    else:
+      raise ValueError(
+          "Unsupported cache_normalized_features_device:"
+          f" {self.cache_normalized_features_device}"
+      )
 
   def _build_neighbor_generator(
       self, sampler: in_memory_sampler_lib.Sampler | None
   ) -> edge_neighbor_generator_lib.EdgeNeighborGenerator:
+    """Creates a per-call EdgeNeighborGenerator with incremented seed."""
+    config = self.edge_neighbor_generator
+    if (
+        isinstance(
+            config,
+            edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig,
+        )
+        and config.seed is not None
+    ):
+      config = dataclasses.replace(
+          config, seed=config.seed + self._generator_call_idx
+      )
+      self._generator_call_idx += 1
     return edge_neighbor_generator_lib.EdgeNeighborGenerator(
         self.graph,
         self.schema,
         self.target_edgeset,
         self.num_negative_nodes,
-        config=self.edge_neighbor_generator,
+        config=config,
         sampler=sampler,
     )
+
+  def _sampler_graph(self) -> in_memory_graph_lib.InMemoryGraph:
+    if (
+        self.temporal_sampling
+        and self.mask_seed_edge
+        and self.strict_temporal_target_masking
+    ):
+      return strict_causal_target_edgeset_graph(
+          self.graph, self.target_edgeset, self.edgeset_timestamp_features
+      )
+    return self.graph
 
   def _sampling_schema(self) -> schema_lib.GraphSchema:
     return sampling_schema(
@@ -500,15 +634,16 @@ class GNNLinkDatasetPreparator:
         else target_plan_config
     )
 
+    sampler_graph = self._sampler_graph()
     source_sampler = in_memory_sampler_lib.create_sampler(
-        graph=self.graph,
+        graph=sampler_graph,
         plan=source_plan,
         schema=sampling_schema,
         batch_size=self.batch_size,
         edgeset_to_mask=edgeset_to_mask,
     )
     target_sampler = in_memory_sampler_lib.create_sampler(
-        graph=self.graph,
+        graph=sampler_graph,
         plan=target_plan,
         schema=sampling_schema,
         batch_size=self.batch_size * self.num_negative_nodes,
@@ -574,30 +709,43 @@ class GNNLinkDatasetPreparator:
     gen_raw_source_samples_iter = gen_raw_source_samples()
     gen_raw_target_samples_iter = gen_raw_target_samples()
     if self.num_samples_for_stats is not None:
-      # Limit the number of samples used to compute the feature stats.
+      # Note: The generators above yield individual samples, not batches.
       gen_raw_source_samples_iter = itertools.islice(
           gen_raw_source_samples_iter,
-          self.num_samples_for_stats // self.batch_size,
+          self.num_samples_for_stats,
       )
       gen_raw_target_samples_iter = itertools.islice(
           gen_raw_target_samples_iter,
-          self.num_samples_for_stats
-          // (self.batch_size * (1 + self.num_negative_nodes)),
+          self.num_samples_for_stats,
       )
 
     # Compute the feature statistics (for the feature normalization)
     if self.verbose_preparation:
       log.info("Compute feature statistics")
-    source_feature_stats = (
-        in_process_feature_statistics_lib.feature_statistics_from_graphs(
-            gen_raw_source_samples_iter, sampling_schema
-        )
-    )
-    target_feature_stats = (
-        in_process_feature_statistics_lib.feature_statistics_from_graphs(
-            gen_raw_target_samples_iter, sampling_schema
-        )
-    )
+    if source_plan == target_plan:
+      # Homogeneous source and target views share one pooled stats pass so both
+      # towers receive identical normalizer configs and can share encoders/caches.
+      shared_feature_stats = (
+          in_process_feature_statistics_lib.feature_statistics_from_graphs(
+              itertools.chain(
+                  gen_raw_source_samples_iter, gen_raw_target_samples_iter
+              ),
+              sampling_schema,
+          )
+      )
+      source_feature_stats = shared_feature_stats
+      target_feature_stats = shared_feature_stats
+    else:
+      source_feature_stats = (
+          in_process_feature_statistics_lib.feature_statistics_from_graphs(
+              gen_raw_source_samples_iter, sampling_schema
+          )
+      )
+      target_feature_stats = (
+          in_process_feature_statistics_lib.feature_statistics_from_graphs(
+              gen_raw_target_samples_iter, sampling_schema
+          )
+      )
 
     if self.verbose_preparation:
       log.info("  Source stats:\n%s", source_feature_stats)
@@ -612,64 +760,104 @@ class GNNLinkDatasetPreparator:
         schema=sampling_schema, padding=None, sentinel_offset=True
     )
 
+    late_temporal_batches: list[NodeIdsBatch] = []
+    if self.temporal_sampling:
+      target_edgeset_data = self.graph.edge_sets[self.target_edgeset]
+      ts_feature = self.edgeset_timestamp_features[self.target_edgeset]
+      num_total_edges = target_edgeset_data.num_edges()
+      assert num_total_edges is not None
+      candidate_idxs = (
+          np.asarray(self.seed_edge_idxs, dtype=np.int64)
+          if self.seed_edge_idxs is not None
+          else np.arange(num_total_edges, dtype=np.int64)
+      )
+      if len(candidate_idxs) >= self.batch_size:
+        candidate_ts = target_edgeset_data.features[ts_feature][candidate_idxs]
+        tail_count = min(
+            len(candidate_idxs),
+            _NUM_LATE_TEMPORAL_PADDING_BATCHES * self.batch_size,
+        )
+        tail_pos = np.argpartition(
+            candidate_ts, len(candidate_ts) - tail_count
+        )[-tail_count:]
+        late_edge_idxs = candidate_idxs[tail_pos]
+        for start in range(
+            0, tail_count - self.batch_size + 1, self.batch_size
+        ):
+          batch_edge_idxs = late_edge_idxs[start : start + self.batch_size]
+          nei = nei_generator.generate(batch_edge_idxs)
+          late_temporal_batches.append(
+              NodeIdsBatch(
+                  pos_src_node_idxs=nei.pos_src_node_idxs,
+                  pos_trg_node_idxs=nei.pos_trg_node_idxs,
+                  neg_trg_node_idxs=nei.neg_trg_node_idxs,
+                  edge_idxs=batch_edge_idxs,
+                  seed_timestamps=target_edgeset_data.features[ts_feature][
+                      batch_edge_idxs
+                  ],
+              )
+          )
+
+    def _iter_padding_seed_batches() -> Iterator[NodeIdsBatch]:
+      yield from late_temporal_batches
+      while True:
+        yield from self._in_memory_generate_node_ids(nei_generator)
+
     def gen_merged_positive_source_samples() -> (
         Iterator[in_memory_graph_lib.InMemoryGraph]
     ):
-      while True:
-        for batch_seed in self._in_memory_generate_node_ids(nei_generator):
-          masked_edge_idxs = (
-              batch_seed.edge_idxs
-              if self.mask_seed_edge and batch_seed.seed_timestamps is None
-              else None
-          )
-          samples = source_sampler.sample(
-              batch_seed.pos_src_node_idxs,
-              masked_edge_idxs=masked_edge_idxs,
-              seed_timestamps=batch_seed.seed_timestamps,
-          )
-          merged_samples, _ = graph_merger(samples)
-          yield merged_samples
+      for batch_seed in _iter_padding_seed_batches():
+        masked_edge_idxs = (
+            batch_seed.edge_idxs
+            if self.mask_seed_edge and batch_seed.seed_timestamps is None
+            else None
+        )
+        samples = source_sampler.sample(
+            batch_seed.pos_src_node_idxs,
+            masked_edge_idxs=masked_edge_idxs,
+            seed_timestamps=batch_seed.seed_timestamps,
+        )
+        merged_samples, _ = graph_merger(samples)
+        yield merged_samples
 
     def gen_merged_positive_target_samples() -> (
         Iterator[in_memory_graph_lib.InMemoryGraph]
     ):
-      while True:
-        for batch_seed in self._in_memory_generate_node_ids(nei_generator):
-          masked_edge_idxs = (
-              batch_seed.edge_idxs
-              if self.mask_seed_edge and batch_seed.seed_timestamps is None
-              else None
-          )
-          samples = target_sampler.sample(
-              batch_seed.pos_trg_node_idxs,
-              masked_edge_idxs=masked_edge_idxs,
-              seed_timestamps=batch_seed.seed_timestamps,
-          )
-          merged_samples, _ = graph_merger(samples)
-          yield merged_samples
+      for batch_seed in _iter_padding_seed_batches():
+        masked_edge_idxs = (
+            batch_seed.edge_idxs
+            if self.mask_seed_edge and batch_seed.seed_timestamps is None
+            else None
+        )
+        samples = target_sampler.sample(
+            batch_seed.pos_trg_node_idxs,
+            masked_edge_idxs=masked_edge_idxs,
+            seed_timestamps=batch_seed.seed_timestamps,
+        )
+        merged_samples, _ = graph_merger(samples)
+        yield merged_samples
 
     def gen_merged_negative_target_samples() -> (
         Iterator[in_memory_graph_lib.InMemoryGraph]
     ):
-      while True:
-        for batch_seed in self._in_memory_generate_node_ids(nei_generator):
-          neg_seed_timestamps = (
-              np.repeat(batch_seed.seed_timestamps, self.num_negative_nodes)
-              if batch_seed.seed_timestamps is not None
-              else None
-          )
-          neg_masked_edge_idxs = (
-              np.repeat(batch_seed.edge_idxs, self.num_negative_nodes, axis=0)
-              if self.mask_seed_edge and batch_seed.seed_timestamps is None
-              else None
-          )
-          samples = target_sampler.sample(
-              batch_seed.neg_trg_node_idxs.flatten(),
-              masked_edge_idxs=neg_masked_edge_idxs,
-              seed_timestamps=neg_seed_timestamps,
-          )
-          merged_samples, _ = graph_merger(samples)
-          yield merged_samples
+      for batch_seed in _iter_padding_seed_batches():
+        neg_seed_timestamps = (
+            np.repeat(batch_seed.seed_timestamps, self.num_negative_nodes)
+            if batch_seed.seed_timestamps is not None
+            else None
+        )
+        neg_masked_edge_idxs = (
+            np.repeat(batch_seed.edge_idxs, self.num_negative_nodes, axis=0)
+            if self.mask_seed_edge and batch_seed.seed_timestamps is None
+            else None
+        )
+        samples = target_sampler.sample(
+            batch_seed.neg_trg_node_idxs.flatten(),
+            masked_edge_idxs=neg_masked_edge_idxs,
+            seed_timestamps=neg_seed_timestamps,
+        )
+        merged_samples, _ = graph_merger(samples)
+        yield merged_samples
 
     gen_merged_positive_source_samples_iter = (
         gen_merged_positive_source_samples()
@@ -681,38 +869,57 @@ class GNNLinkDatasetPreparator:
         gen_merged_negative_target_samples()
     )
     if self.num_samples_for_stats is not None:
-      # Limit the number of samples used to compute the paddings
+      # Limit the number of merged batches used to compute the paddings while
+      # ensuring at least a minimum number of batches are observed.
+      min_pad_batches = min(
+          max(1, self.num_samples_for_stats), _MIN_PADDING_ESTIMATION_BATCHES
+      )
+      num_pos_pad_batches = max(
+          min_pad_batches, self.num_samples_for_stats // self.batch_size
+      )
+      num_neg_pad_batches = max(
+          min_pad_batches,
+          self.num_samples_for_stats
+          // max(1, self.batch_size * max(1, self.num_negative_nodes)),
+      )
       gen_merged_positive_source_samples_iter = itertools.islice(
           gen_merged_positive_source_samples_iter,
-          self.num_samples_for_stats // self.batch_size,
+          num_pos_pad_batches,
       )
       gen_merged_positive_target_samples_iter = itertools.islice(
           gen_merged_positive_target_samples_iter,
-          self.num_samples_for_stats // self.batch_size,
+          num_pos_pad_batches,
       )
       gen_merged_negative_target_samples_iter = itertools.islice(
           gen_merged_negative_target_samples_iter,
-          self.num_samples_for_stats
-          // (self.batch_size * self.num_negative_nodes),
+          num_neg_pad_batches,
       )
 
     # Compute the batched graph statistics (for the padding)
     if self.verbose_preparation:
       log.info("Compute graph statistics for padding")
 
+    effective_padding_margin = (
+        max(self.padding_margin, _MIN_TEMPORAL_PADDING_MARGIN)
+        if self.temporal_sampling
+        else self.padding_margin
+    )
     positive_source_padding = padding_lib.padding_from_graph_generator(
         sampling_schema,
         gen_merged_positive_source_samples_iter,
+        relative_margin=effective_padding_margin,
         max_timeseries_len=source_plan.max_timeseries_len,
     )
     positive_target_padding = padding_lib.padding_from_graph_generator(
         sampling_schema,
         gen_merged_positive_target_samples_iter,
+        relative_margin=effective_padding_margin,
         max_timeseries_len=target_plan.max_timeseries_len,
     )
     negative_target_padding = padding_lib.padding_from_graph_generator(
         sampling_schema,
         gen_merged_negative_target_samples_iter,
+        relative_margin=effective_padding_margin,
         max_timeseries_len=target_plan.max_timeseries_len,
     )
 
@@ -756,19 +963,30 @@ class GNNLinkDatasetPreparator:
         stats=source_feature_stats,
         config=self.auto_normalize_config,
     )
-    target_normalizer = normalize_lib.auto_normalize(
-        schema=target_padded_schema,
-        stats=target_feature_stats,
-        config=self.auto_normalize_config,
-    )
+    if (
+        target_feature_stats is source_feature_stats
+        and target_padded_schema == source_padded_schema
+    ):
+      target_normalizer = source_normalizer
+    else:
+      target_normalizer = normalize_lib.auto_normalize(
+          schema=target_padded_schema,
+          stats=target_feature_stats,
+          config=self.auto_normalize_config,
+      )
 
     # If the normalizer requires seed_timestamps or the schema has timeseries
     # features, we cannot cache the normalized features because the
     # normalization depends on the seed timestamps.
+    has_empty_nodeset = any(
+        not self.graph.node_sets[nodeset_name].num_nodes
+        for nodeset_name in self.schema.node_sets
+    )
     cannot_cache_normalized_features = (
         "seed_timestamps" in source_normalizer.accepted_kwargs
         or "seed_timestamps" in target_normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
+        or has_empty_nodeset
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -799,30 +1017,9 @@ class GNNLinkDatasetPreparator:
       target_sampler.set_return_options(
           return_features=False, return_node_idxs=True
       )
-
-      if self.cache_normalized_features_device == "host":
-        self.live.normalized_source_graph = source_normalizer.normalize_numpy(
-            self.graph
-        )
-        self.live.normalized_target_graph = target_normalizer.normalize_numpy(
-            self.graph
-        )
-      elif self.cache_normalized_features_device == "device":
-        self.live.normalized_jax_source_graph = (
-            source_normalizer.normalize_numpy_to_jax(
-                self.graph, include_adjacencies=False
-            )
-        )
-        self.live.normalized_jax_target_graph = (
-            target_normalizer.normalize_numpy_to_jax(
-                self.graph, include_adjacencies=False
-            )
-        )
-      else:
-        raise ValueError(
-            "Unsupported `cache_normalized_features_device`: "
-            f"{self.cache_normalized_features_device}"
-        )
+      self._populate_normalized_feature_cache(
+          self.live, source_normalizer, target_normalizer
+      )
 
   def _sample_and_merge(
       self,
@@ -1044,6 +1241,8 @@ class GNNLinkDatasetPreparator:
         positive_source_offsets=raw.positive_source_offsets,
         positive_target_offsets=raw.positive_target_offsets,
         negative_target_offsets=raw.negative_target_offsets,
+        positive_target_node_idxs=batch_seed.pos_trg_node_idxs,
+        negative_target_node_idxs=batch_seed.neg_trg_node_idxs,
     )
 
   def generate(
@@ -1121,6 +1320,12 @@ class GNNLinkDatasetPreparator:
         negative_target_offsets={
             k: jnp.asarray(v) for k, v in raw.negative_target_offsets.items()
         },
+        positive_target_node_idxs=jnp.asarray(
+            batch_seed.pos_trg_node_idxs, dtype=jnp.int32
+        ),
+        negative_target_node_idxs=jnp.asarray(
+            batch_seed.neg_trg_node_idxs, dtype=jnp.int32
+        ),
     )
 
   def generate_jax(

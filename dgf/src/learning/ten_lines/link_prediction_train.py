@@ -14,7 +14,8 @@
 
 """The logic to train a link prediction model."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+import dataclasses
 import itertools
 import os
 import time
@@ -65,27 +66,177 @@ EncoderConfig = link_prediction_core_model.EncoderConfig
 LinkPredictionTask = link_prediction_model.LinkPredictionTask
 HParam = link_prediction_model.HParam
 
-# Range of the automatic batch size. See `common.select_batch_size`.
-_AUTO_BATCH_SIZE_RANGE = (4, 8)
-# Default learning rate divided by the batch size (i.e. 1e-3 for a batch of 8).
-_LEARNING_RATE_PER_EXAMPLE = 1e-3 / 8
+_MULTI_RELATIONAL_EDGESET_THRESHOLD = 3
+_MIN_AUTO_VALID_STEPS = 16
 
 
-def _estimate_num_train_seed_edges(
+@dataclasses.dataclass(frozen=True)
+class _LinkEdgeCounts:
+  """Estimated train, validation, and full-graph target edge counts."""
+
+  train: int | None
+  valid: int | None
+  total: int | None
+
+
+def _estimate_num_train_and_valid_seed_edges(
     graph: in_memory_graph.InMemoryGraph,
     valid_graph: in_memory_graph.InMemoryGraph | None,
     target_edgeset: str,
     train_seed_edges: common.SeedNodeIdxs | None,
+    valid_seed_edges: common.SeedNodeIdxs | None,
     validation_ratio: float,
-) -> int | None:
-  """Estimates the number of training seed edges, or None if unknown."""
+) -> _LinkEdgeCounts:
+  """Estimates training, validation, and full-graph target edge counts."""
+  num_graph_edges = graph.edge_sets[target_edgeset].num_edges()
+  num_valid_graph_edges = (
+      valid_graph.edge_sets[target_edgeset].num_edges()
+      if valid_graph is not None
+      else num_graph_edges
+  )
+
   if train_seed_edges is not None:
-    return len(train_seed_edges)
-  # TODO(gbm): Add support for training on pre-computed graph samples.
-  num_edges = graph.edge_sets[target_edgeset].num_edges()
-  if num_edges is None or valid_graph is not None:
-    return num_edges
-  return int(num_edges * (1 - validation_ratio))
+    num_train = len(train_seed_edges)
+    if valid_seed_edges is not None:
+      num_valid = len(valid_seed_edges)
+    else:
+      num_valid = num_valid_graph_edges
+    return _LinkEdgeCounts(
+        train=num_train, valid=num_valid, total=num_graph_edges
+    )
+
+  if valid_seed_edges is not None:
+    return _LinkEdgeCounts(
+        train=num_graph_edges,
+        valid=len(valid_seed_edges),
+        total=num_graph_edges,
+    )
+
+  if num_graph_edges is None:
+    return _LinkEdgeCounts(train=None, valid=num_valid_graph_edges, total=None)
+
+  if valid_graph is not None or validation_ratio == 0:
+    return _LinkEdgeCounts(
+        train=num_graph_edges,
+        valid=num_valid_graph_edges,
+        total=num_graph_edges,
+    )
+
+  est_valid = max(1, int(num_graph_edges * validation_ratio))
+  est_train = max(1, num_graph_edges - est_valid)
+  return _LinkEdgeCounts(
+      train=est_train, valid=est_valid, total=num_graph_edges
+  )
+
+
+def _select_link_batch_size(
+    num_train_edges: int | None,
+    num_valid_edges: int | None,
+    num_graph_edges: int | None,
+    *,
+    num_sampling_edgesets: int,
+    uses_internal_split: bool,
+) -> int:
+  """Selects an automatic link prediction batch size from split sizes.
+
+  Caps batch size at 64 on multi-relational graphs (where subgraph fan-out
+  raises memory use) and 128 otherwise, and shrinks to powers of two on tiny
+  splits so both train and validation splits fit full batches.
+  """
+  max_batch_size = (
+      64
+      if num_sampling_edgesets >= _MULTI_RELATIONAL_EDGESET_THRESHOLD
+      else 128
+  )
+  if num_train_edges is None:
+    return max_batch_size
+
+  if num_train_edges < 256:
+    raw_batch_size = max(4, min(32, num_train_edges // 4))
+    batch_size = 1 << (raw_batch_size.bit_length() - 1)
+  elif num_train_edges < 2048:
+    batch_size = 64
+  else:
+    batch_size = max_batch_size
+
+  batch_size = min(batch_size, max_batch_size, max(1, num_train_edges))
+  if num_valid_edges is not None and num_valid_edges > 0:
+    batch_size = min(batch_size, num_valid_edges)
+  if (
+      uses_internal_split
+      and num_graph_edges is not None
+      and num_graph_edges >= 2
+  ):
+    batch_size = min(batch_size, num_graph_edges // 2)
+  return max(1, batch_size)
+
+
+def _select_link_num_train_steps(
+    num_train_edges: int | None,
+    batch_size: int,
+    *,
+    num_sampling_edgesets: int,
+    time_aware: bool,
+) -> int:
+  """Selects an automatic number of link training steps.
+
+  Targets 8 epochs clamped between 200 and a topology cap (1200 for
+  multi-relational graphs, 2000 for temporal graphs, 3500 otherwise) so small
+  splits converge without overfitting while expensive subgraphs stay bounded.
+  """
+  if time_aware:
+    max_steps = 2000
+  elif num_sampling_edgesets >= _MULTI_RELATIONAL_EDGESET_THRESHOLD:
+    max_steps = 1200
+  else:
+    max_steps = 3500
+
+  if num_train_edges is None:
+    return max_steps
+  target_steps = (8 * max(1, num_train_edges)) // batch_size
+  return max(200, min(max_steps, target_steps))
+
+
+def _select_link_learning_rate(batch_size: int) -> float:
+  """Selects a square-root-scaled learning rate for the given batch size.
+
+  Scales 1e-3 at batch size 16 by sqrt(batch_size / 16) clamped to [5e-4, 3e-3]
+  to keep Adam update noise roughly stable across auto-selected batch sizes.
+  """
+  scaled_lr = 1e-3 * float(np.sqrt(batch_size / 16.0))
+  return float(np.clip(scaled_lr, 5e-4, 3e-3))
+
+
+def _compute_link_bce_loss(
+    pos_logits: jax.Array,
+    neg_logits: jax.Array,
+    positive_target_node_idxs: jax.Array | None,
+    negative_target_node_idxs: jax.Array | None,
+) -> jax.Array:
+  """Computes balanced binary cross-entropy masking colliding negative targets."""
+  neg_logits_2d = neg_logits.reshape(pos_logits.shape[0], -1)
+  if (
+      positive_target_node_idxs is not None
+      and negative_target_node_idxs is not None
+  ):
+    explicit_valid_mask = (
+        negative_target_node_idxs != positive_target_node_idxs[:, None]
+    )
+  else:
+    explicit_valid_mask = jnp.ones_like(neg_logits_2d, dtype=jnp.bool_)
+
+  pos_bce = jnp.mean(
+      optax.sigmoid_binary_cross_entropy(pos_logits, jnp.ones_like(pos_logits))
+  )
+  neg_bce_per_item = optax.sigmoid_binary_cross_entropy(
+      neg_logits_2d, jnp.zeros_like(neg_logits_2d)
+  )
+  valid_neg_count = jnp.maximum(jnp.sum(explicit_valid_mask), 1.0)
+  neg_bce = (
+      jnp.sum(jnp.where(explicit_valid_mask, neg_bce_per_item, 0.0))
+      / valid_neg_count
+  )
+  return 0.5 * (pos_bce + neg_bce)
 
 
 def compute_train_and_valid_edge_idxs(
@@ -97,34 +248,33 @@ def compute_train_and_valid_edge_idxs(
     train_seed_edges: common.SeedNodeIdxs | None,
     valid_seed_edges: common.SeedNodeIdxs | None,
     max_num_valid_examples: int | None,
+    *,
+    temporal_sampling: bool,
+    edgeset_timestamp_features: Mapping[str, str] | None,
+    verbose: int,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-  """Computes the training and validation seed edges indices.
-
-  Logics:
-    - If `train_seed_edges` is provided, use it as training seed edges.
-    - Else if `valid_seed_edges` is provided, use it as validation seed edges.
-    - Else if `validation_ratio` is 0 or `valid_graph` is None, use the full
-      dataset for training.
-    - Else, split the dataset into training and validation seed edges.
+  """Computes the training and validation seed edge indices.
 
   Args:
     graph: The input graph data structure.
-    valid_graph: An optional graph for validation. If None, `graph` is used.
+    valid_graph: An optional graph for validation. If None, graph is used.
     hparams: Hyperparameters for the model.
     task: The link prediction task configuration.
     validation_ratio: The ratio of edges to use for validation when splitting
       from the training graph.
-    train_seed_edges: Optional list of edge indices to use for training.
-    valid_seed_edges: Optional list of edge indices to use for validation.
+    train_seed_edges: Optional sequence of edge indices to use for training.
+    valid_seed_edges: Optional sequence of edge indices to use for validation.
     max_num_valid_examples: Optional maximum number of validation examples to
-      generate.
+      generate. Not applied to chronological splits.
+    temporal_sampling: If True, splits chronologically by edge creation time.
+    edgeset_timestamp_features: Optional mapping from edgeset name to creation
+      time feature name.
+    verbose: Logging verbosity level.
 
   Returns:
-    The effective `train_seed_edges` and `valid_seed_edges` to use for
-  training.
+    A tuple (train_seed_edges, valid_seed_edges), where None indicates using
+    all edges in the corresponding graph.
   """
-
-  # Number of available edges.
   num_graph_seed_edges = graph.edge_sets[task.target_edgeset].num_edges()
   if valid_graph is None:
     num_valid_graph_seed_edges = num_graph_seed_edges
@@ -138,23 +288,21 @@ def compute_train_and_valid_edge_idxs(
 
   if train_seed_edges is not None:
     # The user provided the seed edges. We directly return them.
-    return np.array(train_seed_edges), (
-        np.array(valid_seed_edges) if valid_seed_edges is not None else None
+    return np.asarray(train_seed_edges, dtype=np.int64), (
+        np.asarray(valid_seed_edges, dtype=np.int64)
+        if valid_seed_edges is not None
+        else None
     )
 
   if valid_seed_edges is not None:
-    # Validation idxs but not training idxs.
     if valid_graph is None:
       raise ValueError(
-          "`valid_seed_edges` can only be specified when `train_seed_edges` is"
-          " also specified if not validation graph (valid_graph) is provided."
+          "valid_seed_edges can only be specified when train_seed_edges is"
+          " also specified if no validation graph (valid_graph) is provided."
       )
-    return None, np.array(valid_seed_edges)
-
-  # The user did not provide any seed edges.
+    return None, np.asarray(valid_seed_edges, dtype=np.int64)
 
   if validation_ratio == 0 or valid_graph is not None:
-    # Use the full dataset for training.
     log.info(
         "Train model on the full provided graphs. Num training seed edges:"
         " %d. Num validation seed edges: %d",
@@ -163,20 +311,80 @@ def compute_train_and_valid_edge_idxs(
     )
     return None, None
 
-  # The user only provided a train graph (no valid graph) and no seed edges.
-  train_seed_edge_idxs, valid_seed_edge_idxs = util.split_train_valid(
-      num_graph_seed_edges,
-      validation_ratio,
-      hparams.random_seed,
-      batch_size=hparams.batch_size,
-      max_num_valid_examples=max_num_valid_examples,
-  )
+  if temporal_sampling:
+    ts_feature = (edgeset_timestamp_features or {}).get(task.target_edgeset)
+    if ts_feature is None:
+      raise ValueError(
+          f"Target edgeset '{task.target_edgeset}' must have a creation time"
+          " feature when temporal_sampling=True."
+      )
+    train_seed_edge_idxs, valid_seed_edge_idxs = (
+        util.split_train_valid_temporal(
+            creation_times=graph.edge_sets[task.target_edgeset].features[
+                ts_feature
+            ],
+            validation_ratio=validation_ratio,
+            batch_size=hparams.batch_size,
+            # Note: Not capped, so the split time follows validation_ratio.
+            # The cached validation uses a random subset of those edges.
+            max_num_valid_examples=None,
+            verbose=verbose >= 1,
+        )
+    )
+  else:
+    train_seed_edge_idxs, valid_seed_edge_idxs = util.split_train_valid(
+        num_graph_seed_edges,
+        validation_ratio,
+        hparams.random_seed,
+        batch_size=hparams.batch_size,
+        max_num_valid_examples=max_num_valid_examples,
+    )
   log.info(
       "Num. training seed edges: %d, Num. validation seed edges: %d",
       len(train_seed_edge_idxs),
       len(valid_seed_edge_idxs),
   )
   return train_seed_edge_idxs, valid_seed_edge_idxs
+
+
+def _exclude_valid_edges_from_train_graph(
+    graph: in_memory_graph.InMemoryGraph,
+    schema: schema_lib.GraphSchema,
+    target_edgeset: str,
+    train_seed_edge_idxs: np.ndarray,
+    valid_seed_edge_idxs: np.ndarray,
+) -> tuple[in_memory_graph.InMemoryGraph, np.ndarray]:
+  """Removes validation-only target edges from the training message-passing graph."""
+  target_edgeset_data = graph.edge_sets[target_edgeset]
+  num_edges = target_edgeset_data.num_edges()
+  if num_edges is None:
+    raise ValueError(
+        f"Target edgeset '{target_edgeset}' has unknown num_edges."
+    )
+  keep_mask = np.ones(num_edges, dtype=bool)
+  keep_mask[valid_seed_edge_idxs] = False
+  keep_mask[train_seed_edge_idxs] = True
+  if np.all(keep_mask):
+    return graph, train_seed_edge_idxs
+
+  old_to_new = np.cumsum(keep_mask) - 1
+  remapped_train_idxs = old_to_new[train_seed_edge_idxs]
+  sliced_edgeset = in_memory_graph.InMemoryEdgeSet(
+      adjacency=np.ascontiguousarray(
+          target_edgeset_data.adjacency[:, keep_mask]
+      ),
+      features={
+          feature_name: np.ascontiguousarray(
+              target_edgeset_data.features[feature_name][keep_mask]
+          )
+          for feature_name in schema.edge_sets[target_edgeset].features
+      },
+  )
+  sliced_graph = dataclasses.replace(
+      graph,
+      edge_sets={**graph.edge_sets, target_edgeset: sliced_edgeset},
+  )
+  return sliced_graph, remapped_train_idxs
 
 
 def prepare_datasets(
@@ -191,7 +399,6 @@ def prepare_datasets(
     valid_seed_edges: common.SeedNodeIdxs | None,
     num_valid_steps: int | None,
     cache_valid_dataset: bool,
-    batch_size: int,
     cache_normalized_features: bool,
     cache_normalized_features_device: Literal["host", "device"],
     source_sampling_plan: sampling_config_lib.SamplingPlan | None,
@@ -208,7 +415,7 @@ def prepare_datasets(
   if not cache_valid_dataset or num_valid_steps is None:
     max_num_valid_examples = None
   else:
-    max_num_valid_examples = num_valid_steps * batch_size
+    max_num_valid_examples = num_valid_steps * hparams.batch_size
 
   train_seed_edge_idxs, valid_seed_edge_idxs = (
       compute_train_and_valid_edge_idxs(
@@ -220,6 +427,9 @@ def prepare_datasets(
           train_seed_edges=train_seed_edges,
           valid_seed_edges=valid_seed_edges,
           max_num_valid_examples=max_num_valid_examples,
+          temporal_sampling=temporal_sampling,
+          edgeset_timestamp_features=edgeset_timestamp_features,
+          verbose=verbose,
       )
   )
 
@@ -232,10 +442,11 @@ def prepare_datasets(
       temporal_strategy=sampling_config_lib.TemporalStrategy.AUTO,
   )
 
-  # TODO(gbm): Parametrize.
   if hparams.negative_edges == "random":
     edge_neighbor_generator = (
-        edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig()
+        edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+            seed=hparams.random_seed
+        )
     )
   elif hparams.negative_edges == "random-walk":
     edge_neighbor_generator = (
@@ -246,8 +457,26 @@ def prepare_datasets(
   else:
     raise ValueError(f"Unknown negative_edges type: {hparams.negative_edges}")
 
-  # TODO(gbm): Should we allow for the training and validation graphs to be in
-  # different format?
+  train_graph = graph
+  effective_train_seed_idxs = train_seed_edge_idxs
+  # Note: Only the validation edges are removed. The edges that are in neither
+  # the training nor the validation seeds are kept for message passing.
+  if (
+      valid_graph is None
+      and train_seed_edge_idxs is not None
+      and valid_seed_edge_idxs is not None
+      and hparams.message_passing_on_target_edgeset
+  ):
+    train_graph, effective_train_seed_idxs = (
+        _exclude_valid_edges_from_train_graph(
+            graph,
+            schema,
+            task.target_edgeset,
+            train_seed_edge_idxs,
+            valid_seed_edge_idxs,
+        )
+    )
+
   common_kwargs = {
       "schema": schema,
       "sampling_config": sampling_config,
@@ -258,6 +487,7 @@ def prepare_datasets(
       "target_edgeset": task.target_edgeset,
       "verbose_preparation": verbose >= 2,
       "num_negative_nodes": hparams.num_negative_nodes,
+      "padding_margin": hparams.padding_margin,
       "auto_normalize_config": normalize_lib.AutoNormalizeConfig(
           keep_raw_features=set(),
           ignore_features_without_stats=True,
@@ -272,33 +502,60 @@ def prepare_datasets(
       "cache_normalized_features": cache_normalized_features,
       "cache_normalized_features_device": cache_normalized_features_device,
       "temporal_sampling": temporal_sampling,
+      "strict_temporal_target_masking": hparams.strict_temporal_target_masking,
       "edgeset_timestamp_features": edgeset_timestamp_features,
   }
 
   train_dataset = link_prediction_dataset.GNNLinkDatasetPreparator(
-      graph=graph,
-      seed_edge_idxs=train_seed_edge_idxs,
+      graph=train_graph,
+      seed_edge_idxs=effective_train_seed_idxs,
       shuffle=True,
       **common_kwargs,
   )
-  # Note: This stage computes the feature statistics and the padder.
-  train_dataset.prepare()
+  # Note: The validation examples are sampled from the full graph. Only the
+  # seed edge is masked, i.e., the other validation edges are visible.
+  effective_valid_graph = valid_graph if valid_graph is not None else graph
+  effective_valid_seed_idxs = valid_seed_edge_idxs
+  if cache_valid_dataset:
+    num_valid_edges = (
+        effective_valid_graph.edge_sets[task.target_edgeset].num_edges()
+        if isinstance(effective_valid_graph, in_memory_graph.InMemoryGraph)
+        else None
+    )
+    effective_valid_seed_idxs = common.permute_cached_valid_seeds(
+        effective_valid_seed_idxs,
+        num_valid_edges,
+        random_seed=hparams.random_seed,
+        max_num_seeds=max_num_valid_examples,
+    )
 
   valid_dataset = link_prediction_dataset.GNNLinkDatasetPreparator(
-      graph=valid_graph if valid_graph is not None else graph,
-      seed_edge_idxs=valid_seed_edge_idxs,
-      # We shuffle the validation iff. it is not cached.
+      graph=effective_valid_graph,
+      seed_edge_idxs=effective_valid_seed_idxs,
       shuffle=not cache_valid_dataset,
       **common_kwargs,
   )
-  valid_dataset.prepare_from_existing_one(train_dataset)
 
+  num_training = (
+      len(effective_train_seed_idxs)
+      if effective_train_seed_idxs is not None
+      else train_graph.edge_sets[task.target_edgeset].num_edges()
+  )
+  num_validation = (
+      len(valid_seed_edge_idxs)
+      if valid_seed_edge_idxs is not None
+      else effective_valid_graph.edge_sets[task.target_edgeset].num_edges()
+  )
   common.check_number_of_seeds(
       batch_size=hparams.batch_size,
-      num_training=train_dataset.num_edge_in_seed_edgeset(),
-      num_validation=valid_dataset.num_edge_in_seed_edgeset(),
+      num_training=num_training,
+      num_validation=num_validation,
       key="edge",
   )
+
+  # Compute feature statistics and static paddings after validating split sizes.
+  train_dataset.prepare()
+  valid_dataset.prepare_from_existing_one(train_dataset)
 
   return train_dataset, valid_dataset
 
@@ -308,6 +565,9 @@ def create_core_model_config(
     task: LinkPredictionTask,
     schema: schema_lib.GraphSchema,
     max_timeseries_len: int,
+    *,
+    sampling_schema: schema_lib.GraphSchema,
+    shared_normalizer: bool,
 ) -> CoreModelConfig:
   """Creates the core model architecture from the user inputs.
 
@@ -318,13 +578,23 @@ def create_core_model_config(
     max_timeseries_len: Maximum sequence length from the sampling plans. The
       encoder config is shared by the source and target towers, so this should
       cover both plans.
+    sampling_schema: Sampling schema used to determine whether sampled
+      subgraphs contain edges for structural degree features.
+    shared_normalizer: Whether source and target normalizer configs match so
+      sharing a homogeneous GNN backbone is safe.
 
   Returns:
     The core model config.
   """
+  source_nodeset = schema.edge_sets[task.target_edgeset].source
+  target_nodeset = schema.edge_sets[task.target_edgeset].target
+  has_sampled_edges = hparams.num_sampling_hops > 0 and bool(
+      sampling_schema.edge_sets
+  )
   return CoreModelConfig(
-      source_nodeset=schema.edge_sets[task.target_edgeset].source,
-      target_nodeset=schema.edge_sets[task.target_edgeset].target,
+      source_nodeset=source_nodeset,
+      target_nodeset=target_nodeset,
+      share_encoder=source_nodeset == target_nodeset and shared_normalizer,
       encoder_config=EncoderConfig(
           embbed_graph=preprocess.EmbedGraphConfig(
               feature_embedder=preprocess.EmbedFeatureSetConfig(
@@ -332,15 +602,25 @@ def create_core_model_config(
                       hparams,
                       max_timeseries_len=max_timeseries_len,
                   ),
-              )
+                  normalize_embeddings=common.should_normalize_vector_embeddings(
+                      schema
+                  ),
+              ),
+              include_node_degrees=has_sampled_edges,
           ),
-          pre_mlp=standard.ingest_feature(
+          pre_mlp=standard.residual_ingest_feature(
               dims=hparams.node_embedding_dim,
+              dropout_rate=hparams.dropout,
+              num_blocks=0,
           ),
-          graph_conv=common.build_gnn_config(hparams),  # pyrefly: ignore[bad-argument-type]
-          post_mlp=standard.identity(),
+          graph_conv=common.build_gnn_config(hparams),
+          post_mlp=standard.residual_projection(
+              dims=hparams.node_embedding_dim,
+              dropout_rate=hparams.dropout,
+          ),
           num_layers=hparams.num_layers,
           dropout=hparams.dropout,
+          scale_embeddings=True,
       ),
   )
 
@@ -356,21 +636,26 @@ def train_link_model(
     verbose: int = 2,
     check_graph: bool = True,
     validation_ratio: float = 0.1,
-    train_seed_edges: list[int] | None = None,
-    valid_seed_edges: list[int] | None = None,
-    num_train_steps: int | None = 10_000,
-    num_valid_steps: int | None = 1_000,
-    valid_every_n_steps: int = 1000,
+    train_seed_edges: common.SeedNodeIdxs | None = None,
+    valid_seed_edges: common.SeedNodeIdxs | None = None,
+    num_train_steps: int | None = None,
+    num_valid_steps: int | None = None,
+    valid_every_n_steps: int | None = None,
     valid_graph: in_memory_graph.InMemoryGraph | None = None,
-    num_sampling_hops: int = 2,
-    sampling_width: int = 15,
-    num_layers: int = 2,
+    num_sampling_hops: int | None = None,
+    sampling_width: int | None = None,
+    num_layers: int | None = None,
     batch_size: int | None = None,
     node_embedding_dim: int = 128,
     learning_rate: float | None = None,
+    dropout: float = 0.1,
+    weight_decay: float = 1e-4,
+    warmup_steps: int | None = None,
+    gradient_clip_norm: float | None = 1.0,
+    padding_margin: float = 0.1,
     cache_valid_dataset: bool = True,
     time_aware: bool = False,
-    num_negative_nodes: int = 8,
+    num_negative_nodes: int | None = None,
     message_passing_on_target_edgeset: bool = True,
     negative_edges: Literal["random", "random-walk"] = "random",
     random_walk_num_walks_per_negative: int = 10,
@@ -382,7 +667,7 @@ def train_link_model(
     cache_normalized_features: bool = False,
     cache_normalized_features_device: Literal["host", "device"] = "device",
     export_metrics_to_xm: bool = False,
-    architecture: common.Architecture | str = common.DEFAULT_ARCHITECTURE,
+    architecture: common.Architecture | str = common.Architecture.MT_ALBIS,
     timeseries_encoder: common.TimeseriesEncoder | str = (
         common.DEFAULT_TIMESERIES_ENCODER
     ),
@@ -431,29 +716,46 @@ def train_link_model(
     validation_ratio: Ratio of edges to use for validation. Only used if the
       "valid_graph" and "valid_seed_edges" arguments are not provided.
     train_seed_edges: List of edge indices to use for training. If not provided,
-      uses all the edges (modulo the extraction of validation edges).
+      uses all the edges (modulo the extraction of validation edges). The edges
+      that are in neither train_seed_edges nor valid_seed_edges are still used
+      for message passing.
     valid_seed_edges: List of edge indices to use for validation.
-    num_train_steps: Number of training steps.
-    num_valid_steps: Optional. Maximum number of validation steps. If validation
-      caching is enabled (cache_valid_dataset=True), the same validation batch
-      will be used each time. Otherwise, the validation batch will be sampled
-      without replacement for each validation.
-    valid_every_n_steps: Validate every n steps.
-    valid_graph: An optional graph for validation. If None, `graph` is used.
-    num_sampling_hops: Number of sampling hops.
-    sampling_width: Sampling width.
-    num_layers: Number of GNN layers.
-    batch_size: Batch size. If None, it is selected automatically: 8, or 4 for
-      small training sets (see `common.select_batch_size`). Note: This is
-      different from the node prediction models.
+    num_train_steps: Number of training steps. If None, scaled to ~8 training
+      epochs and clamped to [200, max_steps].
+    num_valid_steps: Optional. Maximum number of validation steps. If None,
+      selected automatically (at least 16 steps). If validation caching is
+      enabled (cache_valid_dataset=True), the same validation batches are
+      reused each time. Otherwise, validation batches are sampled fresh each
+      time.
+    valid_every_n_steps: Validate every n steps. If None, selected
+      automatically from num_train_steps (clamped to [50, 500]).
+    valid_graph: An optional graph for validation. If None, graph is used.
+    num_sampling_hops: Number of sampling hops. If None, defaults to 2, or to 0
+      if there is no edgeset to sample (e.g. a single edgeset with
+      message_passing_on_target_edgeset=False).
+    sampling_width: Sampling width per hop. If None, defaults to 15 (or 10 on
+      multi-relational graphs).
+    num_layers: Number of GNN layers. If None, defaults to num_sampling_hops.
+    batch_size: Batch size. If None, selected automatically from training and
+      validation split sizes and schema complexity (up to 64 on multi-relational
+      graphs or 128 otherwise, clamped for small splits).
     node_embedding_dim: Node embedding dimension.
-    learning_rate: Learning rate. If None, it scales linearly with the batch
-      size (1e-3 for a batch size of 8).
+    learning_rate: Learning rate. If None, selected automatically using bounded
+      square-root scaling with batch size.
+    dropout: Dropout rate applied in MLPs and graph convolutions.
+    weight_decay: Weight decay strength for the AdamW optimizer.
+    warmup_steps: Number of linear learning rate warmup steps. If None, selected
+      automatically and clamped below num_train_steps.
+    gradient_clip_norm: Maximum global gradient norm, or None to disable
+      clipping.
+    padding_margin: Relative margin added to observed maximum node and edge
+      counts when estimating static graph padding.
     cache_valid_dataset: If True, the validation dataset is cached in memory.
-    time_aware: Enables temporal-aware training. If `False` (default), no
-      temporal sampling is applied. If `True`, timestamp features are inferred
+    time_aware: Enables temporal-aware training. If False (default), no
+      temporal sampling is applied. If True, timestamp features are inferred
       from the schema (via features marked as creation timestamps).
     num_negative_nodes: Number of negative target nodes to sample for each edge.
+      If None, defaults to 4 when batch_size >= 64 and 8 otherwise.
     message_passing_on_target_edgeset: If True, message passing is allowed to
       use edges from the `target_edgeset`. Otherwise, these edges are excluded
       from the GNN message passing. Note: If
@@ -483,8 +785,9 @@ def train_link_model(
       consumption on the device.
     export_metrics_to_xm: If True, export training and validation metrics to
       XManager.
-    architecture: The architecture of the GNN model. Either an `Architecture`
-      value or its name as a string (e.g. "hmpnn", "hgat", "graphsage", "gcn").
+    architecture: The architecture of the GNN model. Either an Architecture
+      value or its name as a string (e.g. "mtalbis", "hmpnn", "hgat",
+      "graphsage", "gcn"). Defaults to "mtalbis".
     timeseries_encoder: The encoder used to turn the timeseries features of a
       node into a fixed sized embedding. Either a `TimeseriesEncoder` value or
       its name as a string (e.g. "cnn", "transformer").
@@ -547,6 +850,7 @@ def train_link_model(
             "`target_edgeset` must be specified when the schema contains more"
             " than one edgeset."
         )
+    _ = schema.edge_sets[target_edgeset]
 
     sampling_schema = link_prediction_dataset.sampling_schema(
         schema,
@@ -591,22 +895,72 @@ def train_link_model(
               valid_graph, schema, raise_on_warning=False
           )
 
-    batch_size, learning_rate = common.resolve_batch_size_and_learning_rate(
-        batch_size,
-        learning_rate,
-        num_train_examples=_estimate_num_train_seed_edges(
-            graph,
-            valid_graph,
-            target_edgeset,
-            train_seed_edges,
-            validation_ratio,
-        ),
-        num_train_steps=num_train_steps,
-        batch_size_range=_AUTO_BATCH_SIZE_RANGE,
-        learning_rate_per_example=_LEARNING_RATE_PER_EXAMPLE,
+    num_sampling_edgesets = len(sampling_schema.edge_sets)
+    edge_counts = _estimate_num_train_and_valid_seed_edges(
+        graph,
+        valid_graph,
+        target_edgeset,
+        train_seed_edges,
+        valid_seed_edges,
+        validation_ratio,
+    )
+    uses_internal_split = (
+        train_seed_edges is None
+        and valid_seed_edges is None
+        and valid_graph is None
+        and validation_ratio > 0
     )
 
-    # TODO(gbm): Parametrize.
+    if batch_size is None:
+      batch_size = _select_link_batch_size(
+          edge_counts.train,
+          edge_counts.valid,
+          edge_counts.total,
+          num_sampling_edgesets=num_sampling_edgesets,
+          uses_internal_split=uses_internal_split,
+      )
+    if learning_rate is None:
+      learning_rate = _select_link_learning_rate(batch_size)
+    if num_sampling_hops is None:
+      num_sampling_hops = 0 if num_sampling_edgesets == 0 else 2
+    if num_layers is None:
+      num_layers = num_sampling_hops
+    if sampling_width is None:
+      sampling_width = (
+          10
+          if num_sampling_edgesets >= _MULTI_RELATIONAL_EDGESET_THRESHOLD
+          else 15
+      )
+
+    if num_negative_nodes is None:
+      num_negative_nodes = 4 if batch_size >= 64 else 8
+
+    if num_train_steps is None:
+      num_train_steps = _select_link_num_train_steps(
+          edge_counts.train,
+          batch_size,
+          num_sampling_edgesets=num_sampling_edgesets,
+          time_aware=time_aware,
+      )
+    if num_valid_steps is None:
+      num_valid_steps = max(
+          _MIN_AUTO_VALID_STEPS, 64 // max(1, batch_size)
+      )
+    if valid_every_n_steps is None:
+      if num_train_steps < 50:
+        valid_every_n_steps = max(1, num_train_steps)
+      else:
+        valid_every_n_steps = min(
+            num_train_steps, max(50, min(500, num_train_steps // 10))
+        )
+
+    effective_warmup_steps = training.resolve_warmup_steps(
+        warmup_steps, num_train_steps, valid_every_n_steps
+    )
+    effective_message_aggregation = common.resolve_message_aggregation(
+        architecture, message_aggregation
+    )
+
     hparams = HParam(
         random_seed=random_seed,
         max_training_time_seconds=max_training_time_seconds,
@@ -616,14 +970,18 @@ def train_link_model(
         batch_size=batch_size,
         node_embedding_dim=node_embedding_dim,
         learning_rate=learning_rate,
+        dropout=dropout,
+        opt_weight_decay=weight_decay,
+        warmup_steps=effective_warmup_steps,
+        gradient_clip_norm=gradient_clip_norm,
+        padding_margin=padding_margin,
         num_layers=num_layers,
         num_negative_nodes=num_negative_nodes,
         message_passing_on_target_edgeset=message_passing_on_target_edgeset,
         negative_edges=negative_edges,
         random_walk_num_walks_per_negative=random_walk_num_walks_per_negative,
-        message_aggregation=common.resolve_message_aggregation(
-            architecture, message_aggregation
-        ),
+        strict_temporal_target_masking=time_aware,
+        message_aggregation=effective_message_aggregation,
         architecture=architecture,
         timeseries_encoder=timeseries_encoder,
         timeseries_embedding_dim=timeseries_embedding_dim,
@@ -646,7 +1004,6 @@ def train_link_model(
           train_seed_edges=train_seed_edges,
           valid_seed_edges=valid_seed_edges,
           num_valid_steps=num_valid_steps,
-          batch_size=batch_size,
           cache_valid_dataset=cache_valid_dataset,
           cache_normalized_features=cache_normalized_features,
           cache_normalized_features_device=cache_normalized_features_device,
@@ -701,6 +1058,11 @@ def train_link_model(
             train_live.source_sampling_plan.max_timeseries_len,
             train_live.target_sampling_plan.max_timeseries_len,
         ),
+        sampling_schema=sampling_schema,
+        shared_normalizer=normalize_lib.normalizer_configs_equal(
+            train_live.source_normalizer.config,
+            train_live.target_normalizer.config,
+        ),
     )
     if experimental_preprocess_core_model_config is not None:
       core_model_config = experimental_preprocess_core_model_config(
@@ -713,6 +1075,40 @@ def train_link_model(
 
     source_nodeset = schema.edge_sets[task.target_edgeset].source
     target_nodeset = schema.edge_sets[task.target_edgeset].target
+
+    def host_sample_to_batch(
+        batch: link_prediction_dataset.GNNLinkDatasetPreparatorSample,
+    ) -> Batch:
+      return Batch(
+          positive_source_graph=jax_lib.graph_to_jax_graph(
+              batch.positive_source_graph
+          ),
+          positive_target_graph=jax_lib.graph_to_jax_graph(
+              batch.positive_target_graph
+          ),
+          negative_target_graph=jax_lib.graph_to_jax_graph(
+              batch.negative_target_graph
+          ),
+          positive_source_offset=jnp.asarray(
+              batch.positive_source_offsets[source_nodeset][:-1]
+          ),
+          positive_target_offset=jnp.asarray(
+              batch.positive_target_offsets[target_nodeset][:-1]
+          ),
+          negative_target_offset=jnp.asarray(
+              batch.negative_target_offsets[target_nodeset][:-1]
+          ),
+          positive_target_node_idxs=(
+              jnp.asarray(batch.positive_target_node_idxs, dtype=jnp.int32)
+              if batch.positive_target_node_idxs is not None
+              else None
+          ),
+          negative_target_node_idxs=(
+              jnp.asarray(batch.negative_target_node_idxs, dtype=jnp.int32)
+              if batch.negative_target_node_idxs is not None
+              else None
+          ),
+      )
 
     def jax_sample_to_batch(
         batch: link_prediction_dataset.GNNLinkDatasetPreparatorJaxSample,
@@ -730,37 +1126,23 @@ def train_link_model(
           negative_target_offset=batch.negative_target_offsets[target_nodeset][
               :-1
           ],
+          positive_target_node_idxs=batch.positive_target_node_idxs,
+          negative_target_node_idxs=batch.negative_target_node_idxs,
       )
 
     def compute_loss(
         output: tuple[jax.Array, jax.Array], batch: Batch
     ) -> tuple[jax.Array, dict[str, jax.Array | np.ndarray]]:
-      del batch  # Unused.
       pos_logits, neg_logits = output
-
-      # Ranking metrics
-      neg_logits_reshaped = neg_logits.reshape(pos_logits.shape[0], -1)  # pyrefly: ignore[missing-attribute]
-      num_positives = neg_logits_reshaped.shape[0]
-      num_negatives = neg_logits_reshaped.shape[1]
-
-      # Binary classification loss.
-      loss = (
-          jnp.mean(
-              optax.sigmoid_binary_cross_entropy(
-                  pos_logits, jnp.ones_like(pos_logits)
-              )
-          )
-          / num_positives
-          + jnp.mean(
-              optax.sigmoid_binary_cross_entropy(
-                  neg_logits, jnp.zeros_like(neg_logits)  # pyrefly: ignore[bad-argument-type]
-              )
-          )
-          / num_negatives
+      loss = _compute_link_bce_loss(
+          pos_logits,
+          neg_logits,
+          batch.positive_target_node_idxs,
+          batch.negative_target_node_idxs,
       )
-
-      # Ranking metrics
-      ranking_metrics = evaluation.compute_ranking_metrics(pos_logits, neg_logits)  # pyrefly: ignore[bad-argument-type]
+      ranking_metrics = evaluation.compute_ranking_metrics(
+          pos_logits, neg_logits
+      )
       return loss, ranking_metrics
 
     train_step = training.build_train_step(core_model, opt, compute_loss)
@@ -786,23 +1168,51 @@ def train_link_model(
     if valid_dataset is not None:
       common.warn_if_no_validation(num_train_steps, valid_every_n_steps)
 
-      def valid_dataset_iterator_fn() -> Iterator[Batch]:
+      can_cache_valid_on_host = (
+          not valid_dataset.cache_normalized_features
+          or valid_dataset.get_live().normalized_source_graph is not None
+      )
+      if cache_valid_dataset and can_cache_valid_on_host:
 
-        valid_generator = valid_dataset.generate_jax()
-        if num_valid_steps is not None:
-          valid_generator = itertools.islice(valid_generator, num_valid_steps)
-        for batch in valid_generator:
-          yield jax_sample_to_batch(batch)
+        def raw_valid_iterator_fn() -> (
+            Iterator[link_prediction_dataset.GNNLinkDatasetPreparatorSample]
+        ):
+          valid_generator = valid_dataset.generate()
+          if num_valid_steps is not None:
+            valid_generator = itertools.islice(valid_generator, num_valid_steps)
+          yield from valid_generator
 
-      if cache_valid_dataset:
-        valid_dataset_iterator_fn = training.cache_valid_dataset(
-            valid_dataset_iterator_fn,
+        cached_host_valid_fn = training.cache_valid_dataset(
+            raw_valid_iterator_fn,
             num_examples=valid_dataset.num_edge_in_seed_edgeset(),
             batch_size=valid_dataset.batch_size,
             drop_remainder=valid_dataset.drop_remainder,
             num_valid_steps=num_valid_steps,
             verbose=verbose,
         )
+
+        def valid_dataset_iterator_fn() -> Iterator[Batch]:
+          for sample in cached_host_valid_fn():
+            yield host_sample_to_batch(sample)
+
+      else:
+
+        def valid_dataset_iterator_fn() -> Iterator[Batch]:
+          valid_generator = valid_dataset.generate_jax()
+          if num_valid_steps is not None:
+            valid_generator = itertools.islice(valid_generator, num_valid_steps)
+          for batch in valid_generator:
+            yield jax_sample_to_batch(batch)
+
+        if cache_valid_dataset:
+          valid_dataset_iterator_fn = training.cache_valid_dataset(
+              valid_dataset_iterator_fn,
+              num_examples=valid_dataset.num_edge_in_seed_edgeset(),
+              batch_size=valid_dataset.batch_size,
+              drop_remainder=valid_dataset.drop_remainder,
+              num_valid_steps=num_valid_steps,
+              verbose=verbose,
+          )
 
       train_kwargs["valid_dataset_iterator_fn"] = valid_dataset_iterator_fn
       train_kwargs["valid_step"] = training.build_valid_step(
@@ -827,7 +1237,7 @@ def train_link_model(
           checkpoint_every_n_minutes=checkpoint_every_n_minutes,
           disable_progress_bar=verbose == 0,
           display_model_structure=verbose >= 3,
-          train_log_every_n_steps=100,
+          train_log_every_n_steps=min(100, valid_every_n_steps),
           valid_every_n_steps=valid_every_n_steps,
           print_logs=verbose >= 2,
           max_training_time_seconds=max_training_time_seconds,
@@ -858,6 +1268,7 @@ def train_link_model(
             temporal_sampling=time_aware,
             nodeset_timestamp_features=nodeset_ts_features,
             edgeset_timestamp_features=edgeset_ts_features,
+            edge_neighbor_generator=train_dataset.edge_neighbor_generator,
             training_stats=TrainingStats(
                 num_train_seed_edges=train_dataset.num_edge_in_seed_edgeset(),
                 num_valid_seed_edges=valid_dataset.num_edge_in_seed_edgeset()

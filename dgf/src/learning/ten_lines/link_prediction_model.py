@@ -44,12 +44,13 @@ from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import schema as schema_transform_lib
 from dgf.src.util import log
+from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
 from dgf.src.util import util_ext
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
 import jax
 
-if getattr(tf, "is_available", lambda: True)():
+if tf.is_available():
   from jax.experimental import jax2tf
 import jax.numpy as jnp
 import jaxtyping
@@ -65,12 +66,13 @@ CoreModelConfig = link_prediction_core_model.CoreModelConfig
 # TODO(gbm): Populate.
 @dataclasses.dataclass
 class HParam(common.HParam):
-  """Hyperparameters for the NodePredictionModel."""
+  """Hyperparameters for the LinkPredictionModel."""
 
   num_negative_nodes: int = 8
   message_passing_on_target_edgeset: bool = True
   negative_edges: Literal["random", "random-walk"] = "random"
   random_walk_num_walks_per_negative: int = 10
+  strict_temporal_target_masking: bool = False
 
 
 @dataclasses_json.dataclass_json
@@ -557,11 +559,30 @@ class LinkPredictionModel(common.Model):
         mask_target_edgeset=not self._data.hparams.message_passing_on_target_edgeset,
     )
 
+  def _sampler_graph(
+      self, graph: in_memory_graph.InMemoryGraph
+  ) -> in_memory_graph.InMemoryGraph:
+    if (
+        self._data.temporal_sampling
+        and self._data.hparams.message_passing_on_target_edgeset
+        and self._data.hparams.strict_temporal_target_masking
+    ):
+      edgeset_ts_features = (
+          self._data.edgeset_timestamp_features
+          or temporal_util.edgeset_timestamp_features(self._data.schema)
+      )
+      return link_prediction_dataset.strict_causal_target_edgeset_graph(
+          graph,
+          self._data.task.target_edgeset,
+          edgeset_ts_features,
+      )
+    return graph
+
   def _build_samplers(
       self, graph: in_memory_graph.InMemoryGraph
   ) -> tuple[in_memory_sampler_lib.Sampler, in_memory_sampler_lib.Sampler]:
     sampler_kwargs = {
-        "graph": graph,
+        "graph": self._sampler_graph(graph),
         "schema": self._sampling_schema(),
         "batch_size": self._data.hparams.batch_size,
         "edgeset_to_mask": (
@@ -644,8 +665,9 @@ class LinkPredictionModel(common.Model):
 
     # Normalize the full graph once so the sampler gathers ready features.
     sampling_schema = self._sampling_schema()
+    sampler_graph = self._sampler_graph(graph)
     src_norm_graph, src_sampler_schema = inference.prepare_prenormalized_graph(
-        graph,
+        sampler_graph,
         live.source_normalizer,
         live.source_normalized_schema,
         sampling_schema,
@@ -657,7 +679,7 @@ class LinkPredictionModel(common.Model):
     else:
       trg_norm_graph, trg_sampler_schema = (
           inference.prepare_prenormalized_graph(
-              graph,
+              sampler_graph,
               live.target_normalizer,
               live.target_normalized_schema,
               sampling_schema,
@@ -1022,14 +1044,18 @@ class LinkPredictionModel(common.Model):
 
     flat_node_timestamps = None
     if node_timestamps is not None:
-      assert node_timestamps.shape == (len(np_node_idxs),)
+      if node_timestamps.shape != (len(np_node_idxs),):
+        raise ValueError(
+            "node_timestamps must have shape"
+            f" ({len(np_node_idxs)},), got {node_timestamps.shape}."
+        )
       flat_node_timestamps = node_timestamps
     elif self._data.temporal_sampling:
       if nodeset not in self._data.nodeset_timestamp_features:
         raise ValueError(
             "Cannot perform temporal sampling during embedding prediction"
             f" because node set '{nodeset}' has no creation timestamp feature."
-            " Please provide `node_timestamps` in `predict_embedding()`."
+            " Please provide node_timestamps in predict_embedding()."
         )
       ts_feature = self._data.nodeset_timestamp_features[nodeset]
       flat_node_timestamps = (
@@ -1061,17 +1087,18 @@ class LinkPredictionModel(common.Model):
         padded_nodes_per_batch=padded_nodes_per_batch,
     )
     sampling_schema = self._sampling_schema()
+    effective_graph = self._sampler_graph(graph)
     if is_normalized:
       # Normalize the full graph once so the sampler gathers ready features.
       sampler_graph, sampler_schema = inference.prepare_prenormalized_graph(
-          graph,
+          effective_graph,
           normalizer,
           normalized_schema,
           sampling_schema,
           temporal_sampling=self._data.temporal_sampling,
       )
     else:
-      sampler_graph, sampler_schema = graph, sampling_schema
+      sampler_graph, sampler_schema = effective_graph, sampling_schema
 
     max_seeds = max(1, batch_size)
     normalized_batches = inference.generate_normalized_batches(
@@ -1654,13 +1681,19 @@ class LinkPredictionModel(common.Model):
       target_sampler = None
 
     # Create EdgeNeighborGenerator
+    neighbor_config = self.data().edge_neighbor_generator
+    if isinstance(
+        neighbor_config,
+        edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig,
+    ):
+      neighbor_config = dataclasses.replace(neighbor_config, seed=random_seed)
     neighbor_generator = edge_neighbor_generator_lib.EdgeNeighborGenerator(
         graph=graph,
         schema=self._data.schema,
         target_edgeset=target_edgeset,
         num_negative_neighbors=num_negative_nodes,
         sampler=source_sampler,
-        config=self.data().edge_neighbor_generator,
+        config=neighbor_config,
     )
 
     # Generate neighbors for all seed edges
