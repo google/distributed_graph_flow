@@ -52,6 +52,33 @@ _Batch = TypeVar("_Batch")
 ComputeLossFn = Callable[[Any, Any], tuple[jax.Array, dict[str, Any]]]
 
 
+def clamp_warmup_steps(
+    warmup_steps: int | None, num_train_steps: int | None
+) -> int | None:
+  """Clamps warmup_steps to [0, num_train_steps - 1]."""
+  if warmup_steps is None:
+    return None
+  clamped = max(0, warmup_steps)
+  if num_train_steps is None:
+    return clamped
+  return min(clamped, max(0, num_train_steps - 1))
+
+
+def resolve_warmup_steps(
+    warmup_steps: int | None,
+    num_train_steps: int | None,
+    valid_every_n_steps: int,
+) -> int | None:
+  """Selects and clamps warmup steps for ten-lines trainers."""
+  if warmup_steps is None:
+    if num_train_steps is None:
+      return None
+    warmup_steps = min(
+        200, max(1, min(num_train_steps // 10, valid_every_n_steps))
+    )
+  return clamp_warmup_steps(warmup_steps, num_train_steps)
+
+
 def learning_rate_schedule(
     learning_rate: float,
     num_train_steps: int | None,
@@ -75,8 +102,11 @@ def learning_rate_schedule(
   num_train_steps = num_train_steps or 100_000
   if warmup_steps is None:
     warmup_steps = min(200, 1 + num_train_steps // 5)
+  warmup_steps = clamp_warmup_steps(warmup_steps, num_train_steps)
+  assert warmup_steps is not None
   decay = optax.cosine_decay_schedule(
-      init_value=learning_rate, decay_steps=num_train_steps - warmup_steps
+      init_value=learning_rate,
+      decay_steps=max(1, num_train_steps - warmup_steps),
   )
   if warmup_steps == 0:
     return decay

@@ -375,7 +375,7 @@ def train_link_model(
     negative_edges: Literal["random", "random-walk"] = "random",
     random_walk_num_walks_per_negative: int = 10,
     diagnostic_dir: str | None = None,
-    message_aggregation: hetero_gnn.MessageAggregation | str = "sum",
+    message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -465,9 +465,10 @@ def train_link_model(
       negative sample when `negative_edges` is "random-walk".
     diagnostic_dir: If provided, creates this directory and export to it
       artefacts that can be useful to understand and debug the model training.
-    message_aggregation: How the messages received by a node are aggregated. One
-      of `hetero_gnn.MessageAggregation` or its string value ("sum", "mean" or
-      "symmetric").
+    message_aggregation: How the messages received by a node are aggregated.
+      One of hetero_gnn.MessageAggregation, its string value ("sum", "mean",
+      "mean|sum", "mean|std|count", or "symmetric"), or None to use the
+      architecture default.
     experimental_preprocess_core_model_config: An optional function to
       preprocess the `CoreModelConfig` before it is used to create the core
       model.
@@ -620,7 +621,9 @@ def train_link_model(
         message_passing_on_target_edgeset=message_passing_on_target_edgeset,
         negative_edges=negative_edges,
         random_walk_num_walks_per_negative=random_walk_num_walks_per_negative,
-        message_aggregation=hetero_gnn.MessageAggregation(message_aggregation),
+        message_aggregation=common.resolve_message_aggregation(
+            architecture, message_aggregation
+        ),
         architecture=architecture,
         timeseries_encoder=timeseries_encoder,
         timeseries_embedding_dim=timeseries_embedding_dim,

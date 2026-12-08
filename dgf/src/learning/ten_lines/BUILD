@@ -522,6 +522,7 @@ py_test(
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:padding",
         "//dgf/src/data:schema",
+        "//dgf/src/data:statistics",
         "//dgf/src/generate:graphs",
         "//dgf/src/io:tf",
         "//dgf/src/io:tf_graph_sample",

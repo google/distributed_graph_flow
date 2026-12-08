@@ -2372,6 +2372,32 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
     )
     self.assertEqual(empty_temporal_emb.shape, (0, 8))
 
+  def test_mtalbis_default_message_aggregation(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        architecture="mtalbis",
+        num_train_steps=2,
+        valid_every_n_steps=2,
+        batch_size=2,
+        sampling_width=3,
+        num_sampling_hops=1,
+        num_layers=1,
+        node_embedding_dim=8,
+        verbose=0,
+    )
+    message_aggregation = model.data().hparams.message_aggregation
+    self.assertIsNotNone(message_aggregation)
+    assert message_aggregation is not None
+    self.assertEqual(message_aggregation.value, "mean|sum")
+    self.assertIn(
+        "Aggregation(mean|sum)", model.data().core_model_config.architecture()
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

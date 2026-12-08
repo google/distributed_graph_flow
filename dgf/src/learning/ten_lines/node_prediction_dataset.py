@@ -772,7 +772,7 @@ def _split_train_valid_snapshots(
 
 def prepare_datasets(
     graph: common.Graph,
-    valid_graph: common.Graph,
+    valid_graph: common.Graph | None,
     schema: schema_lib.GraphSchema,
     target_nodeset: str,
     random_seed: int,
@@ -835,6 +835,23 @@ def prepare_datasets(
   # Small seed sets are repeated to fill at least one batch.
   train_seed_node_idxs = repeat_to_batch_size(train_seed_node_idxs, batch_size)
   valid_seed_node_idxs = repeat_to_batch_size(valid_seed_node_idxs, batch_size)
+  effective_valid_graph = valid_graph if valid_graph is not None else graph
+  if cache_valid_dataset:
+    num_valid_nodes = (
+        effective_valid_graph.node_sets[target_nodeset].num_nodes
+        if isinstance(effective_valid_graph, in_memory_graph_lib.InMemoryGraph)
+        else None
+    )
+    # Note: The in-training validation is limited to num_valid_steps batches by
+    # the training loop, while the final evaluation uses the entire validation
+    # set.
+    valid_seed_node_idxs = common.permute_cached_valid_seeds(
+        valid_seed_node_idxs,
+        num_valid_nodes,
+        random_seed=random_seed,
+        # No cap: the final model evaluation uses all the validation nodes.
+        max_num_seeds=None,
+    )
 
   if sampling_plan is None:
     sampling_config = sampling_config_lib.SimpleSamplingConfig(
