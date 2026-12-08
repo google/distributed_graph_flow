@@ -38,6 +38,7 @@ class RegistryTest(absltest.TestCase):
             "layers.HeterogeneousGraphConvolutionConfig",
             "layers.RegressionHeadConfig",
             "layers.ResidualMLPV2Config",
+            "layers.SequentialConfig",
             "layers.TimeseriesCNNEncoderConfig",
             "layers.TimeseriesTransformerEncoderConfig",
         ],

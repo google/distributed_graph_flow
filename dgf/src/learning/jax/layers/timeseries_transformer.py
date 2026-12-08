@@ -282,12 +282,9 @@ class TimeseriesTransformerEncoderConfig(common.ArchitectureProvider):
       )
 
     if self.ffn is None:
-      # `standard.modern_residual_mlp`, but sharing the encoder's `norm` rather
-      # than keeping `GenericBlockConfig`'s own default.
-      self.ffn = dataclasses.replace(
-          standard.modern_residual_mlp(
-              dims=self.dims, dropout_rate=self.dropout_rate
-          ),
+      self.ffn = standard.modern_residual_mlp(
+          dims=self.dims,
+          dropout_rate=self.dropout_rate,
           norm=self.norm,
       )
 
