@@ -26,6 +26,7 @@ from dgf.src.transform.normalize import GraphNormalizer
 from dgf.src.transform.normalize import GraphNormalizerConfig
 from dgf.src.transform.normalize import auto_normalize
 from dgf.src.transform.normalize import AutoNormalizeConfig
+from dgf.src.transform.normalize import BoolNormalizer
 from dgf.src.transform.normalize import DictionaryIndexNormalizer
 from dgf.src.transform.normalize import IdentityNormalizer
 from dgf.src.transform.normalize import ImputeNanNormalizer
