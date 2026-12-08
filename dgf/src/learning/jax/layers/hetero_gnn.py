@@ -53,6 +53,8 @@ class MessageAggregation(enum.Enum):
   MEAN = "mean"
   # Concatenation of the MEAN and SUM aggregations (like TF-GNN's "mean|sum").
   MEAN_SUM = "mean|sum"
+  # Concatenation of [MEAN, STD, log(1 + count)] (2 * msg_dims + 1 dims).
+  MEAN_STD_COUNT = "mean|std|count"
   SYMMETRIC = "symmetric"
   ATTENTION = "attention"
 
@@ -241,6 +243,7 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
         w_ij = 1                                      SUM
              = 1 / in_deg(i)                          MEAN
          = concat(MEAN, SUM)                      MEAN_SUM ("mean|sum")
+         = concat(MEAN, STD, log(1 + count))      MEAN_STD_COUNT ("mean|std|count")
              = 1 / sqrt((1+out_deg(j))(1+in_deg(i)))  SYMMETRIC (GCN)
              = softmax_j(logits_ij), per head         ATTENTION
                                          Args: `message_aggregation`,
@@ -270,9 +273,10 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
     dropout_rate: Dropout rate. Used to build the default values of `update` and
       `post`.
     message_aggregation: Aggregation of the messages received by a node, within
-      a relation. 'symmetric' is the GCN normalization and requires
-      `message_consumes_target=False`. 'attention' weights the messages with a
-      softmax of the logits computed by `attention`.
+      a relation. 'mean|std|count' concatenates mean, population standard
+      deviation, and log(1 + count). 'symmetric' is the GCN normalization and
+      requires message_consumes_target=False. 'attention' weights the messages
+      with a softmax of the logits computed by attention.
     relation_aggregation: Combination of the aggregated messages of the
       relations targeting a node set: 'sum', 'mean', or 'concat' (in plan
       order). 'concat' requires `combine='concat'`.
@@ -329,8 +333,11 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
     if self.message is None:
       self.message = standard.GenericBlockConfig("LAL", dims=self.dims)
     if self.update is None:
+      has_dropout = self.dropout_rate > 0.0
       self.update = standard.GenericBlockConfig(
-          "LADL", dims=self.dims, dropout_rate=self.dropout_rate
+          "LADL" if has_dropout else "LAL",
+          dims=self.dims,
+          dropout_rate=self.dropout_rate if has_dropout else None,
       )
 
     if self.post is None:
@@ -339,7 +346,16 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
       )
 
   def validate(self) -> None:
-    """Raises a ValueError if the configuration is inconsistent."""
+    """Validates configuration consistency."""
+    if not 0.0 <= self.dropout_rate < 1.0:
+      raise ValueError(
+          f"dropout_rate must be in [0.0, 1.0), got {self.dropout_rate}."
+      )
+    if not 0.0 <= self.attention_dropout_rate < 1.0:
+      raise ValueError(
+          "attention_dropout_rate must be in [0.0, 1.0), got"
+          f" {self.attention_dropout_rate}."
+      )
     if (
         self.message_aggregation == MessageAggregation.SYMMETRIC
         and self.message_consumes_target
@@ -894,6 +910,13 @@ class HeterogeneousGraphConvolution(nn.Module):
       return jnp.concatenate(
           [sum_aggregate * mean_weights(relation), sum_aggregate], axis=-1
       )
+    elif aggregation == MessageAggregation.MEAN_STD_COUNT:
+      return message_passing_ops.segment_statistics_pool(
+          self.edge_messages(relation, training),
+          relation.target_idxs,
+          relation.num_dst_nodes,
+          relation.indices_are_sorted,
+      )
     elif aggregation == MessageAggregation.SYMMETRIC:
       src_weights, dst_weights = symmetric_weights(relation)
       return self.aggregate_with_fixed_weights(
@@ -1074,9 +1097,10 @@ class HeterogeneousGraphConvolution(nn.Module):
     Args:
       relation: The relation.
       linear_activation_linear: The "LAL" decomposition of the message block.
-      use_out_bias: Whether the output dense layer has a bias. Without
-        attention, the bias is not used since it would be scaled by the in
-        degree of the nodes.
+      use_out_bias: Whether the output dense layer has a bias. Enabled when
+        per-edge messages are materialized before nonlinear reductions
+        (attention and mean|std|count); omitted for linear reductions where a
+        bias would be scaled by the in-degree of the nodes.
 
     Returns:
       The (src, dst, out) dense layers.
