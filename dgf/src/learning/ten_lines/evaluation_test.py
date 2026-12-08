@@ -119,6 +119,13 @@ class EvaluationTest(absltest.TestCase):
           reduction="max",  # pyrefly: ignore[bad-argument-type]
       )
 
+  def test_compute_ranking_metrics_preserves_float64_auc_precision(self):
+    pos_scores = np.array([0.9, 0.2, 0.5], dtype=np.float64)
+    neg_scores = np.array([0.1, 0.8, 0.5, 0.4, 0.3, 0.7], dtype=np.float64)
+    metrics = evaluation_lib.compute_ranking_metrics(pos_scores, neg_scores)
+    self.assertEqual(metrics["auc"].dtype, np.float64)
+    self.assertAlmostEqual(float(metrics["auc"]), 0.5, places=12)
+
   def test_classification_evaluation_accumulator(self):
     np.random.seed(42)
     num_classes = 3
