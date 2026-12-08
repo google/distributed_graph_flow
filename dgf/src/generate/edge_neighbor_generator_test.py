@@ -12,12 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import json
 from absl.testing import absltest
+import dataclasses_json
 from dgf.src.generate import edge_neighbor_generator
 from dgf.src.sampling import config as config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.util import gen_test_graph
 import numpy as np
+
+
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass
+class _ConfigHolder:
+  config: edge_neighbor_generator.EdgeNeighborGeneratorConfig = (
+      edge_neighbor_generator.registry.field()
+  )
 
 
 class EdgeNeighborGeneratorTest(absltest.TestCase):
@@ -152,6 +163,98 @@ class EdgeNeighborGeneratorTest(absltest.TestCase):
     )
     np.testing.assert_array_equal(
         edge_neighbor_idxs.pos_trg_node_idxs, expected_pos_trg
+    )
+
+  def test_random_negative_sampler_with_seed_is_deterministic(self):
+    seed_edge_idxs = np.array([0, 1, 2], dtype=np.int64)
+    sampler_a = edge_neighbor_generator.RandomNegativeSampler(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        seed=123,
+    )
+    sampler_b = edge_neighbor_generator.RandomNegativeSampler(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        seed=123,
+    )
+    sampler_c = edge_neighbor_generator.RandomNegativeSampler(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        seed=456,
+    )
+
+    first_a = sampler_a.sample(seed_edge_idxs)
+    second_a = sampler_a.sample(seed_edge_idxs)
+    first_b = sampler_b.sample(seed_edge_idxs)
+    second_b = sampler_b.sample(seed_edge_idxs)
+    first_c = sampler_c.sample(seed_edge_idxs)
+
+    self.assertEqual(first_a.dtype, np.int64)
+    np.testing.assert_array_equal(first_a, first_b)
+    np.testing.assert_array_equal(second_a, second_b)
+    self.assertFalse(np.array_equal(first_a, second_a))
+    self.assertFalse(np.array_equal(first_a, first_c))
+
+  def test_edge_neighbor_generator_config_seed_and_registry_roundtrip(self):
+    self.assertIn(
+        "edge_neighbor_generator.RandomEdgeNeighborGeneratorConfig",
+        edge_neighbor_generator.registry.registered_keys(),
+    )
+    config = edge_neighbor_generator.RandomEdgeNeighborGeneratorConfig(seed=77)
+    holder = _ConfigHolder(config=config)
+    restored_holder = _ConfigHolder.from_json(holder.to_json())  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(restored_holder, holder)
+    restored = restored_holder.config
+
+    # Legacy serialized payloads without a seed key deserialize with seed=None.
+    legacy_payload = json.loads(holder.to_json())  # pyrefly: ignore[missing-attribute]
+    legacy_payload["config"].pop("seed", None)
+    legacy_holder = _ConfigHolder.from_json(json.dumps(legacy_payload))  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(
+        legacy_holder.config,
+        edge_neighbor_generator.RandomEdgeNeighborGeneratorConfig(seed=None),
+    )
+
+    seed_edge_idxs = np.array([0, 1, 2], dtype=np.int64)
+    gen_1 = edge_neighbor_generator.EdgeNeighborGenerator(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        config=config,
+    )
+    gen_2 = edge_neighbor_generator.EdgeNeighborGenerator(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        config=restored,
+    )
+    gen_other_seed = edge_neighbor_generator.EdgeNeighborGenerator(
+        self.graph,
+        self.schema,
+        self.target_edgeset,
+        num_negative_neighbors=6,
+        config=dataclasses.replace(config, seed=88),
+    )
+
+    out_1 = gen_1.generate(seed_edge_idxs)
+    out_2 = gen_2.generate(seed_edge_idxs)
+    out_other_seed = gen_other_seed.generate(seed_edge_idxs)
+
+    np.testing.assert_array_equal(
+        out_1.neg_trg_node_idxs, out_2.neg_trg_node_idxs
+    )
+    self.assertFalse(
+        np.array_equal(
+            out_1.neg_trg_node_idxs, out_other_seed.neg_trg_node_idxs
+        )
     )
 
 

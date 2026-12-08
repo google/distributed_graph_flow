@@ -64,6 +64,8 @@ class RandomNegativeSampler(AbstractNegativeNeighborSampler):
       of this edge set.
     num_negative_neighbors: The number of negative target nodes to sample for
       each seed edge.
+    seed: Optional random seed for deterministic negative sampling. When None,
+      uses the global NumPy random state.
   """
 
   def __init__(
@@ -72,20 +74,29 @@ class RandomNegativeSampler(AbstractNegativeNeighborSampler):
       schema: schema_lib.GraphSchema,
       target_edgeset: str,
       num_negative_neighbors: int,
+      *,
+      seed: int | None = None,
   ):
+    """Initializes the random negative sampler."""
     self._schema = schema
     self._num_negative_neighbors = num_negative_neighbors
     self._num_nodes_in_target_nodeset = graph.node_sets[
         schema.edge_sets[target_edgeset].target
     ].num_nodes
+    self._rng = np.random.default_rng(seed) if seed is not None else None
 
   def sample(self, seed_edge_idxs: np.ndarray) -> np.ndarray:
-    neg_trg_nodes = np.random.randint(
+    shape = (len(seed_edge_idxs), self._num_negative_neighbors)
+    if self._rng is not None:
+      return self._rng.integers(
+          0, self._num_nodes_in_target_nodeset, size=shape, dtype=np.int64
+      )
+    return np.random.randint(
         0,
         self._num_nodes_in_target_nodeset,
-        size=(len(seed_edge_idxs), self._num_negative_neighbors),
+        size=shape,
+        dtype=np.int64,
     )
-    return neg_trg_nodes
 
 
 class RandomWalkNegativeSampler(AbstractNegativeNeighborSampler):
@@ -155,7 +166,14 @@ registry = dataclass_registry.create_registry("edge_neighbor_generator")
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass
 class RandomEdgeNeighborGeneratorConfig:
-  pass
+  """Configuration for uniform random negative target sampling.
+
+  Attributes:
+    seed: Optional random seed for deterministic negative sampling. When None,
+      uses the global NumPy random state.
+  """
+
+  seed: int | None = None
 
 
 @registry.register
@@ -195,11 +213,18 @@ class EdgeNeighborGenerator:
       num_negative_neighbors: int,
       *,
       sampler: in_memory_sampler_lib.Sampler | None = None,
-      config: EdgeNeighborGeneratorConfig = RandomEdgeNeighborGeneratorConfig(),
+      config: EdgeNeighborGeneratorConfig | None = None,
   ):
+    """Initializes the edge neighbor generator."""
+    if config is None:
+      config = RandomEdgeNeighborGeneratorConfig()
     if isinstance(config, RandomEdgeNeighborGeneratorConfig):
       self._negative_node_sampler = RandomNegativeSampler(
-          graph, schema, target_edgeset, num_negative_neighbors
+          graph,
+          schema,
+          target_edgeset,
+          num_negative_neighbors,
+          seed=config.seed,
       )
     elif isinstance(config, RandomWalkEdgeNeighborGeneratorConfig):
       if sampler is None:
