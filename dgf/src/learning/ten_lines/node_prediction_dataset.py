@@ -843,6 +843,7 @@ def prepare_datasets(
         hop_width=sampling_width,
         reverse=True,
         temporal_sampling=temporal_sampling,
+        temporal_strategy=sampling_config_lib.TemporalStrategy.AUTO,
     )
     sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
         sampling_config, schema

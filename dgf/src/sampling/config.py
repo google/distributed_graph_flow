@@ -41,6 +41,9 @@ class TemporalStrategy(enum.Enum):
   UNIFORM = "UNIFORM"
   # The most recent ones are selected.
   LAST = "LAST"
+  # Automatically selects a concrete strategy per edgeset in
+  # simple_sampling_config_to_sampling_plan.
+  AUTO = "AUTO"
 
 
 @dataclasses_json.dataclass_json
@@ -89,6 +92,10 @@ class SimpleSamplingConfig:
       propagation is done by the sampler and is not visible in the graph, the
       schema, or the samples.
     temporal_strategy: How the neighbors are selected among the valid ones.
+      Defaults to TemporalStrategy.UNIFORM. When set to TemporalStrategy.AUTO,
+      selects TemporalStrategy.LAST on edgesets with a creation time (direct or
+      propagated from connected nodes) when temporal_sampling is True, and
+      TemporalStrategy.UNIFORM otherwise.
   """
 
   seed_nodeset: str
@@ -123,6 +130,8 @@ class PlanEdge:
     node: The `PlanNode` reached by this step.
     hop_width: The number of neighbors to sample using this edgeset.
     temporal_strategy: How the neighbors are selected during temporal sampling.
+      Must be a concrete strategy (UNIFORM or LAST); AUTO is resolved by
+      simple_sampling_config_to_sampling_plan.
   """
 
   edgeset: str
@@ -130,6 +139,14 @@ class PlanEdge:
   node: PlanNode
   hop_width: int
   temporal_strategy: TemporalStrategy = TemporalStrategy.UNIFORM
+
+  def __post_init__(self) -> None:
+    if self.temporal_strategy == TemporalStrategy.AUTO:
+      raise ValueError(
+          f"temporal_strategy=AUTO (edgeset {self.edgeset!r}) is only supported"
+          " in SimpleSamplingConfig and must be resolved to a concrete strategy"
+          " in SamplingPlan."
+      )
 
 
 @dataclasses_json.dataclass_json
@@ -166,6 +183,29 @@ class SamplingPlan:
   propagate_timestamp_to_edges: bool = True
 
 
+def _auto_temporal_strategy(
+    src: SimpleSamplingConfig, schema: schema_lib.GraphSchema, edgeset_name: str
+) -> TemporalStrategy:
+  """Selects the concrete strategy of an edgeset for TemporalStrategy.AUTO."""
+  if not src.temporal_sampling:
+    return TemporalStrategy.UNIFORM
+  if (
+      temporal_util.edgeset_creation_time_feature_name(
+          schema.edge_sets[edgeset_name], schema
+      )
+      is not None
+  ):
+    # The edgeset has its own creation time.
+    return TemporalStrategy.LAST
+  if (
+      src.propagate_timestamp_to_edges
+      and temporal_util.edgeset_has_node_creation_time(schema, edgeset_name)
+  ):
+    # The edgeset gets its creation time from its nodes.
+    return TemporalStrategy.LAST
+  return TemporalStrategy.UNIFORM
+
+
 def simple_sampling_config_to_sampling_plan(
     src: SimpleSamplingConfig,
     schema: schema_lib.GraphSchema,
@@ -195,6 +235,21 @@ def simple_sampling_config_to_sampling_plan(
     if src.reverse:
       connections[edgeset.target].append((edgeset_name, edgeset.source, True))
 
+  if src.temporal_strategy == TemporalStrategy.AUTO:
+    edgeset_strategies = {
+        edgeset_name: _auto_temporal_strategy(src, schema, edgeset_name)
+        for edgeset_name in schema.edge_sets
+    }
+  elif src.temporal_strategy in (
+      TemporalStrategy.UNIFORM,
+      TemporalStrategy.LAST,
+  ):
+    edgeset_strategies = {
+        edgeset_name: src.temporal_strategy for edgeset_name in schema.edge_sets
+    }
+  else:
+    raise ValueError(f"Unsupported temporal_strategy: {src.temporal_strategy}")
+
   # Build plan recursively.
   def rec_build(nodeset: str, depth: int) -> PlanNode:
     children_list = []
@@ -206,7 +261,7 @@ def simple_sampling_config_to_sampling_plan(
                 reversed=is_reversed,
                 node=rec_build(dst_nodeset, depth=depth + 1),
                 hop_width=src.hop_width,
-                temporal_strategy=src.temporal_strategy,
+                temporal_strategy=edgeset_strategies[edgeset],
             )
         )
     return PlanNode(nodeset, children_list)
@@ -256,25 +311,32 @@ def check_temporal_strategies(
     plan: The sampling plan.
     timestamped_edgesets: The edgesets with a creation time (possibly propagated
       from their nodes).
-
-  Raises:
-    ValueError: If LAST is used without temporal sampling or on an edgeset
-      without creation time.
   """
   for edge in _plan_edges(plan):
-    if edge.temporal_strategy != TemporalStrategy.LAST:
+    if edge.temporal_strategy == TemporalStrategy.UNIFORM:
       continue
-    if not plan.temporal_sampling:
+    elif edge.temporal_strategy == TemporalStrategy.LAST:
+      if not plan.temporal_sampling:
+        raise ValueError(
+            f"temporal_strategy=LAST (edgeset {edge.edgeset!r}) requires"
+            " temporal_sampling=True."
+        )
+      if edge.edgeset not in timestamped_edgesets:
+        raise ValueError(
+            f"temporal_strategy=LAST is used on edgeset {edge.edgeset!r} which"
+            " does not have a creation time. Add a creation time to the edgeset"
+            " or to its nodesets (with propagate_timestamp_to_edges=True), or"
+            " use temporal_strategy=UNIFORM."
+        )
+    elif edge.temporal_strategy == TemporalStrategy.AUTO:
       raise ValueError(
-          f"temporal_strategy=LAST (edgeset {edge.edgeset!r}) requires"
-          " temporal_sampling=True."
+          f"temporal_strategy=AUTO (edgeset {edge.edgeset!r}) is only supported"
+          " in SimpleSamplingConfig and must be resolved to a concrete strategy"
+          " in SamplingPlan."
       )
-    if edge.edgeset not in timestamped_edgesets:
+    else:
       raise ValueError(
-          f"temporal_strategy=LAST is used on edgeset {edge.edgeset!r} which"
-          " does not have a creation time. Add a creation time to the edgeset"
-          " or to its nodesets (with propagate_timestamp_to_edges=True), or use"
-          " temporal_strategy=UNIFORM."
+          f"Unsupported temporal_strategy: {edge.temporal_strategy}"
       )
 
 
@@ -316,6 +378,13 @@ def check_supported_options(
   supported_strategies = [TemporalStrategy.UNIFORM]
   if support_last_temporal_strategy:
     supported_strategies.append(TemporalStrategy.LAST)
+  for edge in _plan_edges(plan):
+    if edge.temporal_strategy == TemporalStrategy.AUTO:
+      raise ValueError(
+          f"temporal_strategy=AUTO (edgeset {edge.edgeset!r}) is only supported"
+          " in SimpleSamplingConfig and must be resolved to a concrete strategy"
+          " in SamplingPlan."
+      )
   unsupported_strategies = {
       edge.temporal_strategy.value
       for edge in _plan_edges(plan)

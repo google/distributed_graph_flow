@@ -229,6 +229,7 @@ def prepare_datasets(
       hop_width=hparams.sampling_width,
       reverse=True,
       temporal_sampling=temporal_sampling,
+      temporal_strategy=sampling_config_lib.TemporalStrategy.AUTO,
   )
 
   # TODO(gbm): Parametrize.

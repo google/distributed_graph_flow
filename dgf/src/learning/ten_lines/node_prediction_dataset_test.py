@@ -779,5 +779,122 @@ class SplitTrainValidSnapshotsTest(absltest.TestCase):
       )
 
 
+class PrepareDatasetsTemporalStrategyTest(absltest.TestCase):
+
+  def test_uses_auto_temporal_strategy(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                    "label": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_32,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                    ),
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        is_creation_time=True,
+                    ),
+                }
+            ),
+            "n2": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        is_creation_time=True,
+                    ),
+                },
+            ),
+            "e2": schema_lib.EdgeSchema(source="n2", target="n2", features={}),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=8,
+                features={
+                    "f": np.arange(8, dtype=np.float32),
+                    "label": np.array([0, 1] * 4, dtype=np.int32),
+                    "ts": np.arange(100, 180, 10, dtype=np.int64),
+                },
+            ),
+            "n2": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4,
+                features={"f": np.arange(4, dtype=np.float32)},
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array(
+                    [[0, 1, 2, 3], [0, 1, 2, 3]], dtype=np.int64
+                ),
+                features={"ts": np.array([100, 110, 120, 130], dtype=np.int64)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 2]], dtype=np.int64),
+                features={},
+            ),
+        },
+    )
+    train_ds, _ = node_prediction_dataset.prepare_datasets(
+        graph=graph,
+        valid_graph=graph,
+        schema=schema,
+        target_nodeset="n1",
+        target_column="label",
+        random_seed=42,
+        batch_size=2,
+        num_sampling_hops=2,
+        sampling_width=2,
+        keep_raw_features={("n1", "label")},
+        verbose=0,
+        graph_format="auto",
+        validation_ratio=0.25,
+        train_seed_nodes=None,
+        valid_seed_nodes=None,
+        temporal_sampling=True,
+        nodeset_timestamp_features={"n1": "ts"},
+        edgeset_timestamp_features={"e1": "ts"},
+        num_valid_steps=1,
+        cache_valid_dataset=False,
+        cache_normalized_features=False,
+        cache_normalized_features_device="host",
+        sampling_plan=None,
+        padding_margin=0.0,
+        text_embedder="auto",
+    )
+    plan = train_ds.sampling_plan
+    assert isinstance(plan, sampling_config_lib.SamplingPlan)
+    hop1_edges = {edge.edgeset: edge for edge in plan.root.children}
+    self.assertEqual(
+        hop1_edges["e1"].temporal_strategy,
+        sampling_config_lib.TemporalStrategy.LAST,
+    )
+    hop2_by_edgeset = {
+        edge.edgeset: edge for edge in hop1_edges["e1"].node.children
+    }
+    self.assertEqual(
+        hop2_by_edgeset["e2"].temporal_strategy,
+        sampling_config_lib.TemporalStrategy.UNIFORM,
+    )
+
+
 if __name__ == "__main__":
   absltest.main()
