@@ -64,7 +64,7 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/google/distributed_graph_flow",
     project_urls={
-        "Documentation": "https://dgf.readthedocs.io/",
+        "Documentation": "https://google.github.io/distributed_graph_flow/",
         "Source": "https://github.com/google/distributed_graph_flow.git",
         "Tracker": "https://github.com/google/distributed_graph_flow/issues",
     },

@@ -3,7 +3,6 @@ template: home.html
 hide:
   - toc
 ---
-#
 
 **Graph Flow** (DGF) is an open-source Python library to train, evaluate, and
 deploy Graph Neural Networks (GNNs). It is developed by the Google GNN team, the
@@ -48,7 +47,7 @@ If your data contains graphs, interconnected tables, transactions, or temporal
 events, Graph Flow solves these problems natively:
 
 <div class="gf-tasks-grid" markdown="0">
-  <a class="gf-task-card" href="tutorial/node_prediction.html">
+  <a class="gf-task-card" href="tutorial/node_prediction/">
     <div class="gf-task-img">
       <img src="image/task_node_prediction.png" alt="Node Prediction" />
     </div>
@@ -58,7 +57,7 @@ events, Graph Flow solves these problems natively:
       hardware failure prediction; latency forecasting; and customer churn.
     </p>
   </a>
-  <a class="gf-task-card" href="tutorial/link_prediction.html">
+  <a class="gf-task-card" href="tutorial/link_prediction/">
     <div class="gf-task-img">
       <img src="image/task_link_prediction.png" alt="Link Prediction" />
     </div>
@@ -67,7 +66,7 @@ events, Graph Flow solves these problems natively:
       Recommendation systems, entity resolution, and citation prediction.
     </p>
   </a>
-  <a class="gf-task-card" href="tutorial/node_embedding.html">
+  <a class="gf-task-card" href="tutorial/node_embedding/">
     <div class="gf-task-img">
       <img src="image/task_node_embeddings.png" alt="Node Embeddings" />
     </div>

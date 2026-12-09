@@ -1,0 +1,55 @@
+{#
+  Base layout override adding SEO, Open Graph, Twitter Card, and structured
+  metadata (JSON-LD) for Google Search indexing and rich previews.
+#}
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  {% if page and page.is_homepage %}
+    {% set page_title = "Distributed Graph Flow (DGF): Graph Neural Networks in Python" %}
+  {% elif page and page.title %}
+    {% set page_title = page.title ~ " - " ~ config.site_name %}
+  {% else %}
+    {% set page_title = config.site_name %}
+  {% endif %}
+  {% set page_desc = (page.meta.description if page and page.meta and page.meta.description else config.site_description) %}
+  {% set page_url = (page.canonical_url if page and page.canonical_url else config.site_url) %}
+  {% set page_image = config.site_url ~ "image/logo.png" %}
+
+  {% if config.extra.google_site_verification %}
+    <meta name="google-site-verification" content="{{ config.extra.google_site_verification }}">
+  {% endif %}
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name }}">
+  <meta property="og:title" content="{{ page_title }}">
+  <meta property="og:description" content="{{ page_desc }}">
+  <meta property="og:url" content="{{ page_url }}">
+  <meta property="og:image" content="{{ page_image }}">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{ page_title }}">
+  <meta name="twitter:description" content="{{ page_desc }}">
+  <meta name="twitter:image" content="{{ page_image }}">
+
+  {% if page and page.is_homepage %}
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "Distributed Graph Flow (DGF)",
+    "alternateName": ["Graph Flow", "DGF"],
+    "description": {{ config.site_description | tojson }},
+    "url": {{ config.site_url | tojson }},
+    "codeRepository": {{ config.repo_url | tojson }},
+    "programmingLanguage": "Python",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "author": {
+      "@type": "Organization",
+      "name": "Google"
+    }
+  }
+  </script>
+  {% endif %}
+{% endblock %}

@@ -8,7 +8,7 @@
 <a href="https://pypi.org/project/dgf/"><img src="https://img.shields.io/pypi/v/dgf" alt="PyPI"></a>
 <a href="https://pypi.org/project/dgf/"><img src="https://img.shields.io/pypi/pyversions/dgf" alt="Python"></a>
 <a href="https://github.com/google/distributed_graph_flow/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-<a href="https://dgf.readthedocs.io/"><img src="https://img.shields.io/badge/docs-dgf.readthedocs.io-blue" alt="Documentation"></a>
+<a href="https://google.github.io/distributed_graph_flow/"><img src="https://img.shields.io/badge/docs-google.github.io-blue" alt="Documentation"></a>
 </p>
 
 **Graph Flow** (DGF) is an open-source Python library to train, evaluate, and
@@ -26,7 +26,7 @@ Graph Flow has two APIs:
     you pick the ones you need and assemble them with your own code, including
     PyTorch Geometric models.
 
-📖 **Documentation:** https://dgf.readthedocs.io/
+📖 **Documentation:** https://google.github.io/distributed_graph_flow/
 
 This is not an officially supported Google product. This project is not
 eligible for the [Google Open Source Software Vulnerability Rewards
@@ -123,13 +123,13 @@ model.save("/tmp/model")
 </details>
 
 See the
-[Getting Started tutorial](https://dgf.readthedocs.io/en/latest/tutorial/getting_started_simple_api.html)
+[Getting Started tutorial](https://google.github.io/distributed_graph_flow/tutorial/getting_started_simple_api/)
 for the complete walkthrough.
 
 ## 🤗 Need help?
 
--   Read the [documentation](https://dgf.readthedocs.io/) and the
-    [Q&A](https://dgf.readthedocs.io/en/latest/qna.html).
+-   Read the [documentation](https://google.github.io/distributed_graph_flow/)
+    and the [Q&A](https://google.github.io/distributed_graph_flow/qna/).
 -   **Bugs & feature requests:** Open a
     [GitHub issue](https://github.com/google/distributed_graph_flow/issues).
 -   **Contact the team:** Email us at

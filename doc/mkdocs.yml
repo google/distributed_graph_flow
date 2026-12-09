@@ -1,9 +1,10 @@
 site_name: Distributed Graph Flow
 site_description: >-
-  Build, train, evaluate, and deploy Graph Neural Networks on tabular,
+  Distributed Graph Flow (DGF) is Google's open-source Python library to build,
+  train, evaluate, and deploy Graph Neural Networks (GNNs) on tabular,
   relational, and temporal data with JAX.
-site_url: https://dgf.readthedocs.io/
-use_directory_urls: false
+site_url: https://google.github.io/distributed_graph_flow/
+use_directory_urls: true
 repo_url: https://github.com/google/distributed_graph_flow
 repo_name: google/distributed_graph_flow
 copyright: Copyright &copy; Google LLC. Licensed under the Apache License 2.0.
@@ -57,6 +58,8 @@ markdown_extensions:
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - toc:
+      permalink: true
 
 plugins:
   - search
@@ -70,16 +73,21 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
+          paths: [..]
           options:
             docstring_style: google
-            show_root_heading: true 
+            docstring_options:
+              warnings: false
+            show_root_heading: false
             show_root_full_path: true
             show_signature: false
-            show_root_heading: false
             show_bases: true
             show_source: false
 
-strict: false
+strict: true
+
+not_in_nav: |
+  api/*.md
 
 nav:
   - 🏡 Home: index.md

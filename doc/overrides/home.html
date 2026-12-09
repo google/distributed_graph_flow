@@ -3,20 +3,24 @@
 #}
 {% extends "main.html" %}
 
+{% block htmltitle %}
+  <title>Distributed Graph Flow (DGF): Graph Neural Networks in Python</title>
+{% endblock %}
+
 {% block content %}
   <section class="gf-hero">
     <div class="gf-hero__inner">
       <div class="gf-hero__text">
-        <div class="gf-hero__title">
-          A Python library for Graph Neural Networks
-        </div>
+        <h1 class="gf-hero__title">
+          Distributed Graph Flow: Graph Neural Networks in Python
+        </h1>
         <p class="gf-hero__subtitle">
           Build, train, evaluate, and deploy GNNs on tabular, relational, and
           temporal data in 10 lines of Python. Developed by the Google GNN team.
         </p>
         <div class="gf-hero__buttons">
           <a class="gf-button gf-button--primary"
-             href="{{ 'tutorial/getting_started_simple_api.html' | url }}">
+             href="{{ 'tutorial/getting_started_simple_api/' | url }}">
             Get started
           </a>
           <a class="gf-button"
@@ -48,5 +52,5 @@
       </div>
     </div>
   </section>
-  {{ super() }}
+  {{ page.content }}
 {% endblock %}
