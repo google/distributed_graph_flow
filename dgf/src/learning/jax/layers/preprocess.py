@@ -56,7 +56,13 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-JaxBaseConfig = common.JaxBaseConfig
+
+@dataclasses.dataclass(frozen=True)
+class _TimeseriesGroups:
+  """Timeseries feature names and mask feature names grouped by sequence group."""
+
+  feature_groups: dict[str, list[str]]
+  mask_features: dict[str, str]
 
 
 def _is_non_mask_timeseries(
@@ -69,11 +75,29 @@ def _is_non_mask_timeseries(
   )
 
 
-def _has_defined_timeseries_dimension(
-    shape: schema_lib.Shape | None,
-) -> bool:
-  """Returns True if shape is non-empty and has a defined sequence length (shape[0] is not None)."""
-  return shape is not None and len(shape) > 0 and shape[0] is not None
+def _group_timeseries_features(
+    schema: schema_lib.FeatureSetSchema,
+) -> _TimeseriesGroups:
+  """Groups timeseries feature names and mask names by sequence group."""
+  feature_groups: dict[str, list[str]] = collections.defaultdict(list)
+  mask_features: dict[str, str] = {}
+  for feature_name in sorted(schema.keys()):
+    feature_schema = schema[feature_name]
+    if not feature_schema.is_timeseries:
+      continue
+    group_name = (
+        feature_schema.group
+        if feature_schema.group is not None
+        else feature_name
+    )
+    if feature_schema.semantic == schema_lib.FeatureSemantic.MASK:
+      mask_features[group_name] = feature_name
+    elif _is_non_mask_timeseries(feature_schema):
+      feature_groups[group_name].append(feature_name)
+  return _TimeseriesGroups(
+      feature_groups=dict(feature_groups),
+      mask_features=mask_features,
+  )
 
 
 @dataclasses.dataclass
@@ -106,7 +130,10 @@ class EmbedFeatureGroupsConfig:
     # 1. Static features
     num_static_dims = 0
     for feature_name, feature_schema in schema.items():
-      if feature_schema.is_timeseries:
+      if (
+          feature_schema.is_timeseries
+          or feature_schema.semantic == schema_lib.FeatureSemantic.MASK
+      ):
         continue
       if feature_schema.semantic == schema_lib.FeatureSemantic.EMBEDDING:
         shape = feature_schema.shape
@@ -131,29 +158,21 @@ class EmbedFeatureGroupsConfig:
       )
 
     # 2. Timeseries features grouped by group
-    ts_groups = collections.defaultdict(list)
-    for feature_name, feature_schema in schema.items():
-      if _is_non_mask_timeseries(feature_schema):
-        grp = (
-            feature_schema.group
-            if feature_schema.group is not None
-            else feature_name
-        )
-        ts_groups[grp].append((feature_name, feature_schema))
+    ts_groups = _group_timeseries_features(schema).feature_groups
 
     for grp_name in sorted(ts_groups.keys()):
-      group_features = ts_groups[grp_name]
       seq_len = None
       total_dim = 0
 
       # Features in the sequence group may have different channel dimensions
       # (e.g. [T, 2] and [T, 1] or univariate [T]). They are merged by
       # concatenating along the last axis, yielding total dimension [T, sum(D)].
-      for feature_name, feature_schema in group_features:
+      for feature_name in ts_groups[grp_name]:
+        feature_schema = schema[feature_name]
         shape = feature_schema.shape
         # Timeseries features must have a non-empty shape with a defined
         # sequence length at shape[0].
-        if not _has_defined_timeseries_dimension(shape):
+        if shape is None or not shape or shape[0] is None:
           raise ValueError(
               f"Timeseries feature '{feature_name}' in sequence group"
               f" '{grp_name}' must have a defined sequence length (shape[0]"
@@ -409,21 +428,12 @@ class EmbedFeatureGroups(nn.Module):
       outputs["embedding"] = jnp.concatenate(static_embedding_list, axis=1)
 
     # 2. Process timeseries features per sequence group
-    ts_groups = collections.defaultdict(list)
-    mask_features = {}
-    for feature_name, feature_schema in self.schema.items():
-      grp = (
-          feature_schema.group
-          if feature_schema.group is not None
-          else feature_name
-      )
-      if feature_schema.semantic == schema_lib.FeatureSemantic.MASK:
-        mask_features[grp] = feature_name
-      elif _is_non_mask_timeseries(feature_schema):
-        ts_groups[grp].append(feature_name)
+    grouped = _group_timeseries_features(self.schema)
+    ts_groups = grouped.feature_groups
+    mask_features = grouped.mask_features
 
     for grp_name in sorted(ts_groups.keys()):
-      feature_names = sorted(ts_groups[grp_name])
+      feature_names = ts_groups[grp_name]
       group_embedding_list = []
 
       for feature_name in feature_names:

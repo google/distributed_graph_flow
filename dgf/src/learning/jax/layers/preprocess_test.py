@@ -1013,6 +1013,65 @@ class LayersTest(parameterized.TestCase):
       self.assertEmpty(outputs)
       self.assertEqual(mock_warn.call_count, 4)
 
+  def test_static_mask_skipped_without_warning(self):
+    input_schema = {
+        "static_embed": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(4,),
+        ),
+        "static_mask": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.BOOL,
+            semantic=schema_lib.FeatureSemantic.MASK,
+        ),
+    }
+    input_data = {
+        "static_embed": jnp.ones((2, 4), dtype=jnp.float32),
+        "static_mask": jnp.array([True, False], dtype=jnp.bool_),
+    }
+    config = lib.EmbedFeatureGroupsConfig()
+    with mock.patch.object(lib.log, "warning") as mock_warn:
+      out_schema = config.output_schema(input_schema)
+      embedder = config.make(schema=input_schema)
+      variables = embedder.init(
+          jax.random.PRNGKey(0), input_data, training=False
+      )
+      outputs = embedder.apply(variables, input_data, training=False)
+      mock_warn.assert_not_called()
+    self.assertEqual(list(out_schema.keys()), ["embedding"])
+    self.assertEqual(out_schema["embedding"].shape, (4,))
+    self.assertEqual(list(outputs.keys()), ["embedding"])
+    self.assertEqual(outputs["embedding"].shape, (2, 4))
+
+  def test_static_mask_sharing_timeseries_group_is_ignored(self):
+    seq_len = 4
+    input_schema = {
+        "feat_ts": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(seq_len, 3),
+            is_timeseries=True,
+            group="group_a",
+        ),
+        "static_mask": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.BOOL,
+            semantic=schema_lib.FeatureSemantic.MASK,
+            is_timeseries=False,
+            group="group_a",
+        ),
+    }
+    input_data = {
+        "feat_ts": jnp.ones((2, seq_len, 3), dtype=jnp.float32),
+        "static_mask": jnp.array([True, False], dtype=jnp.bool_),
+    }
+    config = lib.EmbedFeatureGroupsConfig()
+    embedder = config.make(schema=input_schema)
+    variables = embedder.init(jax.random.PRNGKey(0), input_data, training=False)
+    outputs = embedder.apply(variables, input_data, training=False)
+    self.assertEqual(outputs["embedding_group_a"].shape, (2, seq_len, 3))
+    self.assertEqual(outputs["mask_group_a"].shape, (2, seq_len))
+    self.assertTrue(bool(jnp.all(outputs["mask_group_a"])))
+
 
 class TimeseriesEncoderConfigTest(parameterized.TestCase):
   """Tests for the pluggable `timeseries_encoder` of `EmbedFeatureSetConfig`."""
