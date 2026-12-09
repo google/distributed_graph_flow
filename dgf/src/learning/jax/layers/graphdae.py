@@ -784,6 +784,45 @@ class GraphDAEConfig(common.ArchitectureProvider):
   covariance_regularization_weight: float
   max_categorical_target_dims: int = 32
 
+  def __post_init__(self):
+    if self.num_encoder_layers < 1:
+      raise ValueError(
+          f"num_encoder_layers must be >= 1, got {self.num_encoder_layers}."
+      )
+    if not 0.0 <= self.drop_edge_rate <= 1.0:
+      raise ValueError(
+          f"drop_edge_rate must be in [0, 1], got {self.drop_edge_rate}."
+      )
+    if not (
+        self.clean_rate >= 0.0
+        and self.full_mask_rate >= 0.0
+        and self.clean_rate + self.full_mask_rate <= 1.0
+    ):
+      raise ValueError(
+          "clean_rate and full_mask_rate must be non-negative and sum to at"
+          f" most 1. Got {self.clean_rate} and {self.full_mask_rate}."
+      )
+    if any(not weight >= 0.0 for weight in self.neighbor_hop_weights):
+      raise ValueError(
+          "The values of neighbor_hop_weights cannot be negative. Got"
+          f" {self.neighbor_hop_weights}."
+      )
+    if not self.variance_regularization_weight >= 0.0:
+      raise ValueError(
+          "variance_regularization_weight must be >= 0, got"
+          f" {self.variance_regularization_weight}."
+      )
+    if not self.covariance_regularization_weight >= 0.0:
+      raise ValueError(
+          "covariance_regularization_weight must be >= 0, got"
+          f" {self.covariance_regularization_weight}."
+      )
+    if self.max_categorical_target_dims < 1:
+      raise ValueError(
+          "max_categorical_target_dims must be >= 1, got"
+          f" {self.max_categorical_target_dims}."
+      )
+
   def make(
       self,
       schema: schema_lib.GraphSchema,
@@ -802,20 +841,6 @@ class GraphDAEConfig(common.ArchitectureProvider):
       The GraphDAE layer.
     """
     self.encoder_config().check_schema(schema)
-    if (
-        self.clean_rate < 0.0
-        or self.full_mask_rate < 0.0
-        or self.clean_rate + self.full_mask_rate > 1.0
-    ):
-      raise ValueError(
-          "clean_rate and full_mask_rate must be non-negative and sum to at"
-          f" most 1. Got {self.clean_rate} and {self.full_mask_rate}."
-      )
-    if any(weight < 0.0 for weight in self.neighbor_hop_weights):
-      raise ValueError(
-          "The values of neighbor_hop_weights cannot be negative. Got"
-          f" {self.neighbor_hop_weights}."
-      )
     has_self_features = bool(
         _target_features(
             feature_schema.node_sets[self.target_nodeset],

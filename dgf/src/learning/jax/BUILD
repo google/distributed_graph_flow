@@ -23,7 +23,6 @@ py_library(
     name = "common",
     srcs = ["common.py"],
     deps = [
-        # absl/logging dep,
         "//dgf/src/util:log",
         # flax:core dep,
         # jax dep,

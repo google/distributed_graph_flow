@@ -120,12 +120,24 @@ class GenericBlockTest(parameterized.TestCase):
     self.assertTrue((x == y).all())
 
   def test_robust_parsing(self):
-    # Mixed case, embedded spaces
+    # Mixed case, embedded spaces, tabs, and newlines.
     config = standard.GenericBlockConfig(
-        config="l 4 a l ", dims=16, activation="relu"
+        config="\tl\n4\ta l ", dims=16, activation="relu"
     )
     expected = "Dense(64)\nActivation(relu)\nDense(16)"
     self.assertEqual(config.architecture(), expected)
+
+    # Whitespace-only config behaves identically to an empty identity config.
+    ws_config = standard.GenericBlockConfig(config=" \t\n ", dims=16)
+    self.assertEqual(ws_config.architecture(), "Identity")
+    x = jnp.ones((2, 4, 16))
+    ws_model = ws_config.make()
+    ws_vars = ws_model.init(jax.random.PRNGKey(0), x, training=False)
+    ws_out = ws_model.apply(ws_vars, x, training=False)
+    self.assertTrue(bool((ws_out == x).all()))
+
+    with self.assertRaisesRegex(ValueError, "num_layers"):
+      standard.sequential_mlp(dims=8, num_layers=-1)
 
   @parameterized.parameters(
       # Redundant consecutive layers
@@ -244,6 +256,10 @@ class GenericBlockTest(parameterized.TestCase):
       standard.GenericBlockConfig(config="L", dims=0)
     with self.assertRaisesRegex(ValueError, "dims must be strictly positive"):
       standard.GenericBlockConfig(config="L", dims=-5)
+    with self.assertRaisesRegex(ValueError, "dropout_rate must be in"):
+      standard.GenericBlockConfig(config="LD", dims=8, dropout_rate=1.0)
+    with self.assertRaisesRegex(ValueError, "dropout_rate must be in"):
+      standard.GenericBlockConfig(config="L", dims=8, dropout_rate=-0.1)
 
   def test_execution(self):
     config = standard.GenericBlockConfig(

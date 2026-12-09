@@ -27,6 +27,7 @@ class RegistryTest(absltest.TestCase):
         [
             "layers.ClassificationHeadConfig",
             "layers.DotProductAttentionConfig",
+            "layers.DropEdgesConfig",
             "layers.DropNodeFeatureValuesConfig",
             "layers.EmbedGraphConfig",
             "layers.GatAttentionConfig",
@@ -36,6 +37,7 @@ class RegistryTest(absltest.TestCase):
             "layers.GraphMAEConfig",
             "layers.HeterogeneousGraphAttentionNetworkConfig",
             "layers.HeterogeneousGraphConvolutionConfig",
+            "layers.MaskNodeFeaturesConfig",
             "layers.RegressionHeadConfig",
             "layers.SequentialConfig",
             "layers.TimeseriesCNNEncoderConfig",

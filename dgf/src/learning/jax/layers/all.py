@@ -15,6 +15,7 @@
 # pylint: disable=unused-import
 from dgf.src.learning.jax.layers import classification
 from dgf.src.learning.jax.layers import graph_attention
+from dgf.src.learning.jax.layers import graph_masking
 from dgf.src.learning.jax.layers import graphdae
 from dgf.src.learning.jax.layers import graphmae
 from dgf.src.learning.jax.layers import hetero_gnn

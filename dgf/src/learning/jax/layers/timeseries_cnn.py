@@ -65,9 +65,9 @@ class TimeseriesCNNEncoderConfig(common.ArchitectureProvider):
       raise ValueError(f"kernel_size must be positive, got {self.kernel_size}.")
     if self.num_layers <= 0:
       raise ValueError(f"num_layers must be positive, got {self.num_layers}.")
-    if not (0.0 <= self.dropout_rate <= 1.0):
+    if not (0.0 <= self.dropout_rate < 1.0):
       raise ValueError(
-          f"dropout_rate must be in [0, 1], got {self.dropout_rate}."
+          f"dropout_rate must be in [0, 1), got {self.dropout_rate}."
       )
 
   def nad_block(self) -> standard.GenericBlockConfig:

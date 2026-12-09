@@ -77,21 +77,28 @@ def modern_residual_mlp(
 
 
 def ingest_feature(dims: int, norm: str = "layer_norm") -> "GenericBlockConfig":
-  """Preconfigured GenericBlockConfig for feature ingestion.
-
-  It uses the config string "LAN" which stands for: Linear, Activation, Norm.
-  """
+  """Builds a GenericBlockConfig for feature ingestion (config "LAN")."""
   return GenericBlockConfig("LAN", dims=dims, norm=norm)
 
 
 def sequential_mlp(
     dims: int, num_layers: int = 2, dropout_rate: float | None = None
 ) -> "GenericBlockConfig":
-  """Preconfigured GenericBlockConfig for a sequential MLP.
+  """Builds a GenericBlockConfig for a sequential MLP.
 
-  It builds a config string with `num_layers` of Linear + Activation (+ optional
-  Dropout) followed by a final Linear layer.
+  Starts with a leading normalization layer (N), followed by num_layers of
+  Linear + Activation (+ optional Dropout), and ends with a final Linear layer.
+
+  Args:
+    dims: Hidden and output dimension of each Linear layer.
+    num_layers: Number of hidden Linear + Activation (+ Dropout) blocks.
+    dropout_rate: Optional dropout rate in [0.0, 1.0).
+
+  Returns:
+    A GenericBlockConfig representing the sequential MLP.
   """
+  if num_layers < 0:
+    raise ValueError(f"num_layers must be >= 0, got {num_layers}.")
   config_parts = ["N"]
   for _ in range(num_layers):
     config_parts.append("LA")
@@ -104,7 +111,7 @@ def sequential_mlp(
 
 
 def identity() -> "GenericBlockConfig":
-  """Preconfigured GenericBlockConfig that acts as an identity block."""
+  """Builds a GenericBlockConfig that acts as an identity block."""
   return GenericBlockConfig("", dims=1)
 
 
@@ -114,7 +121,7 @@ def parse_config(config_str: str) -> list[tuple[str, int]]:
   Normalizes whitespace and case. Validates character structure and positive
   multipliers.
   """
-  config_str = config_str.replace(" ", "").upper()
+  config_str = "".join(config_str.split()).upper()
   if not config_str:
     return []
 
@@ -173,12 +180,25 @@ class LinearActivationLinear:
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass
 class GenericBlockConfig(common.ArchitectureProvider):
-  """Configuration for a generic block parsed from a string.
+  """Configuration for a generic block parsed from a token string.
+
+  The config string is a case-insensitive sequence of layer tokens (whitespace
+  is ignored; an empty string is an identity block; consecutive identical token
+  types are rejected):
+    - L: Linear (Dense) layer of width dims.
+    - L<k>: Linear layer of width dims * k (positive integer multiplier k).
+    - N: Normalization layer (configured by norm: rms_norm, layer_norm, or
+      batch_norm).
+    - A: Activation function (configured by activation).
+    - D: Dropout layer (configured by dropout_rate).
+    - R: Residual addition of the block input to the current tensor.
 
   Usage example:
   ```python
-  # A block with: normalization+linear+activation+dropout+linar.
-  model = GenericBlockConfig(config="NLADL").make()
+  # A block with normalization, linear, activation, dropout, and linear.
+  model = GenericBlockConfig(
+      config="NLADL", dims=64, dropout_rate=0.1
+  ).make()
   ```
   """
 
@@ -189,7 +209,6 @@ class GenericBlockConfig(common.ArchitectureProvider):
   dropout_rate: float | None = None
 
   def __post_init__(self):
-    # Validate dims
     if self.dims <= 0:
       raise ValueError(f"dims must be strictly positive, got {self.dims}.")
 
@@ -216,6 +235,7 @@ class GenericBlockConfig(common.ArchitectureProvider):
           "Dropout layer 'D' was requested in config, but 'dropout_rate' is"
           " None or <= 0.0."
       )
+    _validate_dropout_rate(self.dropout_rate)
 
   def make(self, name: str | None = None) -> "GenericBlock":
     return GenericBlock(config=self, name=name)
@@ -236,10 +256,9 @@ class GenericBlockConfig(common.ArchitectureProvider):
     )
 
   def architecture(self) -> str:
-    if not self.config:
-      return "Identity"
-
     parsed = parse_config(self.config)
+    if not parsed:
+      return "Identity"
     parts = []
     has_residual = any(t == "R" for t, _ in parsed)
     if has_residual:
@@ -266,8 +285,8 @@ class GenericBlock(nn.Module):
 
   Usage example:
   ```python
-  # A block with: normalization+linear+activation+dropout+linar.
-  model = GenericBlockConfig(config="NLADL").make()
+  # A block with: normalization+linear+activation+dropout+linear.
+  model = GenericBlockConfig(config="NLADL", dims=16, dropout_rate=0.1).make()
   x = jnp.ones((2, 4, 16))
   rngs = {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)}
   variables = model.init(rngs, x, training=True)
@@ -283,10 +302,9 @@ class GenericBlock(nn.Module):
   def __call__(
       self, x: jt.Float[jt.Array, "... D"], training: bool = False
   ) -> jt.Float[jt.Array, "... D"]:
-    if not self.config.config:
-      return x
-
     parsed = parse_config(self.config.config)
+    if not parsed:
+      return x
     residual_input = x
 
     for idx, (layer_type, param) in enumerate(parsed):

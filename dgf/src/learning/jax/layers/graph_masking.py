@@ -36,10 +36,11 @@ import jax
 import jax.numpy as jnp
 
 
+@layer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class DropEdgesConfig(common.ArchitectureProvider):
-  """Configuration of `DropEdge`.
+  """Configuration of DropEdges.
 
   During training, each edge is dropped independently with probability
   `drop_rate`. Like `nn.Dropout`, the layer does nothing when `training=False`.
@@ -62,6 +63,10 @@ class DropEdgesConfig(common.ArchitectureProvider):
   """
 
   drop_rate: float
+
+  def __post_init__(self):
+    if not 0.0 <= self.drop_rate <= 1.0:
+      raise ValueError(f"drop_rate must be in [0, 1], got {self.drop_rate}.")
 
   def make(
       self, schema: schema_lib.GraphSchema, name: str | None = None
@@ -121,6 +126,7 @@ class DropEdges(nn.Module):
     return dataclasses.replace(graph, edge_sets=edge_sets)
 
 
+@layer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class MaskNodeFeaturesConfig(common.ArchitectureProvider):
@@ -157,6 +163,14 @@ class MaskNodeFeaturesConfig(common.ArchitectureProvider):
   feature: str = "embedding"
   mask_rate: float
   replace_rate: float = 0.0
+
+  def __post_init__(self):
+    if not 0.0 <= self.mask_rate <= 1.0:
+      raise ValueError(f"mask_rate must be in [0, 1], got {self.mask_rate}.")
+    if not 0.0 <= self.replace_rate <= 1.0:
+      raise ValueError(
+          f"replace_rate must be in [0, 1], got {self.replace_rate}."
+      )
 
   def make(self, name: str | None = None) -> "MaskNodeFeatures":
     return MaskNodeFeatures(config=self, name=name)
@@ -257,6 +271,10 @@ class DropNodeFeatureValuesConfig(common.ArchitectureProvider):
   nodeset: str
   feature: str = "embedding"
   drop_rate: float
+
+  def __post_init__(self):
+    if not 0.0 <= self.drop_rate <= 1.0:
+      raise ValueError(f"drop_rate must be in [0, 1], got {self.drop_rate}.")
 
   def make(self, name: str | None = None) -> "DropNodeFeatureValues":
     return DropNodeFeatureValues(config=self, name=name)

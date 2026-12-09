@@ -14,10 +14,14 @@
 
 """Tests for the graph masking layers."""
 
+import dataclasses
+
 from absl.testing import absltest
+import dataclasses_json
 from dgf.src.data import jax_in_memory_graph as jax_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import graph_masking
+from dgf.src.learning.jax.layers.registry import registry as layer_registry
 from dgf.src.util import test_util
 from flax import errors as flax_errors
 import jax
@@ -258,6 +262,11 @@ class DropEdgesTest(absltest.TestCase):
         "DropEdges(drop_rate=0.5)",
     )
 
+  def test_invalid_drop_rate_raises(self):
+    for rate in (-0.1, 1.1):
+      with self.assertRaisesRegex(ValueError, "drop_rate must be in"):
+        graph_masking.DropEdgesConfig(drop_rate=rate)
+
 
 class MaskNodeFeaturesTest(absltest.TestCase):
 
@@ -351,6 +360,15 @@ class MaskNodeFeaturesTest(absltest.TestCase):
         "MaskNodeFeatures(nodeset='nodes', mask_rate=0.3, replace_rate=0.1)",
     )
 
+  def test_invalid_rates_raise(self):
+    for rate in (-0.1, 1.1):
+      with self.assertRaisesRegex(ValueError, "mask_rate must be in"):
+        graph_masking.MaskNodeFeaturesConfig(nodeset="nodes", mask_rate=rate)
+      with self.assertRaisesRegex(ValueError, "replace_rate must be in"):
+        graph_masking.MaskNodeFeaturesConfig(
+            nodeset="nodes", mask_rate=0.5, replace_rate=rate
+        )
+
 
 class DropNodeFeatureValuesTest(absltest.TestCase):
 
@@ -413,6 +431,34 @@ class DropNodeFeatureValuesTest(absltest.TestCase):
         config.architecture(),
         "DropNodeFeatureValues(nodeset='nodes', drop_rate=0.2)",
     )
+
+  def test_invalid_drop_rate_raises(self):
+    for rate in (-0.1, 1.1, float("nan")):
+      with self.assertRaisesRegex(ValueError, "drop_rate must be in"):
+        graph_masking.DropNodeFeatureValuesConfig(
+            nodeset="nodes", drop_rate=rate
+        )
+
+
+class GraphMaskingRegistryTest(absltest.TestCase):
+
+  def test_polymorphic_registry_json_round_trip(self):
+    @dataclasses_json.dataclass_json
+    @dataclasses.dataclass(frozen=True)
+    class Holder:
+      layer: object = layer_registry.field()
+
+    for config in (
+        graph_masking.DropEdgesConfig(drop_rate=0.25),
+        graph_masking.MaskNodeFeaturesConfig(
+            nodeset="nodes", mask_rate=0.3, replace_rate=0.1
+        ),
+        graph_masking.DropNodeFeatureValuesConfig(
+            nodeset="nodes", drop_rate=0.2
+        ),
+    ):
+      holder = Holder(layer=config)
+      self.assertEqual(Holder.from_json(holder.to_json()), holder)
 
 
 if __name__ == "__main__":

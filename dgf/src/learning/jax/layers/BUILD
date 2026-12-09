@@ -17,6 +17,7 @@ py_library(
     deps = [
         ":classification",
         ":graph_attention",
+        ":graph_masking",
         ":graphdae",
         ":graphmae",
         ":hetero_gnn",
@@ -279,7 +280,9 @@ py_test(
     srcs = ["graph_masking_test.py"],
     deps = [
         ":graph_masking",
+        ":registry",
         # absl/testing:absltest dep,
+        # dataclasses_json dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/util:test_util",

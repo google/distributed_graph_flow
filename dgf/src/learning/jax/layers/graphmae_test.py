@@ -473,6 +473,37 @@ class GraphMAEErrorTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "must be at least 2"):
       config.make(schema)
 
+  def test_invalid_hyperparameters_raise(self):
+    with self.assertRaisesRegex(ValueError, "num_encoder_layers"):
+      _make_graphmae_config(num_encoder_layers=0)
+    with self.assertRaisesRegex(ValueError, "num_decoder_layers"):
+      _make_graphmae_config(num_decoder_layers=-1)
+    with self.assertRaisesRegex(ValueError, "mask_rate"):
+      _make_graphmae_config(mask_rate=1.5)
+    with self.assertRaisesRegex(ValueError, "mask_rate"):
+      _make_graphmae_config(mask_rate=float("nan"))
+    with self.assertRaisesRegex(ValueError, "drop_edge_rate"):
+      _make_graphmae_config(drop_edge_rate=-0.1)
+    with self.assertRaisesRegex(ValueError, "replace_rate"):
+      _make_graphmae_config(replace_rate=1.1)
+    for bad_alpha in (0.0, -1.0, float("nan")):
+      with self.assertRaisesRegex(ValueError, "scaled_cosine_error_alpha"):
+        _make_graphmae_config(scaled_cosine_error_alpha=bad_alpha)
+    for bad_weight in (-0.1, float("nan")):
+      with self.assertRaisesRegex(ValueError, "variance_regularization_weight"):
+        _make_graphmae_config(variance_regularization_weight=bad_weight)
+      with self.assertRaisesRegex(
+          ValueError, "covariance_regularization_weight"
+      ):
+        _make_graphmae_config(covariance_regularization_weight=bad_weight)
+    with self.assertRaisesRegex(ValueError, "num_layers"):
+      graphmae.GraphMAEEncoderConfig(
+          conv=hetero_gnn.HeterogeneousGraphConvolutionConfig(dims=8),
+          num_layers=0,
+          norm=None,
+          target_nodeset="n1",
+      )
+
   def test_different_decoder_dims_without_projection_raises(self):
     config = _make_graphmae_config(
         dims=8, decoder_dims=6, use_encoder_to_decoder=False

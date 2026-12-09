@@ -517,6 +517,11 @@ class TimeseriesTransformerEncoderTest(parameterized.TestCase):
           "dropout_rate must be in",
       ),
       (
+          "dropout_rate_one",
+          {"out_dim": 32, "max_timeseries_len": 32, "dropout_rate": 1.0},
+          "dropout_rate must be in",
+      ),
+      (
           "batch_norm_rejected",
           {"out_dim": 32, "max_timeseries_len": 32, "norm": "batch_norm"},
           "norm must be one of",

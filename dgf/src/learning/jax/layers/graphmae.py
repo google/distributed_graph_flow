@@ -400,6 +400,10 @@ class GraphMAEEncoderConfig(common.ArchitectureProvider):
   norm: str | None
   target_nodeset: str
 
+  def __post_init__(self):
+    if self.num_layers < 1:
+      raise ValueError(f"num_layers must be >= 1, got {self.num_layers}.")
+
   def make(
       self, schema: schema_lib.GraphSchema, name: str | None = None
   ) -> "GraphMAEEncoder":
@@ -536,6 +540,41 @@ class GraphMAEConfig(common.ArchitectureProvider):
   covariance_regularization_weight: float = 0.01
   stop_gradient_target: bool = True
   regularize_input_embeddings: bool = True
+
+  def __post_init__(self):
+    if self.num_encoder_layers < 1:
+      raise ValueError(
+          f"num_encoder_layers must be >= 1, got {self.num_encoder_layers}."
+      )
+    if self.num_decoder_layers < 0:
+      raise ValueError(
+          f"num_decoder_layers must be >= 0, got {self.num_decoder_layers}."
+      )
+    if not 0.0 <= self.mask_rate <= 1.0:
+      raise ValueError(f"mask_rate must be in [0, 1], got {self.mask_rate}.")
+    if not 0.0 <= self.drop_edge_rate <= 1.0:
+      raise ValueError(
+          f"drop_edge_rate must be in [0, 1], got {self.drop_edge_rate}."
+      )
+    if not 0.0 <= self.replace_rate <= 1.0:
+      raise ValueError(
+          f"replace_rate must be in [0, 1], got {self.replace_rate}."
+      )
+    if not self.scaled_cosine_error_alpha > 0.0:
+      raise ValueError(
+          "scaled_cosine_error_alpha must be > 0, got"
+          f" {self.scaled_cosine_error_alpha}."
+      )
+    if not self.variance_regularization_weight >= 0.0:
+      raise ValueError(
+          "variance_regularization_weight must be >= 0, got"
+          f" {self.variance_regularization_weight}."
+      )
+    if not self.covariance_regularization_weight >= 0.0:
+      raise ValueError(
+          "covariance_regularization_weight must be >= 0, got"
+          f" {self.covariance_regularization_weight}."
+      )
 
   def make(
       self,

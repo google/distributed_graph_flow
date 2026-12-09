@@ -1414,21 +1414,34 @@ class GraphDAETest(absltest.TestCase):
   def test_invalid_config_raises(self):
     graphs = _make_graphs()
     with self.assertRaisesRegex(ValueError, "clean_rate and full_mask_rate"):
-      _make_config("n1", [1.0, 0.5], clean_rate=0.6, full_mask_rate=0.6).make(
-          graphs.embedded_schema, feature_schema=graphs.feature_schema
-      )
+      _make_config("n1", [1.0, 0.5], clean_rate=0.6, full_mask_rate=0.6)
     with self.assertRaisesRegex(ValueError, "clean_rate and full_mask_rate"):
-      _make_config("n1", [1.0, 0.5], clean_rate=-0.1).make(
-          graphs.embedded_schema, feature_schema=graphs.feature_schema
-      )
+      _make_config("n1", [1.0, 0.5], clean_rate=-0.1)
+    with self.assertRaisesRegex(ValueError, "clean_rate and full_mask_rate"):
+      _make_config("n1", [1.0, 0.5], clean_rate=float("nan"))
+    with self.assertRaisesRegex(ValueError, "clean_rate and full_mask_rate"):
+      _make_config("n1", [1.0, 0.5], full_mask_rate=float("nan"))
     with self.assertRaisesRegex(ValueError, "cannot be negative"):
-      _make_config("n1", [1.0, -0.5]).make(
-          graphs.embedded_schema, feature_schema=graphs.feature_schema
-      )
+      _make_config("n1", [1.0, -0.5])
+    with self.assertRaisesRegex(ValueError, "cannot be negative"):
+      _make_config("n1", [1.0, float("nan")])
     with self.assertRaisesRegex(ValueError, "'unknown' not found"):
       _make_config("unknown", [1.0, 0.5]).make(
           graphs.embedded_schema, feature_schema=graphs.feature_schema
       )
+    with self.assertRaisesRegex(ValueError, "num_encoder_layers"):
+      dataclasses.replace(_make_config("n1", [1.0]), num_encoder_layers=0)
+    with self.assertRaisesRegex(ValueError, "drop_edge_rate"):
+      _make_config("n1", [1.0], drop_edge_rate=1.1)
+    for bad_weight in (-0.1, float("nan")):
+      with self.assertRaisesRegex(ValueError, "variance_regularization_weight"):
+        _make_config("n1", [1.0], variance_regularization_weight=bad_weight)
+      with self.assertRaisesRegex(
+          ValueError, "covariance_regularization_weight"
+      ):
+        _make_config("n1", [1.0], covariance_regularization_weight=bad_weight)
+    with self.assertRaisesRegex(ValueError, "max_categorical_target_dims"):
+      _make_config("n1", [1.0], max_categorical_target_dims=0)
 
   def test_featureless_target_nodeset_reconstructs_neighbors(self):
     """Omits feature_head and reconstructs neighbor hops for featureless target."""

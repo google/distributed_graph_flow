@@ -255,9 +255,9 @@ class TimeseriesTransformerEncoderConfig(common.ArchitectureProvider):
           f"The head dimension (dims // num_heads = {head_dim}) must be even"
           " because RoPE rotates features in pairs."
       )
-    if not 0.0 <= self.dropout_rate <= 1.0:
+    if not 0.0 <= self.dropout_rate < 1.0:
       raise ValueError(
-          f"dropout_rate must be in [0, 1], got {self.dropout_rate}."
+          f"dropout_rate must be in [0, 1), got {self.dropout_rate}."
       )
     if self.norm not in _SUPPORTED_NORMS:
       raise ValueError(
@@ -275,7 +275,7 @@ class TimeseriesTransformerEncoderConfig(common.ArchitectureProvider):
           max_timeseries_len=self.max_timeseries_len,
           head_dim=head_dim,
       )
-    elif self.rope_max_wavelength <= 1.0:
+    elif not self.rope_max_wavelength > 1.0:
       raise ValueError(
           "rope_max_wavelength must be greater than 1, got"
           f" {self.rope_max_wavelength}."

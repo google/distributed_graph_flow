@@ -20,7 +20,6 @@ import dataclasses
 import enum
 from typing import Any, Protocol
 
-from absl import logging
 from dgf.src.util import log
 from flax.core import pretty_repr
 import flax.linen as nn
@@ -71,16 +70,16 @@ class GenericLayer(Protocol):
 
 
 def jnp_name_from_dtype(dtype: jnp.dtype) -> str:
-  """Return a string name for a jnp.dtype object."""
+  """Gets a string name for a jnp.dtype object."""
   return dtype.__name__  # pyrefly: ignore[missing-attribute]
 
 
 def get_activation(name: str) -> Callable[..., Any]:
-  """Get an activation function by (string) name."""
+  """Gets an activation function by string name."""
   try:
     return getattr(jax_nn, name)
   except AttributeError:
-    logging.info("Did not find activation %s in jax.nn trying flax.", name)
+    log.info("Did not find activation %s in jax.nn, trying flax.", name)
     try:
       return getattr(nn, name)
     except AttributeError as exc:
@@ -90,16 +89,16 @@ def get_activation(name: str) -> Callable[..., Any]:
 
 
 def jnp_dtype_from_string(name: str) -> jnp.dtype:
-  """Return a JAX numpy type from a string name."""
+  """Gets a JAX numpy dtype from a string name."""
   try:
     return getattr(jnp, name)
   except AttributeError as exc:
-    logging.error("Did not find dtype %s", name)
+    log.error("Did not find dtype %s", name)
     raise AttributeError(f"dtype {name} is not found in jax.numpy") from exc
 
 
 def log_info_shape(name: str, value: Any):
-  """Log the shape of a JAX array or a pytree of JAX arrays.
+  """Logs the shape of a JAX array or a pytree of JAX arrays.
 
   Args:
     name: The name of the value being logged.
@@ -110,11 +109,11 @@ def log_info_shape(name: str, value: Any):
 
 
 def log_info_value(name: str, value: Any):
-  """Log the values of a pytree of JAX arrays during execution.
+  """Logs the values of a pytree of JAX arrays during execution.
 
   Args:
     name: The name of the value being logged.
-    value: The value to log the shape of.
+    value: The value to log.
   """
   jax.debug.print(name + ":\n{value}", value=value)
 

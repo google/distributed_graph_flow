@@ -244,6 +244,11 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
           {"out_dim": 32, "dropout_rate": 1.5},
           "dropout_rate must be in",
       ),
+      (
+          "dropout_rate_one",
+          {"out_dim": 32, "dropout_rate": 1.0},
+          "dropout_rate must be in",
+      ),
   )
   def test_invalid_config(self, kwargs, error_regex):
     with self.assertRaisesRegex(ValueError, error_regex):
