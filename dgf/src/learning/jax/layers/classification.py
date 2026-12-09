@@ -21,8 +21,6 @@ from dgf.src.learning.jax.layers.registry import registry as layer_registry
 import flax.linen as nn
 import jax.numpy as jnp
 
-JaxBaseConfig = common.JaxBaseConfig
-
 
 @layer_registry.register
 @dataclasses_json.dataclass_json

@@ -24,10 +24,7 @@ py_library(
         "//dgf/src/learning/jax/layers:graph_attention",
         "//dgf/src/learning/jax/layers:hetero_gnn",
         "//dgf/src/learning/jax/layers:hetero_graph_attention_network",
-        "//dgf/src/learning/jax/layers:homo_gnn_sparse_deferred",
-        "//dgf/src/learning/jax/layers:mlp",
         "//dgf/src/learning/jax/layers:preprocess",
-        "//dgf/src/learning/jax/layers:residual_mlp",
         "//dgf/src/learning/jax/layers:standard",
     ],
 )

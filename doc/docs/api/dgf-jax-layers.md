@@ -14,9 +14,6 @@ hide:
 ## dgf.jax.layers.Combine  # {: #section-combine}
 ::: dgf.jax.layers.Combine
 
-## dgf.jax.layers.ConditionalGIN  # {: #section-conditionalgin}
-::: dgf.jax.layers.ConditionalGIN
-
 ## dgf.jax.layers.DotProductAttentionConfig  # {: #section-dotproductattentionconfig}
 ::: dgf.jax.layers.DotProductAttentionConfig
 
@@ -38,18 +35,6 @@ hide:
 ## dgf.jax.layers.EmbedGraphConfig  # {: #section-embedgraphconfig}
 ::: dgf.jax.layers.EmbedGraphConfig
 
-## dgf.jax.layers.GCN  # {: #section-gcn}
-::: dgf.jax.layers.GCN
-
-## dgf.jax.layers.GCNConfig  # {: #section-gcnconfig}
-::: dgf.jax.layers.GCNConfig
-
-## dgf.jax.layers.GIN  # {: #section-gin}
-::: dgf.jax.layers.GIN
-
-## dgf.jax.layers.GINConfig  # {: #section-ginconfig}
-::: dgf.jax.layers.GINConfig
-
 ## dgf.jax.layers.GatAttentionConfig  # {: #section-gatattentionconfig}
 ::: dgf.jax.layers.GatAttentionConfig
 
@@ -61,9 +46,6 @@ hide:
 
 ## dgf.jax.layers.GenericBlockConfig  # {: #section-genericblockconfig}
 ::: dgf.jax.layers.GenericBlockConfig
-
-## dgf.jax.layers.GnnPlus  # {: #section-gnnplus}
-::: dgf.jax.layers.GnnPlus
 
 ## dgf.jax.layers.GraphAttentionConfig  # {: #section-graphattentionconfig}
 ::: dgf.jax.layers.GraphAttentionConfig
@@ -80,32 +62,11 @@ hide:
 ## dgf.jax.layers.HeterogeneousGraphConvolutionConfig  # {: #section-heterogeneousgraphconvolutionconfig}
 ::: dgf.jax.layers.HeterogeneousGraphConvolutionConfig
 
-## dgf.jax.layers.MLP  # {: #section-mlp}
-::: dgf.jax.layers.MLP
-
-## dgf.jax.layers.MPNN  # {: #section-mpnn}
-::: dgf.jax.layers.MPNN
-
-## dgf.jax.layers.MPNNConfig  # {: #section-mpnnconfig}
-::: dgf.jax.layers.MPNNConfig
-
 ## dgf.jax.layers.MessageAggregation  # {: #section-messageaggregation}
 ::: dgf.jax.layers.MessageAggregation
 
-## dgf.jax.layers.Projector  # {: #section-projector}
-::: dgf.jax.layers.Projector
-
-## dgf.jax.layers.ProjectorConfig  # {: #section-projectorconfig}
-::: dgf.jax.layers.ProjectorConfig
-
 ## dgf.jax.layers.RelationAggregation  # {: #section-relationaggregation}
 ::: dgf.jax.layers.RelationAggregation
-
-## dgf.jax.layers.ResidualMLPV2  # {: #section-residualmlpv2}
-::: dgf.jax.layers.ResidualMLPV2
-
-## dgf.jax.layers.ResidualMLPV2Config  # {: #section-residualmlpv2config}
-::: dgf.jax.layers.ResidualMLPV2Config
 
 ## dgf.jax.layers.Sequential  # {: #section-sequential}
 ::: dgf.jax.layers.Sequential

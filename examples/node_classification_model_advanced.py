@@ -165,11 +165,9 @@ def main(argv) -> None:
       # A MLP layer on each nodeset independently. This also ensure that all the
       # nodeset embeddings have the same size.
       for _, nodeset_value in graph.node_sets.items():
-        mlp = dgf.jax.layers.ResidualMLPV2Config(
-            dims=128, norm="layer_norm", residual=False
-        ).make()
+        mlp = dgf.jax.layers.ingest_feature(dims=128).make()
         nodeset_value.features["embedding"] = mlp(
-            nodeset_value.features["embedding"]
+            nodeset_value.features["embedding"], training=training
         )
 
       # Message passing between nodes

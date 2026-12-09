@@ -43,9 +43,6 @@ from dgf.src.learning.jax.layers.graph_attention import Gatv2AttentionConfig
 from dgf.src.learning.jax.layers.hetero_graph_attention_network import HeterogeneousGraphAttentionNetwork
 from dgf.src.learning.jax.layers.hetero_graph_attention_network import HeterogeneousGraphAttentionNetworkConfig
 
-from dgf.src.learning.jax.layers.residual_mlp import ResidualMLPV2
-from dgf.src.learning.jax.layers.residual_mlp import ResidualMLPV2Config
-
 from dgf.src.learning.jax.layers.standard import GenericBlock
 from dgf.src.learning.jax.layers.standard import GenericBlockConfig
 from dgf.src.learning.jax.layers.standard import Sequential
@@ -56,16 +53,3 @@ from dgf.src.learning.jax.layers.standard import residual_ingest_feature
 from dgf.src.learning.jax.layers.standard import residual_projection
 from dgf.src.learning.jax.layers.standard import sequential_mlp
 from dgf.src.learning.jax.layers.standard import identity
-
-from dgf.src.learning.jax.layers.mlp import MLP
-from dgf.src.learning.jax.layers.mlp import GnnPlus
-
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import ProjectorConfig
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import Projector
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import GCNConfig
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import GCN
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import MPNNConfig
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import MPNN
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import GINConfig
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import GIN
-from dgf.src.learning.jax.layers.homo_gnn_sparse_deferred import ConditionalGIN

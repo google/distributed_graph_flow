@@ -212,7 +212,6 @@ Flax modules implementing low level GNN operations.
 *   [`dgf.jax.layers.ClassificationHead`](api/dgf-jax-layers.md#section-classificationhead): Simple classification head.
 *   [`dgf.jax.layers.ClassificationHeadConfig`](api/dgf-jax-layers.md#section-classificationheadconfig): Configuration for a classification head.
 *   [`dgf.jax.layers.Combine`](api/dgf-jax-layers.md#section-combine): How the node embedding is combined with the aggregated messages.
-*   [`dgf.jax.layers.ConditionalGIN`](api/dgf-jax-layers.md#section-conditionalgin): Homogeneous Conditional GIN with a labeling trick.
 *   [`dgf.jax.layers.DotProductAttentionConfig`](api/dgf-jax-layers.md#section-dotproductattentionconfig): Relation-aware scaled dot-product attention.
 *   [`dgf.jax.layers.EmbedFeatureGroups`](api/dgf-jax-layers.md#section-embedfeaturegroups): Computes embeddings for static features and timeseries sequence groups.
 *   [`dgf.jax.layers.EmbedFeatureGroupsConfig`](api/dgf-jax-layers.md#section-embedfeaturegroupsconfig): Configuration for the EmbedFeatureGroups layer.
@@ -220,29 +219,17 @@ Flax modules implementing low level GNN operations.
 *   [`dgf.jax.layers.EmbedFeatureSetConfig`](api/dgf-jax-layers.md#section-embedfeaturesetconfig): Configuration for the EmbedFeatureSet layer.
 *   [`dgf.jax.layers.EmbedGraph`](api/dgf-jax-layers.md#section-embedgraph): Compute a fixed sized dense embedding for all the features in a graph.
 *   [`dgf.jax.layers.EmbedGraphConfig`](api/dgf-jax-layers.md#section-embedgraphconfig): Configuration for "EmbedGraph".
-*   [`dgf.jax.layers.GCN`](api/dgf-jax-layers.md#section-gcn): Homogeneous Graph Convolutional Network.
-*   [`dgf.jax.layers.GCNConfig`](api/dgf-jax-layers.md#section-gcnconfig): Config for GCN.
-*   [`dgf.jax.layers.GIN`](api/dgf-jax-layers.md#section-gin): Homogeneous Graph Isomorphism Network.
-*   [`dgf.jax.layers.GINConfig`](api/dgf-jax-layers.md#section-ginconfig): Config for GIN.
 *   [`dgf.jax.layers.GatAttentionConfig`](api/dgf-jax-layers.md#section-gatattentionconfig): Graph Attention Network (GAT) attention.
 *   [`dgf.jax.layers.Gatv2AttentionConfig`](api/dgf-jax-layers.md#section-gatv2attentionconfig): GATv2 attention.
 *   [`dgf.jax.layers.GenericBlock`](api/dgf-jax-layers.md#section-genericblock): A generic configurable neural network block.
 *   [`dgf.jax.layers.GenericBlockConfig`](api/dgf-jax-layers.md#section-genericblockconfig): Configuration for a generic block parsed from a string.
-*   [`dgf.jax.layers.GnnPlus`](api/dgf-jax-layers.md#section-gnnplus): Generic module for GnnPlus.
 *   [`dgf.jax.layers.GraphAttentionConfig`](api/dgf-jax-layers.md#section-graphattentionconfig): Base config of an attention score.
 *   [`dgf.jax.layers.HeterogeneousGraphAttentionNetwork`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetwork): A single layer of heterogeneous Graph Neural Network message passing.
 *   [`dgf.jax.layers.HeterogeneousGraphAttentionNetworkConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetworkconfig): Deprecated.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolution`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolution): A single layer of heterogeneous Graph Neural Network message passing.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolutionConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolutionconfig): Configuration for HeterogeneousGraphConvolution.
-*   [`dgf.jax.layers.MLP`](api/dgf-jax-layers.md#section-mlp): A generic MLP followed by a linear layer.
-*   [`dgf.jax.layers.MPNN`](api/dgf-jax-layers.md#section-mpnn): Homogeneous Message-Passing Neural Network.
-*   [`dgf.jax.layers.MPNNConfig`](api/dgf-jax-layers.md#section-mpnnconfig): Config for MPNN.
 *   [`dgf.jax.layers.MessageAggregation`](api/dgf-jax-layers.md#section-messageaggregation): How the messages received by a node are aggregated, within a relation.
-*   [`dgf.jax.layers.Projector`](api/dgf-jax-layers.md#section-projector): Homogeneous Graph Feature Projector.
-*   [`dgf.jax.layers.ProjectorConfig`](api/dgf-jax-layers.md#section-projectorconfig): Config for Projector.
 *   [`dgf.jax.layers.RelationAggregation`](api/dgf-jax-layers.md#section-relationaggregation): How the aggregated messages of the different relations are combined.
-*   [`dgf.jax.layers.ResidualMLPV2`](api/dgf-jax-layers.md#section-residualmlpv2): A [dense + norm + activation + drop-out + residual] * num_layers MLP layer.
-*   [`dgf.jax.layers.ResidualMLPV2Config`](api/dgf-jax-layers.md#section-residualmlpv2config): A [dense + norm + activation + drop-out + residual] * num_layers MLP layer.
 *   [`dgf.jax.layers.Sequential`](api/dgf-jax-layers.md#section-sequential): Applies a sequence of layers in order.
 *   [`dgf.jax.layers.SequentialConfig`](api/dgf-jax-layers.md#section-sequentialconfig): Configuration for a sequence of layers applied in order.
 *   [`dgf.jax.layers.identity`](api/dgf-jax-layers.md#section-identity): Preconfigured GenericBlockConfig that acts as an identity block.

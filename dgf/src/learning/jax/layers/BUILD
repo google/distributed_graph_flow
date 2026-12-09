@@ -21,27 +21,11 @@ py_library(
         ":graphmae",
         ":hetero_gnn",
         ":hetero_graph_attention_network",
-        ":homo_gnn_sparse_deferred",
-        ":mlp",
         ":preprocess",
         ":regression",
-        ":residual_mlp",
         ":standard",
         ":timeseries_cnn",
         ":timeseries_transformer",
-    ],
-)
-
-py_library(
-    name = "mlp",
-    srcs = ["mlp.py"],
-    deps = [
-        # absl/logging dep,
-        # chex dep,
-        "//dgf/src/learning/jax:common",
-        # flax:core dep,
-        # jax dep,
-        # jaxtyping dep,
     ],
 )
 
@@ -89,18 +73,6 @@ py_library(
         "//dgf/src/util:log",
         # flax:core dep,
         # jax dep,
-    ],
-)
-
-py_library(
-    name = "residual_mlp",
-    srcs = ["residual_mlp.py"],
-    deps = [
-        ":registry",
-        # dataclasses_json dep,
-        "//dgf/src/learning/jax:common",
-        # flax:core dep,
-        # jaxtyping dep,
     ],
 )
 
@@ -230,22 +202,6 @@ py_library(
 )
 
 py_library(
-    name = "homo_gnn_sparse_deferred",
-    srcs = ["homo_gnn_sparse_deferred.py"],
-    deps = [
-        ":mlp",
-        # sparse_deferred",
-        # sparse_deferred/jax",
-        # sparse_deferred/nn:edges",
-        # sparse_deferred/structs:graph_struct",
-        "//dgf/src/data:schema",
-        "//dgf/src/learning/jax:common",
-        # flax:core dep,
-        # jax dep,
-    ],
-)
-
-py_library(
     name = "regression",
     srcs = ["regression.py"],
     deps = [
@@ -292,28 +248,6 @@ py_test(
         # flax:core dep,
         # jax dep,
         # numpy dep,
-    ],
-)
-
-py_test(
-    name = "mlp_test",
-    srcs = ["mlp_test.py"],
-    deps = [
-        ":mlp",
-        # absl/testing:absltest dep,
-        # absl/testing:parameterized dep,
-        # flax:core dep,
-        # jax dep,
-    ],
-)
-
-py_test(
-    name = "residual_mlp_test",
-    srcs = ["residual_mlp_test.py"],
-    deps = [
-        ":residual_mlp",
-        # absl/testing:absltest dep,
-        # jax dep,
     ],
 )
 
@@ -468,21 +402,6 @@ py_test(
         # absl/testing:absltest dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
-        # jax dep,
-    ],
-)
-
-py_test(
-    name = "homo_gnn_sparse_deferred_test",
-    srcs = ["homo_gnn_sparse_deferred_test.py"],
-    deps = [
-        ":homo_gnn_sparse_deferred",
-        # sparse_deferred/jax",
-        # sparse_deferred/structs:graph_struct",
-        # absl/testing:absltest dep,
-        # absl/testing:parameterized dep,
-        "//dgf/src/learning/jax:test_utils",
-        # flax:core dep,
         # jax dep,
     ],
 )

@@ -21,18 +21,12 @@ import enum
 from typing import Any, Protocol
 
 from absl import logging
-from dgf.src.learning import config
 from dgf.src.util import log
 from flax.core import pretty_repr
 import flax.linen as nn
 import jax
 import jax.nn as jax_nn
 import jax.numpy as jnp
-
-# Linear, Einsum, (matrices) etc.
-# This will work well with CPU, TPU and modern GPUs. Older GPUs (e.g., v100)
-# don't support bf16.
-DEFAULT_MATRIX_PRECISION: jnp.dtype = jnp.bfloat16  # pyrefly: ignore[bad-assignment]
 
 # Full precision due to mean/var stats.
 DEFAULT_POINTWISE_NORM_PRECISION: jnp.dtype = jnp.float32  # pyrefly: ignore[bad-assignment]
@@ -42,10 +36,6 @@ DEFAULT_SOFTMAX_PRECISION: jnp.dtype = jnp.float32  # pyrefly: ignore[bad-assign
 
 # Final loss reduction should be accumulated in full precision
 DEFAULT_LOSS_PRECISION: jnp.dtype = jnp.float32  # pyrefly: ignore[bad-assignment]
-
-# TODO(bmayer): Might be a good default value that could work for large or small
-# datasets?
-DEFAULT_DROPOUT_RATE: float = 0.3
 
 
 @dataclasses.dataclass
@@ -80,73 +70,9 @@ class GenericLayer(Protocol):
     ...
 
 
-# By default we assume a single node set named `nodes` with node features named
-# # `initial_state`. Similarly we assume a single edge set named `edges` with
-# an optional `initial_state`.
-DEFAULT_NODESET_NAME = "nodes"
-DEFAULT_NODE_FEATURE_NAME = "initial_state"
-DEFAULT_EDGESET_NAME = "edges"
-DEFAULT_EDGE_FEATURE_NAME = "initial_state"
-
-DEFAULT_HIDDEN_STATE_NAME = "hidden_state"
-
-
 def jnp_name_from_dtype(dtype: jnp.dtype) -> str:
   """Return a string name for a jnp.dtype object."""
   return dtype.__name__  # pyrefly: ignore[missing-attribute]
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class PrecisionConfig:
-  """Precision and regularization settings for JAX GNN layers.
-
-  Separated from JaxBaseConfig to cleanly isolate precision/regularization
-  concerns from dataset-specific fields (nodeset_name, edgeset_name, etc.)
-  which should be derived from the graph schema at make() time.
-  """
-
-  matrix_precision: str = jnp_name_from_dtype(DEFAULT_MATRIX_PRECISION)
-  pointwise_norm_precision: str = jnp_name_from_dtype(
-      DEFAULT_POINTWISE_NORM_PRECISION
-  )
-  softmax_precision: str = jnp_name_from_dtype(DEFAULT_SOFTMAX_PRECISION)
-  dropout_rate: float = DEFAULT_DROPOUT_RATE
-
-  def __post_init__(self):
-    _ = jnp_dtype_from_string(self.matrix_precision)
-    _ = jnp_dtype_from_string(self.pointwise_norm_precision)
-    _ = jnp_dtype_from_string(self.softmax_precision)
-    if not 0.0 <= self.dropout_rate <= 1.0:
-      raise ValueError(
-          f"dropout_rate must be in [0, 1.0], got {self.dropout_rate}"
-      )
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class JaxBaseConfig(config.Config):
-  """Base class for a GNN implemented in JAX."""
-
-  matrix_precision: str = jnp_name_from_dtype(DEFAULT_MATRIX_PRECISION)
-  pointwise_norm_precision: str = jnp_name_from_dtype(
-      DEFAULT_POINTWISE_NORM_PRECISION
-  )
-  softmax_precision: str = jnp_name_from_dtype(DEFAULT_SOFTMAX_PRECISION)
-  dropout_rate: float = DEFAULT_DROPOUT_RATE
-  nodeset_name: str = DEFAULT_NODESET_NAME
-  edgeset_name: str = DEFAULT_EDGESET_NAME
-  input_node_feature: str = DEFAULT_NODE_FEATURE_NAME
-  output_node_feature: str = DEFAULT_HIDDEN_STATE_NAME
-
-  def __post_init__(self):
-    # Validate that matrix_precision is a valid jnp.dtype.
-    # Will throw an exception if we can't convert to dtype.
-    _ = jnp_dtype_from_string(self.matrix_precision)
-    _ = jnp_dtype_from_string(self.pointwise_norm_precision)
-    _ = jnp_dtype_from_string(self.softmax_precision)
-    if not 0.0 <= self.dropout_rate <= 1.0:
-      raise ValueError(
-          f"dropout_rate must be in [0, 1.0], got {self.dropout_rate}"
-      )
 
 
 def get_activation(name: str) -> Callable[..., Any]:

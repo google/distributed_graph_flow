@@ -24,19 +24,8 @@ py_library(
     srcs = ["common.py"],
     deps = [
         # absl/logging dep,
-        "//dgf/src/learning:config",
         "//dgf/src/util:log",
         # flax:core dep,
-        # jax dep,
-    ],
-)
-
-py_library(
-    name = "test_utils",
-    srcs = ["test_utils.py"],
-    deps = [
-        # sparse_deferred/structs:graph_struct",
-        "//dgf/src/learning/jax/layers:homo_gnn_sparse_deferred",
         # jax dep,
     ],
 )
