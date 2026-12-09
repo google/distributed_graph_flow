@@ -25,6 +25,32 @@ class TestAPITest(parameterized.TestCase):
   def test_empty(self):
     pass
 
+  def test_jax_api_exports(self):
+    self.assertTrue(callable(dgf.jax.train))
+    self.assertTrue(callable(dgf.jax.build_train_step))
+    self.assertTrue(callable(dgf.jax.build_valid_step))
+    for symbol in (
+        dgf.jax.layers.ClassificationHead,
+        dgf.jax.layers.ClassificationHeadConfig,
+        dgf.jax.layers.RegressionHead,
+        dgf.jax.layers.RegressionHeadConfig,
+        dgf.jax.layers.TimeseriesCNNEncoder,
+        dgf.jax.layers.TimeseriesCNNEncoderConfig,
+        dgf.jax.layers.TimeseriesTransformerEncoder,
+        dgf.jax.layers.TimeseriesTransformerEncoderConfig,
+        dgf.jax.layers.GraphMAE,
+        dgf.jax.layers.GraphMAEConfig,
+        dgf.jax.layers.GraphDAE,
+        dgf.jax.layers.GraphDAEConfig,
+        dgf.jax.layers.DropEdges,
+        dgf.jax.layers.DropEdgesConfig,
+        dgf.jax.layers.MaskNodeFeatures,
+        dgf.jax.layers.MaskNodeFeaturesConfig,
+        dgf.jax.layers.DropNodeFeatureValues,
+        dgf.jax.layers.DropNodeFeatureValuesConfig,
+    ):
+      self.assertIsNotNone(symbol)
+
   def test_util_split(self):
     train_idxs, valid_idxs = dgf.util.split_train_valid(
         10, validation_ratio=0.2, random_seed=42

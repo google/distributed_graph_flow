@@ -16,24 +16,8 @@
 
 # pylint: disable=unused-import,g-importing-member,g-import-not-at-top,g-bad-import-order,reimported,disable=attribute-error
 
-# from dgf.src.learning.jax.common import get_activation
-# from dgf.src.learning.jax.common import jnp_dtype_from_string
-# from dgf.src.learning.jax.common import jnp_name_from_dtype
-# from dgf.src.learning.jax.common import JaxBaseConfig
-
-# TODO(bmayer,gbm): Modify API documentation generation to support constants.
-# from dgf.src.learning.jax.common import DEFAULT_DROPOUT_RATE
-# from dgf.src.learning.jax.common import DEFAULT_MATRIX_PRECISION
-# from dgf.src.learning.jax.common import DEFAULT_POINTWISE_NORM_PRECISION
-# from dgf.src.learning.jax.common import DEFAULT_SOFTMAX_PRECISION
-
-# from dgf.src.learning.jax.common import DEFAULT_NODESET_NAME
-# from dgf.src.learning.jax.common import DEFAULT_NODE_FEATURE_NAME
-# from dgf.src.learning.jax.common import DEFAULT_EDGESET_NAME
-# from dgf.src.learning.jax.common import DEFAULT_EDGE_FEATURE_NAME
-# from dgf.src.learning.jax.common import DEFAULT_HIDDEN_STATE_NAME
-
-
+from dgf.src.learning.jax.flax_train import build_train_step
+from dgf.src.learning.jax.flax_train import build_valid_step
 from dgf.src.learning.jax.flax_train import train
 
 # Sub-namespaces

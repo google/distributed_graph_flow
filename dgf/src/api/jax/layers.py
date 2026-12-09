@@ -28,6 +28,9 @@ from dgf.src.learning.jax.layers.preprocess import EmbedGraph
 from dgf.src.learning.jax.layers.classification import ClassificationHead
 from dgf.src.learning.jax.layers.classification import ClassificationHeadConfig
 
+from dgf.src.learning.jax.layers.regression import RegressionHead
+from dgf.src.learning.jax.layers.regression import RegressionHeadConfig
+
 from dgf.src.learning.jax.layers.hetero_gnn import HeterogeneousGraphConvolution
 from dgf.src.learning.jax.layers.hetero_gnn import HeterogeneousGraphConvolutionConfig
 from dgf.src.learning.jax.layers.hetero_gnn import MessageAggregation
@@ -39,7 +42,7 @@ from dgf.src.learning.jax.layers.graph_attention import DotProductAttentionConfi
 from dgf.src.learning.jax.layers.graph_attention import GatAttentionConfig
 from dgf.src.learning.jax.layers.graph_attention import Gatv2AttentionConfig
 
-# Deprecated. Use `HeterogeneousGraphConvolutionConfig.dot_product_attention()`.
+# Deprecated. Use HeterogeneousGraphConvolutionConfig.dot_product_attention().
 from dgf.src.learning.jax.layers.hetero_graph_attention_network import HeterogeneousGraphAttentionNetwork
 from dgf.src.learning.jax.layers.hetero_graph_attention_network import HeterogeneousGraphAttentionNetworkConfig
 
@@ -53,3 +56,22 @@ from dgf.src.learning.jax.layers.standard import residual_ingest_feature
 from dgf.src.learning.jax.layers.standard import residual_projection
 from dgf.src.learning.jax.layers.standard import sequential_mlp
 from dgf.src.learning.jax.layers.standard import identity
+
+from dgf.src.learning.jax.layers.timeseries_cnn import TimeseriesCNNEncoder
+from dgf.src.learning.jax.layers.timeseries_cnn import TimeseriesCNNEncoderConfig
+
+from dgf.src.learning.jax.layers.timeseries_transformer import TimeseriesTransformerEncoder
+from dgf.src.learning.jax.layers.timeseries_transformer import TimeseriesTransformerEncoderConfig
+
+from dgf.src.learning.jax.layers.graph_masking import DropEdges
+from dgf.src.learning.jax.layers.graph_masking import DropEdgesConfig
+from dgf.src.learning.jax.layers.graph_masking import MaskNodeFeatures
+from dgf.src.learning.jax.layers.graph_masking import MaskNodeFeaturesConfig
+from dgf.src.learning.jax.layers.graph_masking import DropNodeFeatureValues
+from dgf.src.learning.jax.layers.graph_masking import DropNodeFeatureValuesConfig
+
+from dgf.src.learning.jax.layers.graphmae import GraphMAE
+from dgf.src.learning.jax.layers.graphmae import GraphMAEConfig
+
+from dgf.src.learning.jax.layers.graphdae import GraphDAE
+from dgf.src.learning.jax.layers.graphdae import GraphDAEConfig

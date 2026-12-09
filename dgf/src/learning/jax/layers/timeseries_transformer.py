@@ -195,6 +195,15 @@ class TimeseriesTransformerEncoderConfig(common.ArchitectureProvider):
   Position is encoded only by RoPE, applied to the queries and keys. There is
   no learned or additive positional embedding.
 
+  Usage example:
+
+  ```python
+  encoder = dgf.jax.layers.TimeseriesTransformerEncoderConfig(
+      out_dim=64, max_timeseries_len=32
+  ).make(feature_schema=feature_schema, mask_schema=mask_schema)
+  embeddings = encoder(sequence, mask=mask, training=True)
+  ```
+
   Attributes:
     out_dim: Output dimension of the final dense projection.
     max_timeseries_len: Maximum sequence length `T` of the timeseries window

@@ -818,6 +818,93 @@ class FlaxTrainTest(parameterized.TestCase):
     self.assertEqual(result.stop_reason, flax_train.StopReason.EARLY_STOPPING)
     self.assertEqual(result.num_train_step, 3)
 
+  def test_build_train_step_and_valid_step_with_batch_norm_and_streams(self):
+    class _NormDropoutModel(nn.Module):
+      batch_norm: bool = False
+      dropout_rate: float = 0.0
+      use_masking_rng: bool = False
+
+      @nn.compact
+      def __call__(self, batch, training: bool = False):
+        x, _ = batch
+        out = nn.Dense(1)(x)
+        if self.batch_norm:
+          out = nn.BatchNorm(use_running_average=not training)(out)
+        if self.dropout_rate > 0.0:
+          out = nn.Dropout(self.dropout_rate, deterministic=not training)(out)
+        out = out[:, 0]
+        if self.use_masking_rng:
+          out = out + 0.1 * jax.random.normal(
+              self.make_rng("masking"), out.shape
+          )
+        return out
+
+    def compute_loss(predictions, batch):
+      _, labels = batch
+      loss = jnp.mean(jnp.square(predictions - labels))
+      return loss, {"mean_pred": jnp.mean(predictions)}
+
+    rng = np.random.RandomState(0)
+    features = jnp.asarray(rng.randn(16, 3).astype(np.float32))
+    labels = 2.0 * features[:, 0] - features[:, 1] + 1.0
+    batch = (features, labels)
+
+    # BatchNorm updates batch_stats and minimizes loss.
+    model = _NormDropoutModel(batch_norm=True)
+    opt = optax.sgd(0.05)
+    variables = model.init(jax.random.PRNGKey(0), batch, training=True)
+    opt_state = opt.init({"params": variables["params"]})
+    train_step = flax_train.build_train_step(model, opt, compute_loss)
+    valid_step = flax_train.build_valid_step(model, compute_loss)
+    first_loss = None
+    for step in range(15):
+      variables, opt_state, metrics = train_step(
+          variables, opt_state, batch, jax.random.PRNGKey(step)
+      )
+      if first_loss is None:
+        first_loss = float(metrics["loss"])
+    self.assertLess(float(metrics["loss"]), first_loss)
+    self.assertIn("batch_stats", variables)
+    valid_metrics = valid_step(variables, opt_state, batch)
+    expected_preds = model.apply(variables, batch, training=False)
+    expected_loss, _ = compute_loss(expected_preds, batch)
+    np.testing.assert_allclose(valid_metrics["loss"], expected_loss, rtol=1e-6)
+
+    # Multiple RNG streams split cleanly in train_step and fixed rngs work in
+    # valid_step.
+    multi_model = _NormDropoutModel(dropout_rate=0.5, use_masking_rng=True)
+    multi_vars = multi_model.init(
+        {
+            "params": jax.random.PRNGKey(0),
+            "dropout": jax.random.PRNGKey(1),
+            "masking": jax.random.PRNGKey(2),
+        },
+        batch,
+        training=True,
+    )
+    multi_opt_state = opt.init({"params": multi_vars["params"]})
+    multi_train_step = flax_train.build_train_step(
+        multi_model,
+        opt,
+        compute_loss,
+        rng_streams=("dropout", "masking"),
+    )
+    _, _, m0 = multi_train_step(
+        multi_vars, multi_opt_state, batch, jax.random.PRNGKey(7)
+    )
+    _, _, m1 = multi_train_step(
+        multi_vars, multi_opt_state, batch, jax.random.PRNGKey(8)
+    )
+    self.assertNotAlmostEqual(float(m0["loss"]), float(m1["loss"]))
+
+    fixed_rngs = {"masking": jax.random.PRNGKey(42)}
+    multi_valid_step = flax_train.build_valid_step(
+        multi_model, compute_loss, rngs=fixed_rngs
+    )
+    v0 = multi_valid_step(multi_vars, multi_opt_state, batch)
+    v1 = multi_valid_step(multi_vars, multi_opt_state, batch)
+    np.testing.assert_allclose(v0["loss"], v1["loss"], rtol=1e-6)
+
 
 if __name__ == "__main__":
   absltest.main()

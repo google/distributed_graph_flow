@@ -17,6 +17,18 @@ hide:
 ## dgf.jax.layers.DotProductAttentionConfig  # {: #section-dotproductattentionconfig}
 ::: dgf.jax.layers.DotProductAttentionConfig
 
+## dgf.jax.layers.DropEdges  # {: #section-dropedges}
+::: dgf.jax.layers.DropEdges
+
+## dgf.jax.layers.DropEdgesConfig  # {: #section-dropedgesconfig}
+::: dgf.jax.layers.DropEdgesConfig
+
+## dgf.jax.layers.DropNodeFeatureValues  # {: #section-dropnodefeaturevalues}
+::: dgf.jax.layers.DropNodeFeatureValues
+
+## dgf.jax.layers.DropNodeFeatureValuesConfig  # {: #section-dropnodefeaturevaluesconfig}
+::: dgf.jax.layers.DropNodeFeatureValuesConfig
+
 ## dgf.jax.layers.EmbedFeatureGroups  # {: #section-embedfeaturegroups}
 ::: dgf.jax.layers.EmbedFeatureGroups
 
@@ -50,6 +62,18 @@ hide:
 ## dgf.jax.layers.GraphAttentionConfig  # {: #section-graphattentionconfig}
 ::: dgf.jax.layers.GraphAttentionConfig
 
+## dgf.jax.layers.GraphDAE  # {: #section-graphdae}
+::: dgf.jax.layers.GraphDAE
+
+## dgf.jax.layers.GraphDAEConfig  # {: #section-graphdaeconfig}
+::: dgf.jax.layers.GraphDAEConfig
+
+## dgf.jax.layers.GraphMAE  # {: #section-graphmae}
+::: dgf.jax.layers.GraphMAE
+
+## dgf.jax.layers.GraphMAEConfig  # {: #section-graphmaeconfig}
+::: dgf.jax.layers.GraphMAEConfig
+
 ## dgf.jax.layers.HeterogeneousGraphAttentionNetwork  # {: #section-heterogeneousgraphattentionnetwork}
 ::: dgf.jax.layers.HeterogeneousGraphAttentionNetwork
 
@@ -62,8 +86,20 @@ hide:
 ## dgf.jax.layers.HeterogeneousGraphConvolutionConfig  # {: #section-heterogeneousgraphconvolutionconfig}
 ::: dgf.jax.layers.HeterogeneousGraphConvolutionConfig
 
+## dgf.jax.layers.MaskNodeFeatures  # {: #section-masknodefeatures}
+::: dgf.jax.layers.MaskNodeFeatures
+
+## dgf.jax.layers.MaskNodeFeaturesConfig  # {: #section-masknodefeaturesconfig}
+::: dgf.jax.layers.MaskNodeFeaturesConfig
+
 ## dgf.jax.layers.MessageAggregation  # {: #section-messageaggregation}
 ::: dgf.jax.layers.MessageAggregation
+
+## dgf.jax.layers.RegressionHead  # {: #section-regressionhead}
+::: dgf.jax.layers.RegressionHead
+
+## dgf.jax.layers.RegressionHeadConfig  # {: #section-regressionheadconfig}
+::: dgf.jax.layers.RegressionHeadConfig
 
 ## dgf.jax.layers.RelationAggregation  # {: #section-relationaggregation}
 ::: dgf.jax.layers.RelationAggregation
@@ -73,6 +109,18 @@ hide:
 
 ## dgf.jax.layers.SequentialConfig  # {: #section-sequentialconfig}
 ::: dgf.jax.layers.SequentialConfig
+
+## dgf.jax.layers.TimeseriesCNNEncoder  # {: #section-timeseriescnnencoder}
+::: dgf.jax.layers.TimeseriesCNNEncoder
+
+## dgf.jax.layers.TimeseriesCNNEncoderConfig  # {: #section-timeseriescnnencoderconfig}
+::: dgf.jax.layers.TimeseriesCNNEncoderConfig
+
+## dgf.jax.layers.TimeseriesTransformerEncoder  # {: #section-timeseriestransformerencoder}
+::: dgf.jax.layers.TimeseriesTransformerEncoder
+
+## dgf.jax.layers.TimeseriesTransformerEncoderConfig  # {: #section-timeseriestransformerencoderconfig}
+::: dgf.jax.layers.TimeseriesTransformerEncoderConfig
 
 ## dgf.jax.layers.identity  # {: #section-identity}
 ::: dgf.jax.layers.identity
@@ -91,4 +139,3 @@ hide:
 
 ## dgf.jax.layers.sequential_mlp  # {: #section-sequential-mlp}
 ::: dgf.jax.layers.sequential_mlp
-

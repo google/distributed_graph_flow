@@ -36,6 +36,15 @@ class TimeseriesCNNEncoderConfig(common.ArchitectureProvider):
   NAD blocks (norm, activation, dropout), explicit per-layer masking, masked
   mean pooling, and a dense projection layer.
 
+  Usage example:
+
+  ```python
+  encoder = dgf.jax.layers.TimeseriesCNNEncoderConfig(out_dim=64).make(
+      feature_schema=feature_schema, mask_schema=mask_schema
+  )
+  embeddings = encoder(sequence, mask=mask, training=True)
+  ```
+
   Attributes:
     out_dim: Output dimension of the final dense projection.
     conv_channels: Number of channels for 1D convolution layers.

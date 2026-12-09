@@ -33,23 +33,24 @@ follows:
   ```
 """
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, TypeVar
+from collections.abc import Callable, Iterator
+from typing import TypeVar
 
 from dgf.src.learning.jax import flax_train
 from dgf.src.learning.ten_lines import common
 from dgf.src.util import log
 from dgf.src.util import util
-import flax.linen as nn
 import jax
 import optax
 import tqdm
 
 _Batch = TypeVar("_Batch")
 
-# Computes the loss to minimize and a dictionary of scalar metrics, from the
-# output of the model on a batch and from the batch itself.
-ComputeLossFn = Callable[[Any, Any], tuple[jax.Array, dict[str, Any]]]
+# Re-exported from flax_train for backwards compatibility with ten-lines
+# callers.
+ComputeLossFn = flax_train.ComputeLossFn
+build_train_step = flax_train.build_train_step
+build_valid_step = flax_train.build_valid_step
 
 
 def clamp_warmup_steps(
@@ -149,112 +150,6 @@ def build_optimizer(
   if hparams.gradient_clip_norm is None:
     return adamw
   return optax.chain(optax.clip_by_global_norm(hparams.gradient_clip_norm), adamw)
-
-
-def build_train_step(
-    model: nn.Module,
-    opt: optax.GradientTransformation,
-    compute_loss: ComputeLossFn,
-    *,
-    rng_streams: Sequence[str] = ("dropout",),
-) -> flax_train.TrainStep:
-  """Returns a jitted training step for `flax_train.train`.
-
-  The training step runs the model in training mode with the random streams in
-  `rng_streams`, and updates the trainable parameters (i.e., the "params"
-  variable collection) with `opt` to minimize the loss computed by
-  `compute_loss`. The batch statistics (i.e., the "batch_stats" variable
-  collection, e.g., the BatchNorm running averages) are not trained by the
-  optimizer, but updated by the forward pass.
-
-  Args:
-    model: The model to train, called as `model.apply(variables, batch,
-      training=True)`.
-    opt: The optimizer. Its state only covers the "params" variable collection.
-    compute_loss: Computes the loss to minimize and the metrics of a batch, from
-      the output of the model on the batch.
-    rng_streams: Names of the Flax RNG streams passed to `model.apply`. When a
-      single stream is given, `rng_key` is passed directly to that stream; when
-      multiple streams are given, `rng_key` is split across them.
-
-  Returns:
-    The training step. The returned metrics contain the "loss", and the metrics
-    returned by `compute_loss`.
-  """
-  rng_streams = tuple(rng_streams)
-
-  def loss_fn(core_params, batch_stats, batch, rng_key):
-    if not rng_streams:
-      rngs = {}
-    elif len(rng_streams) == 1:
-      rngs = {rng_streams[0]: rng_key}
-    else:
-      keys = jax.random.split(rng_key, len(rng_streams))
-      rngs = dict(zip(rng_streams, keys))
-    if batch_stats:
-      output, mutated_variables = model.apply(
-          {**core_params, "batch_stats": batch_stats},
-          batch,
-          training=True,
-          rngs=rngs,
-          mutable=["batch_stats"],
-      )
-      batch_stats = mutated_variables["batch_stats"]
-    else:
-      output = model.apply(core_params, batch, training=True, rngs=rngs)
-    loss, metrics = compute_loss(output, batch)
-    return loss, (metrics, batch_stats)
-
-  def train_step(params, opt_state, batch, rng_key):
-    core_params = {"params": params["params"]} if "params" in params else {}
-    batch_stats = params.get("batch_stats", {})
-    (loss, (metrics, batch_stats)), grads = jax.value_and_grad(
-        loss_fn, has_aux=True
-    )(core_params, batch_stats, batch, rng_key)
-    updates, opt_state = opt.update(grads, opt_state, core_params)
-    new_params = optax.apply_updates(core_params, updates)
-    if "batch_stats" in params:
-      new_params = {**new_params, "batch_stats": batch_stats}  # pyrefly: ignore[invalid-argument]
-    return new_params, opt_state, {"loss": loss, **metrics}
-
-  return jax.jit(train_step)
-
-
-def build_valid_step(
-    model: nn.Module,
-    compute_loss: ComputeLossFn,
-    *,
-    rngs: Mapping[str, jax.Array] | None = None,
-) -> flax_train.ValidStep:
-  """Returns a jitted validation step for `flax_train.train`.
-
-  The validation step runs the model in inference mode, e.g., without dropout
-  and with the BatchNorm running averages.
-
-  Args:
-    model: The model to evaluate, called as `model.apply(variables, batch,
-      training=False)`.
-    compute_loss: Computes the loss and the metrics of a batch, from the output
-      of the model on the batch.
-    rngs: Optional fixed RNG streams passed to `model.apply` during evaluation
-      (e.g., `{"masking": jax.random.PRNGKey(0)}` for deterministic evaluation
-      masking in GraphMAE).
-
-  Returns:
-    The validation step. The returned metrics contain the "loss", and the
-    metrics returned by `compute_loss`.
-  """
-
-  def valid_step(params, opt_state, batch):
-    del opt_state  # Unused.
-    if rngs is None:
-      output = model.apply(params, batch, training=False)
-    else:
-      output = model.apply(params, batch, training=False, rngs=dict(rngs))
-    loss, metrics = compute_loss(output, batch)
-    return {"loss": loss, **metrics}
-
-  return jax.jit(valid_step)
 
 
 def _num_valid_batches(

@@ -479,7 +479,7 @@ class GraphMAEConfig(common.ArchitectureProvider):
     )
     layer = config.make(embedded_schema)
     output = layer(embedded_graph, seed_idxs, training=True)
-    losses = compute_losses(output, config)
+    losses = config.compute_losses(output)
     ```
 
   Attributes:

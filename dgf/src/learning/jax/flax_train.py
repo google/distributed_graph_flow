@@ -27,7 +27,7 @@ handling common tasks such as:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import math
@@ -52,6 +52,10 @@ _NAN_METRIC_ERROR_MSG = (
     "This is often caused by NaNs in the dataset's features or labels, "
     "or by an unstable model architecture / learning rate."
 )
+
+# Computes the loss to minimize and a dictionary of scalar metrics from the
+# output of the model on a batch and from the batch itself.
+ComputeLossFn = Callable[[Any, Any], tuple[jax.Array, dict[str, Any]]]
 
 
 # TODO(gbm): Should the input of the train-step be a dataclass instead of
@@ -117,6 +121,134 @@ class DummyDataFn(Protocol):
       A PyTree structure of jt.Arrays.
     """
     ...
+
+
+def build_train_step(
+    model: nn.Module,
+    opt: optax.GradientTransformation,
+    compute_loss: ComputeLossFn,
+    *,
+    rng_streams: Sequence[str] = ("dropout",),
+) -> TrainStep:
+  """Returns a jitted training step for dgf.jax.train.
+
+  Runs the model in training mode with the random streams in rng_streams, and
+  updates the trainable parameters (the "params" variable collection) with opt
+  to minimize the loss computed by compute_loss. The batch statistics (the
+  "batch_stats" variable collection, e.g., BatchNorm running averages) are not
+  trained by the optimizer, but updated by the forward pass.
+
+  Usage example:
+
+  ```python
+  train_step = dgf.jax.build_train_step(model, opt, compute_loss)
+  result = dgf.jax.train(
+      model=model, opt=opt, train_step=train_step, dataset_iterator=train_iter
+  )
+  ```
+
+  Args:
+    model: Model to train, called as model.apply(variables, batch,
+      training=True).
+    opt: Optimizer whose state covers only the "params" variable collection.
+    compute_loss: Computes the loss to minimize and the metrics of a batch from
+      the output of the model on the batch.
+    rng_streams: Names of the Flax RNG streams passed to model.apply. When a
+      single stream is given, rng_key is passed directly to that stream; when
+      multiple streams are given, rng_key is split across them.
+
+  Returns:
+    The training step. Returned metrics contain "loss" and the metrics returned
+    by compute_loss.
+  """
+  rng_streams = tuple(rng_streams)
+
+  def loss_fn(core_params, batch_stats, batch, rng_key):
+    if not rng_streams:
+      rngs = {}
+    elif len(rng_streams) == 1:
+      rngs = {rng_streams[0]: rng_key}
+    else:
+      keys = jax.random.split(rng_key, len(rng_streams))
+      rngs = dict(zip(rng_streams, keys))
+    if batch_stats:
+      output, mutated_variables = model.apply(
+          {**core_params, "batch_stats": batch_stats},
+          batch,
+          training=True,
+          rngs=rngs,
+          mutable=["batch_stats"],
+      )
+      batch_stats = mutated_variables["batch_stats"]
+    else:
+      output = model.apply(core_params, batch, training=True, rngs=rngs)
+    loss, metrics = compute_loss(output, batch)
+    return loss, (metrics, batch_stats)
+
+  def train_step(params, opt_state, batch, rng_key):
+    core_params = {"params": params["params"]} if "params" in params else {}
+    batch_stats = params.get("batch_stats", {})
+    (loss, (metrics, batch_stats)), grads = jax.value_and_grad(
+        loss_fn, has_aux=True
+    )(core_params, batch_stats, batch, rng_key)
+    updates, opt_state = opt.update(grads, opt_state, core_params)
+    new_params = optax.apply_updates(core_params, updates)
+    if "batch_stats" in params:
+      new_params = {**new_params, "batch_stats": batch_stats}  # pyrefly: ignore[invalid-argument]
+    return new_params, opt_state, {"loss": loss, **metrics}
+
+  return jax.jit(train_step)
+
+
+def build_valid_step(
+    model: nn.Module,
+    compute_loss: ComputeLossFn,
+    *,
+    rngs: Mapping[str, jax.Array] | None = None,
+) -> ValidStep:
+  """Returns a jitted validation step for dgf.jax.train.
+
+  Runs the model in inference mode, without dropout and using BatchNorm running
+  averages.
+
+  Usage example:
+
+  ```python
+  valid_step = dgf.jax.build_valid_step(model, compute_loss)
+  result = dgf.jax.train(
+      model=model,
+      opt=opt,
+      train_step=train_step,
+      valid_step=valid_step,
+      dataset_iterator=train_iter,
+      valid_dataset_iterator_fn=make_valid_iter,
+  )
+  ```
+
+  Args:
+    model: Model to evaluate, called as model.apply(variables, batch,
+      training=False).
+    compute_loss: Computes the loss and metrics of a batch from the output of
+      the model on the batch.
+    rngs: Optional fixed RNG streams passed to model.apply during evaluation
+      (e.g., {"masking": jax.random.PRNGKey(0)} for deterministic evaluation
+      masking in GraphMAE).
+
+  Returns:
+    The validation step. Returned metrics contain "loss" and the metrics
+    returned by compute_loss.
+  """
+
+  def valid_step(params, opt_state, batch):
+    del opt_state  # Unused.
+    if rngs is None:
+      output = model.apply(params, batch, training=False)
+    else:
+      output = model.apply(params, batch, training=False, rngs=dict(rngs))
+    loss, metrics = compute_loss(output, batch)
+    return {"loss": loss, **metrics}
+
+  return jax.jit(valid_step)
 
 
 class MetricAccumulator:

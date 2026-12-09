@@ -232,7 +232,6 @@ py_library(
         "//dgf/src/learning/jax:flax_train",
         "//dgf/src/util:log",
         "//dgf/src/util:util_py",
-        # flax:core dep,
         # jax dep,
         # optax dep,
         # tqdm dep,

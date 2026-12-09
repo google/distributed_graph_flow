@@ -202,6 +202,8 @@ Functions to read and write graphs, schemas, and related data.
 
 Machine Learning and Graph Neural Networks using JAX.
 
+*   [`dgf.jax.build_train_step`](api/dgf-jax.md#section-build-train-step): Returns a jitted training step for dgf.jax.train.
+*   [`dgf.jax.build_valid_step`](api/dgf-jax.md#section-build-valid-step): Returns a jitted validation step for dgf.jax.train.
 *   [`dgf.jax.train`](api/dgf-jax.md#section-train): Trains a Flax module with a flexible and feature-rich training loop.
 
 
@@ -213,31 +215,47 @@ Flax modules implementing low level GNN operations.
 *   [`dgf.jax.layers.ClassificationHeadConfig`](api/dgf-jax-layers.md#section-classificationheadconfig): Configuration for a classification head.
 *   [`dgf.jax.layers.Combine`](api/dgf-jax-layers.md#section-combine): How the node embedding is combined with the aggregated messages.
 *   [`dgf.jax.layers.DotProductAttentionConfig`](api/dgf-jax-layers.md#section-dotproductattentionconfig): Relation-aware scaled dot-product attention.
+*   [`dgf.jax.layers.DropEdges`](api/dgf-jax-layers.md#section-dropedges): Drops random edges. See `DropEdgesConfig`.
+*   [`dgf.jax.layers.DropEdgesConfig`](api/dgf-jax-layers.md#section-dropedgesconfig): Configuration of DropEdges.
+*   [`dgf.jax.layers.DropNodeFeatureValues`](api/dgf-jax-layers.md#section-dropnodefeaturevalues): Drops random feature values. See DropNodeFeatureValuesConfig.
+*   [`dgf.jax.layers.DropNodeFeatureValuesConfig`](api/dgf-jax-layers.md#section-dropnodefeaturevaluesconfig): Configuration of a layer dropping random values of a node feature.
 *   [`dgf.jax.layers.EmbedFeatureGroups`](api/dgf-jax-layers.md#section-embedfeaturegroups): Computes embeddings for static features and timeseries sequence groups.
 *   [`dgf.jax.layers.EmbedFeatureGroupsConfig`](api/dgf-jax-layers.md#section-embedfeaturegroupsconfig): Configuration for the EmbedFeatureGroups layer.
 *   [`dgf.jax.layers.EmbedFeatureSet`](api/dgf-jax-layers.md#section-embedfeatureset): Computes a fixed sized dense embedding for static and timeseries feature values.
 *   [`dgf.jax.layers.EmbedFeatureSetConfig`](api/dgf-jax-layers.md#section-embedfeaturesetconfig): Configuration for the EmbedFeatureSet layer.
-*   [`dgf.jax.layers.EmbedGraph`](api/dgf-jax-layers.md#section-embedgraph): Compute a fixed sized dense embedding for all the features in a graph.
+*   [`dgf.jax.layers.EmbedGraph`](api/dgf-jax-layers.md#section-embedgraph): Computes a fixed sized dense embedding for all the features in a graph.
 *   [`dgf.jax.layers.EmbedGraphConfig`](api/dgf-jax-layers.md#section-embedgraphconfig): Configuration for "EmbedGraph".
 *   [`dgf.jax.layers.GatAttentionConfig`](api/dgf-jax-layers.md#section-gatattentionconfig): Graph Attention Network (GAT) attention.
 *   [`dgf.jax.layers.Gatv2AttentionConfig`](api/dgf-jax-layers.md#section-gatv2attentionconfig): GATv2 attention.
 *   [`dgf.jax.layers.GenericBlock`](api/dgf-jax-layers.md#section-genericblock): A generic configurable neural network block.
-*   [`dgf.jax.layers.GenericBlockConfig`](api/dgf-jax-layers.md#section-genericblockconfig): Configuration for a generic block parsed from a string.
+*   [`dgf.jax.layers.GenericBlockConfig`](api/dgf-jax-layers.md#section-genericblockconfig): Configuration for a generic block parsed from a token string.
 *   [`dgf.jax.layers.GraphAttentionConfig`](api/dgf-jax-layers.md#section-graphattentionconfig): Base config of an attention score.
+*   [`dgf.jax.layers.GraphDAE`](api/dgf-jax-layers.md#section-graphdae): Graph denoising auto-encoder predicting node and neighborhood features.
+*   [`dgf.jax.layers.GraphDAEConfig`](api/dgf-jax-layers.md#section-graphdaeconfig): Configuration of the GraphDAE layer.
+*   [`dgf.jax.layers.GraphMAE`](api/dgf-jax-layers.md#section-graphmae): Masked graph auto-encoder operating on an embedded graph.
+*   [`dgf.jax.layers.GraphMAEConfig`](api/dgf-jax-layers.md#section-graphmaeconfig): Configuration for the `GraphMAE` layer.
 *   [`dgf.jax.layers.HeterogeneousGraphAttentionNetwork`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetwork): A single layer of heterogeneous Graph Neural Network message passing.
 *   [`dgf.jax.layers.HeterogeneousGraphAttentionNetworkConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetworkconfig): Deprecated.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolution`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolution): A single layer of heterogeneous Graph Neural Network message passing.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolutionConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolutionconfig): Configuration for HeterogeneousGraphConvolution.
+*   [`dgf.jax.layers.MaskNodeFeatures`](api/dgf-jax-layers.md#section-masknodefeatures): Masks the features of random nodes. See `MaskNodeFeaturesConfig`.
+*   [`dgf.jax.layers.MaskNodeFeaturesConfig`](api/dgf-jax-layers.md#section-masknodefeaturesconfig): Configuration of a layer masking the features of random nodes.
 *   [`dgf.jax.layers.MessageAggregation`](api/dgf-jax-layers.md#section-messageaggregation): How the messages received by a node are aggregated, within a relation.
+*   [`dgf.jax.layers.RegressionHead`](api/dgf-jax-layers.md#section-regressionhead): Simple regression head.
+*   [`dgf.jax.layers.RegressionHeadConfig`](api/dgf-jax-layers.md#section-regressionheadconfig): Configuration for a regression head.
 *   [`dgf.jax.layers.RelationAggregation`](api/dgf-jax-layers.md#section-relationaggregation): How the aggregated messages of the different relations are combined.
 *   [`dgf.jax.layers.Sequential`](api/dgf-jax-layers.md#section-sequential): Applies a sequence of layers in order.
 *   [`dgf.jax.layers.SequentialConfig`](api/dgf-jax-layers.md#section-sequentialconfig): Configuration for a sequence of layers applied in order.
-*   [`dgf.jax.layers.identity`](api/dgf-jax-layers.md#section-identity): Preconfigured GenericBlockConfig that acts as an identity block.
-*   [`dgf.jax.layers.ingest_feature`](api/dgf-jax-layers.md#section-ingest-feature): Preconfigured GenericBlockConfig for feature ingestion.
+*   [`dgf.jax.layers.TimeseriesCNNEncoder`](api/dgf-jax-layers.md#section-timeseriescnnencoder): 1D CNN Encoder mapping 3D sequence embeddings (N, T, C) -> 2D (N, out_dim).
+*   [`dgf.jax.layers.TimeseriesCNNEncoderConfig`](api/dgf-jax-layers.md#section-timeseriescnnencoderconfig): Configuration for 1D CNN Timeseries Encoder layer.
+*   [`dgf.jax.layers.TimeseriesTransformerEncoder`](api/dgf-jax-layers.md#section-timeseriestransformerencoder): Transformer encoder mapping 3D sequences (N, T, C) -> 2D (N, out_dim).
+*   [`dgf.jax.layers.TimeseriesTransformerEncoderConfig`](api/dgf-jax-layers.md#section-timeseriestransformerencoderconfig): Configuration for the Transformer Timeseries Encoder layer.
+*   [`dgf.jax.layers.identity`](api/dgf-jax-layers.md#section-identity): Builds a GenericBlockConfig that acts as an identity block.
+*   [`dgf.jax.layers.ingest_feature`](api/dgf-jax-layers.md#section-ingest-feature): Builds a GenericBlockConfig for feature ingestion (config "LAN").
 *   [`dgf.jax.layers.modern_residual_mlp`](api/dgf-jax-layers.md#section-modern-residual-mlp): Builds a GenericBlockConfig for a pre-norm residual MLP block.
 *   [`dgf.jax.layers.residual_ingest_feature`](api/dgf-jax-layers.md#section-residual-ingest-feature): Builds an ingestion block followed by pre-norm residual MLP blocks.
 *   [`dgf.jax.layers.residual_projection`](api/dgf-jax-layers.md#section-residual-projection): Builds pre-norm residual MLP blocks followed by a Norm + Dense projection.
-*   [`dgf.jax.layers.sequential_mlp`](api/dgf-jax-layers.md#section-sequential-mlp): Preconfigured GenericBlockConfig for a sequential MLP.
+*   [`dgf.jax.layers.sequential_mlp`](api/dgf-jax-layers.md#section-sequential-mlp): Builds a GenericBlockConfig for a sequential MLP.
 
 
 
