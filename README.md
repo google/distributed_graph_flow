@@ -52,21 +52,32 @@ pip install dgf-nightly -U
 
 ## 🔥 Why Graph Flow?
 
--   **Simple API:** Train, evaluate, and save a GNN model in about 10 lines of
+-   **Simple:** Train, evaluate, and save a GNN model in about 10 lines of
     Python, without prior GNN experience.
--   **Temporal graphs:** Dynamic graphs and time-series features are supported.
-    Time-aware sampling ensures that a model only sees information available
-    before the prediction time.
+-   **Time-Aware:** Native support for dynamic graphs, time-series features,
+    and time-aware sampling that prevents future-data leakage.
 -   **Scale:** Train in memory on graphs with up to 1B edges on a single
     machine. For larger graphs, the distributed sampler (Apache Beam on Google
     Cloud Dataflow) scales to trillions of edges.
--   **Advanced API:** Message-passing layers (MPNN, GAT, Graph Transformer),
-    samplers, and normalizers are independent JAX/Flax building blocks for
-    custom models.
+-   **Composable Primitives:** Message-passing layers (MPNN, GAT, Graph
+    Transformer), samplers, and normalizers are independent JAX/Flax building
+    blocks for custom models.
 -   **Interoperability:** Convert graphs to PyTorch Geometric, TensorFlow,
     TF-GNN, and NetworkX.
+-   **Data Sources:** Read graphs from Parquet files, TF-GNN graph samples,
+    Spanner Graph, BigQuery Graph, and NetworkX.
 -   **Deployment:** Run inference in-process in Python, or export models to
     TensorFlow SavedModel (e.g., for Vertex AI).
+
+## 🎯 Supported tasks
+
+-   **Node Prediction (classification & regression):** Spam, fraud, and abuse
+    detection; bot classification; account takeover; hardware failure
+    prediction; latency forecasting; and customer churn.
+-   **Link Prediction:** Recommendation systems, entity resolution, and
+    citation prediction.
+-   **Node Embeddings:** Self-supervised representation learning (GraphMAE and
+    DAE) for search ranking, clustering, and LLM inputs.
 
 ## 😎 Minimal usage example
 

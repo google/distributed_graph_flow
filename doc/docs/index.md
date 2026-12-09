@@ -24,41 +24,60 @@ Graph Flow has two APIs:
 
 ## 🔥 Why Graph Flow?
 
--   **Simple API:** Train, evaluate, and save a GNN model in about 10 lines of
+-   **Simple:** Train, evaluate, and save a GNN model in about 10 lines of
     Python, without prior GNN experience.
--   **Temporal graphs:** Dynamic graphs and time-series features are supported.
-    Time-aware sampling ensures that a model only sees information available
-    before the prediction time.
+-   **Time-Aware:** Native support for dynamic graphs, time-series features,
+    and time-aware sampling that prevents future-data leakage.
 -   **Scale:** Train in memory on graphs with up to 1B edges on a single
-    machine. For larger graphs, the distributed training scales to trillions of
-    edges.
--   **Advanced API:** Message-passing layers (MPNN, GAT, Graph Transformer),
-    samplers, and normalizers are independent JAX/Flax building blocks for
-    custom models.
+    machine, and scale out to trillions of edges with distributed Apache Beam /
+    Google Cloud Dataflow pipelines.
+-   **Composable Primitives:** Message-passing layers (MPNN, GAT, Graph
+    Transformer), samplers, and normalizers are independent JAX/Flax building
+    blocks for custom models.
 -   **Interoperability:** Convert graphs to PyTorch Geometric, TensorFlow,
     TF-GNN, and NetworkX. For example, use Graph Flow to load and sample a
-    graph, and PyG to train the model
-    ([example](https://github.com/google/distributed_graph_flow/blob/main/examples/node_classification_pyg.py)).
--   **Data sources:** Read graphs from Parquet files, TF-GNN graph samples,
+    graph, and PyG to train the model.
+-   **Data Sources:** Read graphs from Parquet files, TF-GNN graph samples,
     Spanner Graph, BigQuery Graph, and NetworkX.
 -   **Deployment:** Run inference in-process in Python, or export models to
     TensorFlow SavedModel (e.g., for Vertex AI).
 
 ## 🎯 Is Graph Flow right for your problem?
 
-GNNs are a good fit when your data consists of interconnected entities, for
-example multiple tables linked by keys, transactions between accounts, or
-time-series events. Tabular models (e.g., gradient boosted trees) ignore these
-relations, and LLMs are costly to run on large structured datasets. Typical
-tasks are:
+If your data contains graphs, interconnected tables, transactions, or temporal
+events, Graph Flow solves these problems natively:
 
--   **Node classification:** Spam, fraud, and abuse detection; bot
-    classification; account takeover.
--   **Node regression:** Hardware failure prediction, latency forecasting,
-    customer churn.
--   **Link prediction:** Recommendation, citation prediction.
--   **Node and graph embeddings** *(coming soon)*: Representation learning for
-    search ranking, clustering, and LLM input.
+<div class="gf-tasks-grid" markdown="0">
+  <a class="gf-task-card" href="tutorial/node_prediction.html">
+    <div class="gf-task-img">
+      <img src="image/task_node_prediction.png" alt="Node Prediction" />
+    </div>
+    <div class="gf-task-title">Node Prediction</div>
+    <p class="gf-task-desc">
+      Spam, fraud, and abuse detection; bot classification; account takeover;
+      hardware failure prediction; latency forecasting; and customer churn.
+    </p>
+  </a>
+  <a class="gf-task-card" href="tutorial/link_prediction.html">
+    <div class="gf-task-img">
+      <img src="image/task_link_prediction.png" alt="Link Prediction" />
+    </div>
+    <div class="gf-task-title">Link Prediction</div>
+    <p class="gf-task-desc">
+      Recommendation systems, entity resolution, and citation prediction.
+    </p>
+  </a>
+  <a class="gf-task-card" href="tutorial/node_embedding.html">
+    <div class="gf-task-img">
+      <img src="image/task_node_embeddings.png" alt="Node Embeddings" />
+    </div>
+    <div class="gf-task-title">Node Embeddings</div>
+    <p class="gf-task-desc">
+      Self-supervised representation learning for search ranking, clustering,
+      and LLM inputs.
+    </p>
+  </a>
+</div>
 
 ## 😎 Simple usage example
 
@@ -242,6 +261,12 @@ model on the result:
 -   **Getting Started:** The
     [Getting Started tutorial](tutorial/getting_started_simple_api.ipynb)
     trains a first GNN model with the Simple API.
+-   **Importing data:** See [Importing data](importing_data.md) to build
+    in-memory graphs, write on-disk GF graphs, or import from BigQuery,
+    Spanner, NetworkX, and TF-GNN.
+-   **Node embeddings:** The
+    [Node embedding tutorial](tutorial/node_embedding.ipynb) trains
+    self-supervised node embeddings and analyzes clusters.
 -   **Advanced API:** The
     [Advanced API tutorial](tutorial/getting_started_advanced_api.ipynb) builds
     a custom GNN from the JAX/Flax building blocks.
@@ -253,10 +278,10 @@ model on the result:
 -   **Examples:** End-to-end
     [example scripts](https://github.com/google/distributed_graph_flow/tree/main/examples),
     including training a PyG model.
--   **Q&A:** The [Q&A](qna.md) covers the relation to TF-GNN, supported
-    formats, and large graphs.
+-   **Q&A:** The [Q&A](qna.md) covers TF-GNN migration, supported formats,
+    and large graphs.
 
-## 🤗 Community & support
+## 🤗 Community & support { #community-support }
 
 -   **Bugs and feature requests:** Open a
     [GitHub issue](https://github.com/google/distributed_graph_flow/issues).

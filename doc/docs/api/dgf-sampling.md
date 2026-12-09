@@ -20,6 +20,9 @@ hide:
 ## dgf.sampling.SpannerGraphSamplerGcp  # {: #section-spannergraphsamplergcp}
 ::: dgf.sampling.SpannerGraphSamplerGcp
 
+## dgf.sampling.TemporalStrategy  # {: #section-temporalstrategy}
+::: dgf.sampling.TemporalStrategy
+
 ## dgf.sampling.create_bigquery_graph_sampler  # {: #section-create-bigquery-graph-sampler}
 ::: dgf.sampling.create_bigquery_graph_sampler
 

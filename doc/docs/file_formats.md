@@ -77,6 +77,94 @@ TFRecord containers store serialized `tf.train.Example` protos compressed with
 GZIP (`.tfrecord.gz` extension). Each record corresponds to a node or an edge.
 This format is well-suited for integration with TensorFlow and TF-GNN pipelines.
 
+## GF Graph Snapshots
+
+The GF Graph Snapshots format organizes multiple independent
+[GF Graphs](#gf-graph) into a single dataset directory, where each snapshot
+captures the state of the same graph at a distinct point in time. All snapshots
+share a single graph schema and are ordered chronologically by their integer
+timestamp, making this format well-suited for evolving graphs and for building
+temporal graphs.
+
+### Usage
+
+Reading a GF Graph Snapshots dataset into memory is done with
+`dgf.io.read_graph_snapshots` (which returns a `dgf.data.GraphSnapshots` object
+sorted by increasing timestamp) or
+`dgf.io.read_graph_snapshots_as_temporal_graph` (which reads the snapshots and
+combines them into a single temporal graph via
+`dgf.transform.combine_graph_snapshots`). Validating the dataset layout and
+checking all snapshot graphs against the shared schema is done with
+`dgf.validate.validate_snapshots`.
+
+```python
+# Validate the dataset layout and check all snapshot graphs against schema.json.
+dgf.validate.validate_snapshots("/tmp/my_snapshots")
+
+# Read the snapshots as a chronologically ordered sequence of graphs.
+snapshots = dgf.io.read_graph_snapshots("/tmp/my_snapshots")
+
+# Or read and combine them directly into a single temporal graph.
+temporal_graph, temporal_schema = dgf.io.read_graph_snapshots_as_temporal_graph(
+    "/tmp/my_snapshots"
+)
+```
+
+A GF Graph Snapshots dataset can be created manually (for example, by exporting
+each snapshot into `snapshots/<snapshot_id>/` and writing the root
+`metadata.json` and `schema.json`) or written from Python using the standard GF
+IO functions:
+
+```python
+import dataclasses
+
+dgf.io.write_snapshot_metadata(
+    dgf.data.GraphSnapshotsMetadata(
+        format=dgf.data.GraphSnapshotsFormat.GRAPH_SNAPSHOTS,
+        version=0,
+    ),
+    "/tmp/my_snapshots/metadata.json",
+)
+dgf.io.write_schema(schema, "/tmp/my_snapshots/schema.json")
+
+for snapshot_id, (timestamp, graph) in snapshots_by_id.items():
+  dgf.io.write_graph(
+      dataclasses.replace(graph, timestamp=timestamp),
+      schema,
+      path=f"/tmp/my_snapshots/snapshots/{snapshot_id}",
+  )
+```
+
+### Directory structure
+
+A GF Graph Snapshots dataset is structured as follows:
+
+-   `metadata.json`: A JSON (`dgf.data.GraphSnapshotsMetadata`) marking the root
+    directory as a snapshots dataset, e.g. `{"format": "graph_snapshots",
+    "version": 0}`:
+    -   `format`: Must be `"graph_snapshots"`
+        (`dgf.data.GraphSnapshotsFormat.GRAPH_SNAPSHOTS`).
+    -   `version`: Version of the format as an integer (currently `0`).
+-   `schema.json`: The `dgf.data.GraphSchema` shared by all snapshots in JSON
+    (must not already contain timeseries features when combining with
+    `dgf.transform.combine_graph_snapshots`).
+-   `snapshots` directory:
+    -   `<snapshot id>/`: One subdirectory per snapshot, structured as a
+        standard [GF Graph](#gf-graph) (`metadata.json`, `nodesets/`,
+        `edgesets/`, and optional `schema.json`), with the following additional
+        requirements:
+        -   Each snapshot's `metadata.json` **must** define an integer
+            `timestamp`.
+        -   Timestamps must be **unique** across all snapshots in the dataset.
+        -   The `<snapshot id>` directory names can be arbitrary; snapshots are
+            ordered strictly by the `timestamp` in their `metadata.json`, not by
+            directory name.
+        -   When reading via `dgf.io.read_graph_snapshots`, the root
+            `schema.json` overrides any per-snapshot `schema.json` (having a
+            per-snapshot `schema.json`, as written by `dgf.io.write_graph`, is
+            optional and allows reading individual snapshots standalone with
+            `dgf.io.read_graph`).
+
 ## Graph AI HGraph
 
 A Graph AI HGraph (or just HGraph) is another directory-based format for
@@ -132,3 +220,18 @@ TF Graph Samples can be read/written in memory using `dgf.io.read_tfgnn_graphs` 
 
 TF Graph Samples can be read/written in Beam using
 `dgf.beam.io.read_tfgnn_graphs` and `dgf.beam.io.write_tfgnn_graphs`.
+
+## IO Benchmark
+
+IO operations are benchmarked using the
+[IO benchmark](https://github.com/google/distributed_graph_flow/blob/main/benchmark/in_process_io_main.py).
+GF Graph with Parquet is **~10x faster** to load than TF-based formats:
+
+```text
+=================================================================================================================================
+Wall time (s)      CPU time (s)       Wall time (s)/unit    units/s            Name
+=================================================================================================================================
+        0.17107            0.27005            0.00000       989889.30224    Read DGF Graph from local (PARQUET); num_nodes=169343 num_edges=1166243 (169343)
+        1.54088            4.04064            0.00001       109900.37120    Read GraphAI Graph from local; num_nodes=169343 num_edges=1166243 (169343)
+=================================================================================================================================
+```

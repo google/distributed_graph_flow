@@ -5,6 +5,7 @@ All the Apache Beam distributed functions / classes are defined in `dgf.beam.*`.
 *   [`dgf.analyse.*`](#section-dgf-analyse): Utilities to analyze graphs, e.g., feature and graph statistics.
 *   [`dgf.convert.*`](#section-dgf-convert): Converts object formats, e.g., a graph to a Sparse Deferred struct.
 *   [`dgf.data.*`](#section-dgf-data): Classes that represent graph data. Contains no functions or algorithms.
+*   [`dgf.deploy.*`](#section-dgf-deploy): API exports for deployment modules.
 *   [`dgf.exception.*`](#section-dgf-exception): DGF-specific exceptions.
 *   [`dgf.filesystem.*`](#section-dgf-filesystem): GraphFlow unified filesystem API.
 *   [`dgf.generate.*`](#section-dgf-generate): Tools to generate synthetic data.
@@ -107,6 +108,15 @@ Classes that represent graph data. Contains no functions or algorithms.
 
 
 
+### Module `dgf.deploy`    # {: #section-dgf-deploy}
+
+API exports for deployment modules.
+
+*   [`dgf.deploy.to_vertex_ai`](api/dgf-deploy.md#section-to-vertex-ai): Deploy a GraphFlow GNN model as an inference endpoint on Vertex AI.
+
+
+
+
 ### Module `dgf.exception`    # {: #section-dgf-exception}
 
 DGF-specific exceptions.
@@ -158,12 +168,13 @@ Functions to read and write graphs, schemas, and related data.
 *   [`dgf.io.fetch_graphland_graph`](api/dgf-io.md#section-fetch-graphland-graph): Downloads and loads a Graphland dataset into memory.
 *   [`dgf.io.fetch_jena_climate_graph`](api/dgf-io.md#section-fetch-jena-climate-graph): Downloads and loads the Jena Climate time series benchmark into memory.
 *   [`dgf.io.fetch_ogb_graph`](api/dgf-io.md#section-fetch-ogb-graph): Downloads and loads an OGB node property prediction dataset into memory.
+*   [`dgf.io.fetch_relbench_graph`](api/dgf-io.md#section-fetch-relbench-graph): Downloads and loads a RelBench task into an in-memory graph.
 *   [`dgf.io.fetch_traffic_graph`](api/dgf-io.md#section-fetch-traffic-graph): Gets the METR-LA and PEMS-BAY traffic speed forecasting datasets.
 *   [`dgf.io.read_bigquery_graph`](api/dgf-io.md#section-read-bigquery-graph): Reads a BigQuery Graph in-process and returns a GraphFlow in-memory graph.
 *   [`dgf.io.read_bigquery_graph_schema`](api/dgf-io.md#section-read-bigquery-graph-schema): Reads the schema of a BigQuery graph into a GF schema.
 *   [`dgf.io.read_feature_statistics`](api/dgf-io.md#section-read-feature-statistics): Reads feature statistics from disk in a JSON format.
 *   [`dgf.io.read_graph`](api/dgf-io.md#section-read-graph): Reads a GF graph from a directory to an in-memory graph.
-*   [`dgf.io.read_graph_snapshots`](api/dgf-io.md#section-read-graph-snapshots): Reads a DGF Graph Snapshots dataset from disk into memory.
+*   [`dgf.io.read_graph_snapshots`](api/dgf-io.md#section-read-graph-snapshots): Reads a DGF Graph Snapshots dataset from disk.
 *   [`dgf.io.read_graph_snapshots_as_temporal_graph`](api/dgf-io.md#section-read-graph-snapshots-as-temporal-graph): Reads a DGF Graph Snapshots dataset and combines it into a Temporal Graph.
 *   [`dgf.io.read_graphai_hgraph`](api/dgf-io.md#section-read-graphai-hgraph): Reads an on-disk HGraph into an in-memory representation.
 *   [`dgf.io.read_schema`](api/dgf-io.md#section-read-schema): Loads graph schema from disk in a json format.
@@ -177,6 +188,7 @@ Functions to read and write graphs, schemas, and related data.
 *   [`dgf.io.read_topology_statistics`](api/dgf-io.md#section-read-topology-statistics): Reads topology statistics from disk in a JSON format.
 *   [`dgf.io.write_feature_statistics`](api/dgf-io.md#section-write-feature-statistics): Saves feature statistics to disk in a json format.
 *   [`dgf.io.write_graph`](api/dgf-io.md#section-write-graph): Writes an in-memory graph and schema to a GF Graph directory.
+*   [`dgf.io.write_graph_snapshots`](api/dgf-io.md#section-write-graph-snapshots): Writes graph snapshots to disk as a DGF Graph Snapshots dataset.
 *   [`dgf.io.write_schema`](api/dgf-io.md#section-write-schema): Saves graph schema to disk in a json format.
 *   [`dgf.io.write_snapshot_metadata`](api/dgf-io.md#section-write-snapshot-metadata): Serializes and writes GraphSnapshotsMetadata to a JSON file.
 *   [`dgf.io.write_text_proto`](api/dgf-io.md#section-write-text-proto): Writes a proto to disk in text format.
@@ -199,7 +211,9 @@ Flax modules implementing low level GNN operations.
 
 *   [`dgf.jax.layers.ClassificationHead`](api/dgf-jax-layers.md#section-classificationhead): Simple classification head.
 *   [`dgf.jax.layers.ClassificationHeadConfig`](api/dgf-jax-layers.md#section-classificationheadconfig): Configuration for a classification head.
+*   [`dgf.jax.layers.Combine`](api/dgf-jax-layers.md#section-combine): How the node embedding is combined with the aggregated messages.
 *   [`dgf.jax.layers.ConditionalGIN`](api/dgf-jax-layers.md#section-conditionalgin): Homogeneous Conditional GIN with a labeling trick.
+*   [`dgf.jax.layers.DotProductAttentionConfig`](api/dgf-jax-layers.md#section-dotproductattentionconfig): Relation-aware scaled dot-product attention.
 *   [`dgf.jax.layers.EmbedAndHomogenizeGraph`](api/dgf-jax-layers.md#section-embedandhomogenizegraph): Convert a heterogeneous graph into a homogeneous one.
 *   [`dgf.jax.layers.EmbedAndHomogenizeGraphConfig`](api/dgf-jax-layers.md#section-embedandhomogenizegraphconfig): Config for EmbedAndHomogenizeGraph.
 *   [`dgf.jax.layers.EmbedFeatureGroups`](api/dgf-jax-layers.md#section-embedfeaturegroups): Computes embeddings for static features and timeseries sequence groups.
@@ -212,23 +226,32 @@ Flax modules implementing low level GNN operations.
 *   [`dgf.jax.layers.GCNConfig`](api/dgf-jax-layers.md#section-gcnconfig): Config for GCN.
 *   [`dgf.jax.layers.GIN`](api/dgf-jax-layers.md#section-gin): Homogeneous Graph Isomorphism Network.
 *   [`dgf.jax.layers.GINConfig`](api/dgf-jax-layers.md#section-ginconfig): Config for GIN.
+*   [`dgf.jax.layers.GatAttentionConfig`](api/dgf-jax-layers.md#section-gatattentionconfig): Graph Attention Network (GAT) attention.
+*   [`dgf.jax.layers.Gatv2AttentionConfig`](api/dgf-jax-layers.md#section-gatv2attentionconfig): GATv2 attention.
 *   [`dgf.jax.layers.GenericBlock`](api/dgf-jax-layers.md#section-genericblock): A generic configurable neural network block.
 *   [`dgf.jax.layers.GenericBlockConfig`](api/dgf-jax-layers.md#section-genericblockconfig): Configuration for a generic block parsed from a string.
 *   [`dgf.jax.layers.GnnPlus`](api/dgf-jax-layers.md#section-gnnplus): Generic module for GnnPlus.
-*   [`dgf.jax.layers.HeterogeneousGraphAttentionNetwork`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetwork): A single layer of heterogeneous Graph Attention Network.
-*   [`dgf.jax.layers.HeterogeneousGraphAttentionNetworkConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetworkconfig): Configuration for HeterogeneousGraphAttentionNetwork.
+*   [`dgf.jax.layers.GraphAttentionConfig`](api/dgf-jax-layers.md#section-graphattentionconfig): Base config of an attention score.
+*   [`dgf.jax.layers.HeterogeneousGraphAttentionNetwork`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetwork): A single layer of heterogeneous Graph Neural Network message passing.
+*   [`dgf.jax.layers.HeterogeneousGraphAttentionNetworkConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphattentionnetworkconfig): Deprecated.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolution`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolution): A single layer of heterogeneous Graph Neural Network message passing.
 *   [`dgf.jax.layers.HeterogeneousGraphConvolutionConfig`](api/dgf-jax-layers.md#section-heterogeneousgraphconvolutionconfig): Configuration for HeterogeneousGraphConvolution.
 *   [`dgf.jax.layers.MLP`](api/dgf-jax-layers.md#section-mlp): A generic MLP followed by a linear layer.
 *   [`dgf.jax.layers.MPNN`](api/dgf-jax-layers.md#section-mpnn): Homogeneous Message-Passing Neural Network.
 *   [`dgf.jax.layers.MPNNConfig`](api/dgf-jax-layers.md#section-mpnnconfig): Config for MPNN.
+*   [`dgf.jax.layers.MessageAggregation`](api/dgf-jax-layers.md#section-messageaggregation): How the messages received by a node are aggregated, within a relation.
 *   [`dgf.jax.layers.Projector`](api/dgf-jax-layers.md#section-projector): Homogeneous Graph Feature Projector.
 *   [`dgf.jax.layers.ProjectorConfig`](api/dgf-jax-layers.md#section-projectorconfig): Config for Projector.
+*   [`dgf.jax.layers.RelationAggregation`](api/dgf-jax-layers.md#section-relationaggregation): How the aggregated messages of the different relations are combined.
 *   [`dgf.jax.layers.ResidualMLPV2`](api/dgf-jax-layers.md#section-residualmlpv2): A [dense + norm + activation + drop-out + residual] * num_layers MLP layer.
 *   [`dgf.jax.layers.ResidualMLPV2Config`](api/dgf-jax-layers.md#section-residualmlpv2config): A [dense + norm + activation + drop-out + residual] * num_layers MLP layer.
+*   [`dgf.jax.layers.Sequential`](api/dgf-jax-layers.md#section-sequential): Applies a sequence of layers in order.
+*   [`dgf.jax.layers.SequentialConfig`](api/dgf-jax-layers.md#section-sequentialconfig): Configuration for a sequence of layers applied in order.
 *   [`dgf.jax.layers.identity`](api/dgf-jax-layers.md#section-identity): Preconfigured GenericBlockConfig that acts as an identity block.
 *   [`dgf.jax.layers.ingest_feature`](api/dgf-jax-layers.md#section-ingest-feature): Preconfigured GenericBlockConfig for feature ingestion.
-*   [`dgf.jax.layers.modern_residual_mlp`](api/dgf-jax-layers.md#section-modern-residual-mlp): Preconfigured GenericBlockConfig for a modern residual MLP.
+*   [`dgf.jax.layers.modern_residual_mlp`](api/dgf-jax-layers.md#section-modern-residual-mlp): Builds a GenericBlockConfig for a pre-norm residual MLP block.
+*   [`dgf.jax.layers.residual_ingest_feature`](api/dgf-jax-layers.md#section-residual-ingest-feature): Builds an ingestion block followed by pre-norm residual MLP blocks.
+*   [`dgf.jax.layers.residual_projection`](api/dgf-jax-layers.md#section-residual-projection): Builds pre-norm residual MLP blocks followed by a Norm + Dense projection.
 *   [`dgf.jax.layers.sequential_mlp`](api/dgf-jax-layers.md#section-sequential-mlp): Preconfigured GenericBlockConfig for a sequential MLP.
 
 
@@ -287,6 +310,7 @@ Functions and classes to extract subsets of graphs for GNN training.
 *   [`dgf.sampling.SamplingPlan`](api/dgf-sampling.md#section-samplingplan): Defines a complex sampling config.
 *   [`dgf.sampling.SimpleSamplingConfig`](api/dgf-sampling.md#section-simplesamplingconfig): Configuration for simple neighborhood sampling.
 *   [`dgf.sampling.SpannerGraphSamplerGcp`](api/dgf-sampling.md#section-spannergraphsamplergcp): Samples subgraphs from a Cloud Spanner Graph, with one query per batch.
+*   [`dgf.sampling.TemporalStrategy`](api/dgf-sampling.md#section-temporalstrategy): How the valid neighbors are selected during temporal sampling.
 *   [`dgf.sampling.create_bigquery_graph_sampler`](api/dgf-sampling.md#section-create-bigquery-graph-sampler): Creates a `BigQueryGraphSampler` instance to sample subgraphs from BigQuery.
 *   [`dgf.sampling.create_graph_spanner_sampler`](api/dgf-sampling.md#section-create-graph-spanner-sampler): Creates a Cloud Spanner Graph sampler (deprecated).
 *   [`dgf.sampling.create_sampler`](api/dgf-sampling.md#section-create-sampler): Creates an in-memory sampler.
@@ -314,6 +338,7 @@ Functions and classes to train core GNN models.
 Transforms graph data into other graph structures or formats.
 
 *   [`dgf.transform.AutoNormalizeConfig`](api/dgf-transform.md#section-autonormalizeconfig): Configuration for automatic feature normalization for GNNs.
+*   [`dgf.transform.BoolNormalizer`](api/dgf-transform.md#section-boolnormalizer): Normalizes boolean features into float32 {0.0, 1.0} embeddings.
 *   [`dgf.transform.CalendarFeature`](api/dgf-transform.md#section-calendarfeature): Supported calendar features to extract from timestamps.
 *   [`dgf.transform.CalendarNormalizer`](api/dgf-transform.md#section-calendarnormalizer): Extracts normalized UTC calendar components from a TIMESTAMP feature.
 *   [`dgf.transform.ContainsLabelPredicate`](api/dgf-transform.md#section-containslabelpredicate): Predicate for filtering subgraphs if they have a positive label.
@@ -323,16 +348,20 @@ Transforms graph data into other graph structures or formats.
 *   [`dgf.transform.GraphNormalizer`](api/dgf-transform.md#section-graphnormalizer): Applies a collection of individual AbstractFeatureNormalizer on a graph.
 *   [`dgf.transform.GraphNormalizerConfig`](api/dgf-transform.md#section-graphnormalizerconfig): Raw information of a GraphNormalizer for easy serialization.
 *   [`dgf.transform.IdentityNormalizer`](api/dgf-transform.md#section-identitynormalizer): A normalizer that simply pass a feature without changing it.
+*   [`dgf.transform.ImputeNanNormalizer`](api/dgf-transform.md#section-imputenannormalizer): Replaces non-finite (NaN and ±inf) entries in numeric features.
 *   [`dgf.transform.NumNodesPredicate`](api/dgf-transform.md#section-numnodespredicate): Predicate for filtering by number of nodes.
+*   [`dgf.transform.OneHotNormalizer`](api/dgf-transform.md#section-onehotnormalizer): One-hot encodes integer or boolean categorical features into float32 vectors.
 *   [`dgf.transform.SequentialNormalizer`](api/dgf-transform.md#section-sequentialnormalizer): Applies multiple AbstractFeatureNormalizers in sequence.
 *   [`dgf.transform.SinusoidTimedeltaNormalizer`](api/dgf-transform.md#section-sinusoidtimedeltanormalizer): Normalizes a time delta feature by applying sinusoidal embeddings.
 *   [`dgf.transform.SoftQuantileNormalizer`](api/dgf-transform.md#section-softquantilenormalizer): Normalizes a numerical feature by replacing it with its soft quantile -0.5.
+*   [`dgf.transform.TextEmbeddingNormalizer`](api/dgf-transform.md#section-textembeddingnormalizer): Normalizes a TEXT feature into a dense vector using a pre-trained model.
 *   [`dgf.transform.TimedeltaNormalizer`](api/dgf-transform.md#section-timedeltanormalizer): Normalizes a TIMESTAMP feature into a TIMEDELTA feature relative to seed timestamps.
 *   [`dgf.transform.apply_feature`](api/dgf-transform.md#section-apply-feature): Applies feature processors to the node and edge sets of a graph.
 *   [`dgf.transform.auto_normalize`](api/dgf-transform.md#section-auto-normalize): Create a generally good GraphNormalizer from feature statistics.
 *   [`dgf.transform.batch_indices_generator`](api/dgf-transform.md#section-batch-indices-generator): Generates batches of indices.
 *   [`dgf.transform.canonicalize_graph`](api/dgf-transform.md#section-canonicalize-graph): Sorts nodes and edges of an in-memory graph into a canonical order.
 *   [`dgf.transform.combine_graph_snapshots`](api/dgf-transform.md#section-combine-graph-snapshots): Combines chronologically ordered graph snapshots into a Temporal Graph.
+*   [`dgf.transform.conform_graph`](api/dgf-transform.md#section-conform-graph): Tries to fix invalid data in a graph. Returns the fixed graph.
 *   [`dgf.transform.drop_edge_features`](api/dgf-transform.md#section-drop-edge-features): Drops all edge features from a graph and its schema.
 *   [`dgf.transform.drop_edge_features_from_schema`](api/dgf-transform.md#section-drop-edge-features-from-schema): Drops all edge features from a schema.
 *   [`dgf.transform.filter_graph`](api/dgf-transform.md#section-filter-graph): Creates an in-memory graph with a subset of nodesets/edgesets/features.
@@ -353,6 +382,7 @@ Utility functions, e.g., to split data into training and validation sets.
 
 *   [`dgf.util.split_train_valid`](api/dgf-util.md#section-split-train-valid): Splits indices randomly into training and validation sets.
 *   [`dgf.util.split_train_valid_temporal`](api/dgf-util.md#section-split-train-valid-temporal): Splits indices chronologically into training and validation sets.
+
 
 
 

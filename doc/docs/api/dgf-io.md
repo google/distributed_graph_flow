@@ -23,6 +23,9 @@ hide:
 ## dgf.io.fetch_ogb_graph  # {: #section-fetch-ogb-graph}
 ::: dgf.io.fetch_ogb_graph
 
+## dgf.io.fetch_relbench_graph  # {: #section-fetch-relbench-graph}
+::: dgf.io.fetch_relbench_graph
+
 ## dgf.io.fetch_traffic_graph  # {: #section-fetch-traffic-graph}
 ::: dgf.io.fetch_traffic_graph
 
@@ -79,6 +82,9 @@ hide:
 
 ## dgf.io.write_graph  # {: #section-write-graph}
 ::: dgf.io.write_graph
+
+## dgf.io.write_graph_snapshots  # {: #section-write-graph-snapshots}
+::: dgf.io.write_graph_snapshots
 
 ## dgf.io.write_schema  # {: #section-write-schema}
 ::: dgf.io.write_schema

@@ -8,6 +8,9 @@ hide:
 ## dgf.transform.AutoNormalizeConfig  # {: #section-autonormalizeconfig}
 ::: dgf.transform.AutoNormalizeConfig
 
+## dgf.transform.BoolNormalizer  # {: #section-boolnormalizer}
+::: dgf.transform.BoolNormalizer
+
 ## dgf.transform.CalendarFeature  # {: #section-calendarfeature}
 ::: dgf.transform.CalendarFeature
 
@@ -35,8 +38,14 @@ hide:
 ## dgf.transform.IdentityNormalizer  # {: #section-identitynormalizer}
 ::: dgf.transform.IdentityNormalizer
 
+## dgf.transform.ImputeNanNormalizer  # {: #section-imputenannormalizer}
+::: dgf.transform.ImputeNanNormalizer
+
 ## dgf.transform.NumNodesPredicate  # {: #section-numnodespredicate}
 ::: dgf.transform.NumNodesPredicate
+
+## dgf.transform.OneHotNormalizer  # {: #section-onehotnormalizer}
+::: dgf.transform.OneHotNormalizer
 
 ## dgf.transform.SequentialNormalizer  # {: #section-sequentialnormalizer}
 ::: dgf.transform.SequentialNormalizer
@@ -46,6 +55,9 @@ hide:
 
 ## dgf.transform.SoftQuantileNormalizer  # {: #section-softquantilenormalizer}
 ::: dgf.transform.SoftQuantileNormalizer
+
+## dgf.transform.TextEmbeddingNormalizer  # {: #section-textembeddingnormalizer}
+::: dgf.transform.TextEmbeddingNormalizer
 
 ## dgf.transform.TimedeltaNormalizer  # {: #section-timedeltanormalizer}
 ::: dgf.transform.TimedeltaNormalizer
@@ -64,6 +76,9 @@ hide:
 
 ## dgf.transform.combine_graph_snapshots  # {: #section-combine-graph-snapshots}
 ::: dgf.transform.combine_graph_snapshots
+
+## dgf.transform.conform_graph  # {: #section-conform-graph}
+::: dgf.transform.conform_graph
 
 ## dgf.transform.drop_edge_features  # {: #section-drop-edge-features}
 ::: dgf.transform.drop_edge_features

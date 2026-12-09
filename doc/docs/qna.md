@@ -46,8 +46,9 @@ If your data contains multiple interconnected tables, entities, transactions, or
 time-series events, standard tabular ML (e.g., gradient boosted trees) ignores
 the graph topology, while LLMs can be expensive and ungrounded. Graph Flow is
 well suited for node classification (e.g., fraud or abuse detection), node
-regression (e.g., failure prediction, churn), and link prediction (e.g.,
-recommendation, entity resolution).
+regression (e.g., failure prediction, churn), link prediction (e.g.,
+recommendation, entity resolution), and self-supervised node embeddings (e.g.,
+search ranking, clustering, and LLM inputs).
 
 ## What about temporal data?
 
@@ -68,6 +69,44 @@ TensorFlow GNN is deprecated, and Graph Flow should be used for all new
 projects. Graph Flow can read and write TF-GNN formats (graphs and graph
 samples), and can export models as TensorFlow SavedModels, so migrating
 pipelines is smooth.
+
+## How do I migrate from TF-GNN? { #tfgnn-migrate }
+
+Because TF-GNN and Graph Flow artifacts are compatible, you can migrate
+incrementally:
+
+1.  **Core GNN training:** Train with Graph Flow on your existing TF-GNN graph
+    samples, and export a TensorFlow SavedModel for your existing inference
+    pipelines. This is the recommended first step.
+2.  **Sampling:** Generate the graph samples with Graph Flow, in-process for
+    small graphs, or with the
+    [Offline Distributed Sampler (GCP)](tutorial/gcp_offline_distributed_sampler.ipynb)
+    for large graphs.
+3.  **Inference:** Run inference with Graph Flow in-process or on Vertex AI.
+
+## Why migrate from TF-GNN? { #tfgnn-why }
+
+-   **Support:** TensorFlow and TensorFlow GNN are deprecated. New features,
+    fixes, and support go to Graph Flow.
+-   **Speed:** More than 2x speed-up of core training. For graphs with less
+    than 1B edges, no distributed graph sampling job is needed before training.
+-   **Simplicity:** A model is trained, described, evaluated, and exported in
+    about 10 lines of Python. Feature processing and padding are automatic.
+-   **Temporal modeling:** Native support for time-correct train / test splits,
+    timestamped nodes and edges, and time-series features.
+-   **SOTA / Innovation:** New work on GNN quality and speed lands in Graph Flow
+    only.
+
+## Which TF-GNN features are not supported yet in Graph Flow? { #tfgnn-gaps }
+
+-   Multi-device (multi-GPU / TPU slice) data-parallel training.
+-   Deep Graph Infomax, Barlow Twins, and other contrastive objectives (GraphMAE
+    and DAE are available for self-supervised node embeddings).
+-   On-device TFLite models.
+
+Need one of those? Open a
+[GitHub issue](https://github.com/google/distributed_graph_flow/issues) or
+contact us (see [Community & support](index.md#community-support)).
 
 ## What are the supported graph file formats?
 

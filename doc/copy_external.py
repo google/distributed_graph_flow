@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Copy files from YDF repo into the doc."""
+"""Copy files from DGF repo into the doc."""
 
 import os
 import mkdocs_gen_files
