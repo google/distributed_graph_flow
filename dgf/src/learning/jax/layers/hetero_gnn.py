@@ -770,9 +770,12 @@ class HeterogeneousGraphConvolution(nn.Module):
   sorted_plan: SortedPlan = dataclasses.field(init=False)
 
   def __post_init__(self):
-    if self.config.plan is None:
-      self.config.plan = default_plan(self.schema)
-    self.sorted_plan = sort_plan(self.config.plan, self.schema)
+    plan = (
+        self.config.plan
+        if self.config.plan is not None
+        else default_plan(self.schema)
+    )
+    self.sorted_plan = sort_plan(plan, self.schema)
     super().__post_init__()
 
   @nn.compact

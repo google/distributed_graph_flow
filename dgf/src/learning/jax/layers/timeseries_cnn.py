@@ -150,7 +150,9 @@ class TimeseriesCNNEncoder(nn.Module):
       assert len(self.mask_schema.shape) == 1
       assert mask.ndim == 2 and mask.shape == (x.shape[0], x.shape[1])
       mask_expanded = jnp.expand_dims(mask.astype(x.dtype), axis=-1)
-      x = x * mask_expanded
+      # jnp.where rather than x * mask: padded slots may hold NaN or inf,
+      # and NaN * 0 = NaN would leak through every later layer.
+      x = jnp.where(mask[..., jnp.newaxis], x, 0.0)
     else:
       assert mask is None
 
@@ -170,18 +172,14 @@ class TimeseriesCNNEncoder(nn.Module):
       if mask_expanded is not None:
         x = x * mask_expanded
 
-    # 2. Final Zero-Masking before Pooling
-    if mask_expanded is not None:
-      x = x * mask_expanded
-
-    # 3. Masked Global Mean Pooling over time (N, T, C) -> (N, C)
+    # 2. Masked Global Mean Pooling over time (N, T, C) -> (N, C)
     if mask_expanded is not None:
       valid_counts = jnp.maximum(jnp.sum(mask_expanded, axis=1), 1.0)
       x_pooled = jnp.sum(x, axis=1) / valid_counts
     else:
       x_pooled = jnp.mean(x, axis=1)
 
-    # 4. Dense Linear Projection (N, out_dim)
+    # 3. Dense Linear Projection (N, out_dim)
     return nn.Dense(features=self.config.out_dim, name="output_projection")(
         x_pooled
     )

@@ -729,6 +729,19 @@ class HeteroGNNTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "attention_dropout_rate"):
         Config(dims=DIMS, attention_dropout_rate=bad_rate)
 
+  def test_make_does_not_mutate_config_plan(self):
+    config = Config(dims=DIMS)
+    self.assertIsNone(config.plan)
+    _ = config.make(SCHEMA)
+    self.assertIsNone(config.plan)
+
+    other_schema = schema_lib.GraphSchema(
+        node_sets={},
+        edge_sets={"other_edge": schema_lib.EdgeSchema(source="a", target="b")},
+    )
+    other_layer = config.make(other_schema)
+    self.assertEqual(set(other_layer.sorted_plan.keys()), {"a", "b"})
+
 
 if __name__ == "__main__":
   absltest.main()

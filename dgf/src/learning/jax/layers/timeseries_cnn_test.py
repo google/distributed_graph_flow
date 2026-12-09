@@ -285,6 +285,47 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
     self.assertEqual(encoder.feature_schema, self.feature_schema)
     self.assertEqual(encoder.mask_schema, self.mask_2d_schema)
 
+  def test_masked_nan_and_inf_do_not_leak(self):
+    config = lib.TimeseriesCNNEncoderConfig(
+        out_dim=8, conv_channels=16, kernel_size=3, num_layers=2
+    )
+    encoder = config.make(self.feature_schema, mask_schema=self.mask_2d_schema)
+    mask = jnp.array(
+        [[False, False, True, True, True], [False, True, True, True, True]],
+        dtype=bool,
+    )
+    clean_x = jax.random.normal(jax.random.PRNGKey(0), (2, 5, 4))
+    clean_x = jnp.where(mask[..., jnp.newaxis], clean_x, 0.0)
+    poisoned_x = (
+        clean_x.at[0, 0, :]
+        .set(jnp.nan)
+        .at[0, 1, :]
+        .set(jnp.nan)
+        .at[1, 0, :]
+        .set(jnp.inf)
+    )
+
+    variables = encoder.init(
+        jax.random.PRNGKey(1), clean_x, mask=mask, training=False
+    )
+    clean_out = encoder.apply(variables, clean_x, mask=mask, training=False)
+    poisoned_out = encoder.apply(
+        variables, poisoned_x, mask=mask, training=False
+    )
+    self.assertTrue(bool(jnp.all(jnp.isfinite(poisoned_out))))
+    self.assertTrue(bool(jnp.allclose(poisoned_out, clean_out)))
+
+    def loss_fn(params, x_in):
+      return jnp.sum(
+          encoder.apply(params, x_in, mask=mask, training=False) ** 2
+      )
+
+    param_grads, input_grads = jax.grad(loss_fn, argnums=(0, 1))(
+        variables, poisoned_x
+    )
+    for leaf in jax.tree_util.tree_leaves((param_grads, input_grads)):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(leaf))))
+
 
 if __name__ == "__main__":
   absltest.main()
