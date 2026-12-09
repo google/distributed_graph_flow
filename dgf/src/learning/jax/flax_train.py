@@ -28,6 +28,7 @@ handling common tasks such as:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+import contextlib
 import dataclasses
 import math
 import os
@@ -118,7 +119,6 @@ class DummyDataFn(Protocol):
     ...
 
 
-@dataclasses.dataclass
 class MetricAccumulator:
   """Basic structure to accumulate jax metric values without host sync."""
 
@@ -238,7 +238,9 @@ def _restore_checkpoint(
       "rng_key": target.rng_key,
   }
   if target.es_state is not None:
-    target_item["es_state"] = target.es_state
+    # Orbax partial_restore keeps target leaves for keys absent on disk.
+    # Use a sentinel best_step (-1) to detect checkpoints without es_state.
+    target_item["es_state"] = {**target.es_state, "best_step": -1}
 
   restored_state = checkpoint_manager.restore(
       latest_step,
@@ -258,12 +260,17 @@ def _restore_checkpoint(
   else:
     rng_key = jax.random.fold_in(target.rng_key, latest_step)
 
+  es_state = restored_state.get("es_state")
+  if es_state is not None and es_state.get("best_step") == -1:
+    # Checkpoint predates any recorded validation loss; keep monitor fresh.
+    es_state = None
+
   return CheckpointState(
       model_params=restored_state["params"],
       opt_state=restored_state["opt_state"],
       rng_key=rng_key,
       step=latest_step,
-      es_state=restored_state.get("es_state"),
+      es_state=es_state,
   )
 
 
@@ -398,29 +405,100 @@ def train(
   if dummy_data_fn is not None and not callable(dummy_data_fn):
     raise ValueError("`dummy_data_fn` must be a callable function.")
 
-  if valid_step is None != valid_dataset_iterator_fn is None:
+  if (valid_step is None) != (valid_dataset_iterator_fn is None):
     raise ValueError(
-        "`valid_step` and `valid_dataset_iterator_fn` must either both be"
+        "valid_step and valid_dataset_iterator_fn must either both be"
         " provided or both be None."
     )
 
-  if metric_writer is None:
-    metric_writer = metric_writer_lib.create_default_metric_writer(
-        working_path=working_path, export_metrics_to_xm=export_metrics_to_xm
+  with contextlib.ExitStack() as stack:
+    owns_metric_writer = metric_writer is None
+    if metric_writer is None:
+      metric_writer = metric_writer_lib.create_default_metric_writer(
+          working_path=working_path, export_metrics_to_xm=export_metrics_to_xm
+      )
+    if owns_metric_writer:
+      stack.callback(metric_writer.close)
+    stack.callback(metric_writer.flush)
+
+    if prefetch:
+      prefetch_size = 2 if isinstance(prefetch, bool) else int(prefetch)
+      if prefetch_size > 0:
+        dataset_iterator = util.prefetch_iterator(
+            dataset_iterator, prefetch_size=prefetch_size
+        )
+    if hasattr(dataset_iterator, "close"):
+      stack.callback(dataset_iterator.close)
+
+    return _run_training_loop(
+        model=model,
+        opt=opt,
+        train_step=train_step,
+        dataset_iterator=dataset_iterator,
+        num_train_steps=num_train_steps,
+        rng_key=rng_key,
+        model_params=model_params,
+        opt_state=opt_state,
+        dummy_data=dummy_data,
+        dummy_data_fn=dummy_data_fn,
+        working_path=working_path,
+        metric_writer=metric_writer,
+        checkpoint_manager=checkpoint_manager,
+        train_log_every_n_steps=train_log_every_n_steps,
+        checkpoint_every_n_steps=checkpoint_every_n_steps,
+        checkpoint_every_n_minutes=checkpoint_every_n_minutes,
+        disable_progress_bar=disable_progress_bar,
+        display_model_structure=display_model_structure,
+        valid_every_n_steps=valid_every_n_steps,
+        valid_step=valid_step,
+        valid_dataset_iterator_fn=valid_dataset_iterator_fn,
+        print_logs=print_logs,
+        print_initial_model_params=print_initial_model_params,
+        max_training_time_seconds=max_training_time_seconds,
+        early_stopping=early_stopping,
+        early_stopping_keep_best_param=early_stopping_keep_best_param,
+        aot_compile=aot_compile,
     )
 
-  if prefetch:
-    prefetch_size = 2 if isinstance(prefetch, bool) else int(prefetch)
-    if prefetch_size > 0:
-      dataset_iterator = util.prefetch_iterator(
-          dataset_iterator, prefetch_size=prefetch_size
-      )
 
+def _run_training_loop(
+    *,
+    model: nn.Module,
+    opt: optax.GradientTransformation,
+    train_step: TrainStep,
+    dataset_iterator: Iterator[Any],
+    num_train_steps: int,
+    rng_key: Any,
+    model_params: optax.Params | None,
+    opt_state: optax.OptState | None,
+    dummy_data: jt.PyTree[jt.ArrayLike] | None,
+    dummy_data_fn: DummyDataFn | None,
+    working_path: str | None,
+    metric_writer: metric_writer_lib.MetricWriter,
+    checkpoint_manager: ocp.CheckpointManager | None,
+    train_log_every_n_steps: int,
+    checkpoint_every_n_steps: int | None,
+    checkpoint_every_n_minutes: float | None,
+    disable_progress_bar: bool,
+    display_model_structure: bool,
+    valid_every_n_steps: int,
+    valid_step: ValidStep | None,
+    valid_dataset_iterator_fn: Callable[[], Iterator[Any]] | None,
+    print_logs: bool,
+    print_initial_model_params: bool,
+    max_training_time_seconds: int | None,
+    early_stopping: early_stopping_monitor.EarlyStoppingMonitorConfig | None,
+    early_stopping_keep_best_param: bool,
+    aot_compile: bool,
+) -> TrainResult:
+  """Executes initialization, training, validation, and checkpointing."""
   first_batch = None
+  pending_first_batch = None
   if model_params is None:
     if dummy_data is None:
       log.info("Generate first batch to initialize model")
       first_batch = next(dataset_iterator)
+      pending_first_batch = first_batch
       if dummy_data_fn is not None:
         dummy_data = dummy_data_fn(first_batch)
       else:
@@ -465,11 +543,7 @@ def train(
       opt_state=opt_state,
       rng_key=rng_key,
       step=0,
-      es_state=(
-          es_monitor.get_template_state(model_params)
-          if es_monitor is not None
-          else None
-      ),
+      es_state=None,
   )
 
   # Check for existing checkpoints (pre-emption tolerance).
@@ -489,9 +563,17 @@ def train(
       checkpoint_manager = None
 
   if checkpoint_manager is not None:
+    restore_target = dataclasses.replace(
+        state,
+        es_state=(
+            es_monitor.get_template_state(model_params)
+            if es_monitor is not None
+            else None
+        ),
+    )
     restored = _restore_checkpoint(
         checkpoint_manager=checkpoint_manager,
-        target=state,
+        target=restore_target,
     )
     if restored is not None:
       state = restored
@@ -514,14 +596,10 @@ def train(
   train_logs = []
   valid_logs = []
 
-  def run_valid_logs(step: int):
-    """Compute and prints the logs on the validation dataset."""
-    # TODO(gbm): Reword code so we don't need nonlocal.
-    nonlocal last_valid_metrics
-    nonlocal validation_duration_was_printed
-
+  def run_valid_logs(step: int, print_duration: bool) -> dict[str, float]:
+    """Computes and logs validation metrics for step."""
     if valid_step is None:
-      return
+      return last_valid_metrics
     valid_metric_accumulator = MetricAccumulator()
     with jax.profiler.TraceAnnotation("validation"):
 
@@ -536,8 +614,7 @@ def train(
           valid_metric_accumulator.add(step_valid_metrics)
       end_time = time.time()
       str_duration = util.format_duration(end_time - start_time)
-      if not validation_duration_was_printed:
-        validation_duration_was_printed = True
+      if print_duration:
         pbar.write(f"Validation loop took {str_duration} (only printed once)")
 
       if valid_metric_accumulator.count == 0:
@@ -545,27 +622,27 @@ def train(
             "The validation dataset iterator didn't yield any batches. Make"
             " sure the validation dataset contains at least one batch of data."
         )
-      last_valid_metrics = valid_metric_accumulator.get_and_reset()
-      for metric_name, value in last_valid_metrics.items():
+      valid_metrics = valid_metric_accumulator.get_and_reset()
+      for metric_name, value in valid_metrics.items():
         if math.isnan(value):
           raise ValueError(
               _NAN_METRIC_ERROR_MSG.format(
                   split="Validation", metric_name=metric_name, step=step
               )
           )
-      valid_logs.append(LogItem(metrics=last_valid_metrics, step=step))
+      valid_logs.append(LogItem(metrics=valid_metrics, step=step))
 
-      if metric_writer is not None:
-        metric_writer.write_scalars(
-            step, {f"valid-{k}": v for k, v in last_valid_metrics.items()}
-        )
+      metric_writer.write_scalars(
+          step, {f"valid-{k}": v for k, v in valid_metrics.items()}
+      )
 
       if print_logs:
         display_dict = {"step": str(step)}
         _append_to_display_dict(train_metrics, "train-", display_dict)
-        _append_to_display_dict(last_valid_metrics, "valid-", display_dict)
+        _append_to_display_dict(valid_metrics, "valid-", display_dict)
         log_str = " ".join([f"{k}:{v}" for k, v in display_dict.items()])
         pbar.write(log_str)
+      return valid_metrics
 
   if valid_every_n_steps is not None:
     log.info("Will validate model every %s step(s)", valid_every_n_steps)
@@ -580,7 +657,9 @@ def train(
     sample_batch = first_batch if first_batch is not None else dummy_data
     if sample_batch is not None:
       with util.print_timer("Compile train step", True):
-        rng_key, aot_step_key = jax.random.split(state.rng_key, 2)
+        # .lower() only traces shapes/dtypes; keep state.rng_key unchanged so
+        # aot_compile=True/False and resumed runs share the same RNG stream.
+        _, aot_step_key = jax.random.split(state.rng_key, 2)
         train_step = train_step.lower(
             state.model_params,
             state.opt_state,
@@ -597,12 +676,10 @@ def train(
       disable=disable_progress_bar,
       desc="Training",
   )
-  effective_num_train_steps = 0
   last_checkpoint_time = time.monotonic()
   stop_reason = StopReason.MAX_NUM_TRAIN_STEPS
   for step in pbar:
     with jax.profiler.StepTraceAnnotation("train", step_num=step):
-      t_step_start = time.perf_counter()
       if max_training_time_seconds is not None:
         elapsed_time = time.time() - start_time
         if elapsed_time > max_training_time_seconds:
@@ -615,7 +692,12 @@ def train(
 
       rng_key, step_key = jax.random.split(state.rng_key, 2)
       with jax.profiler.TraceAnnotation("gen batch"):
-        batch = next(dataset_iterator, None)
+        if pending_first_batch is not None:
+          # Reuse the batch pulled for model.init instead of dropping it.
+          batch = pending_first_batch
+          pending_first_batch = None
+        else:
+          batch = next(dataset_iterator, None)
       if batch is None:
         log.info("Dataset iterator depleted (returned None). Stopping training")
         stop_reason = StopReason.DATASET_EXHAUSTED
@@ -634,7 +716,6 @@ def train(
             opt_state=new_opt_state,
             rng_key=rng_key,
             step=step,
-            es_state=es_monitor.get_state() if es_monitor is not None else None,
         )
         train_metric_accumulator.add(metrics)
 
@@ -650,10 +731,9 @@ def train(
             )
         train_logs.append(LogItem(metrics=train_metrics, step=step))
 
-        if metric_writer is not None:
-          metric_writer.write_scalars(
-              step, {f"train-{k}": v for k, v in train_metrics.items()}
-          )
+        metric_writer.write_scalars(
+            step, {f"train-{k}": v for k, v in train_metrics.items()}
+        )
 
         display_dict = {"step": str(step)}
         _append_to_display_dict(train_metrics, "train-", display_dict)
@@ -664,7 +744,10 @@ def train(
 
       # Validation metrics + logging
       if valid_every_n_steps is not None and step % valid_every_n_steps == 0:
-        run_valid_logs(step)
+        last_valid_metrics = run_valid_logs(
+            step, print_duration=not validation_duration_was_printed
+        )
+        validation_duration_was_printed = True
         if es_monitor is not None and "loss" in last_valid_metrics:
           es_monitor.add_loss(
               step, last_valid_metrics["loss"], state.model_params
@@ -702,11 +785,13 @@ def train(
                 state=state,
             )
           last_checkpoint_time = time.monotonic()
-      effective_num_train_steps += 1
   # Final logging
   if (es_monitor is None or not es_monitor.should_stop()) and state.step > 0:
     if valid_every_n_steps is None or state.step % valid_every_n_steps != 0:
-      run_valid_logs(state.step)
+      last_valid_metrics = run_valid_logs(
+          state.step, print_duration=not validation_duration_was_printed
+      )
+      validation_duration_was_printed = True
       if es_monitor is not None and "loss" in last_valid_metrics:
         es_monitor.add_loss(
             state.step, last_valid_metrics["loss"], state.model_params
@@ -717,6 +802,7 @@ def train(
         )
 
   # Restore best parameters if enabled and early stopping was requested
+  num_train_step = state.step
   if es_monitor is not None and early_stopping_keep_best_param:
     if es_monitor.best_params is not None:
       log.info(
@@ -731,7 +817,7 @@ def train(
           es_state=es_monitor.get_state(),
       )
       assert es_monitor.best_step is not None
-      effective_num_train_steps = es_monitor.best_step
+      num_train_step = es_monitor.best_step
 
   # Final checkpointing
   if checkpoint_manager is not None and state.step > 0:
@@ -749,19 +835,13 @@ def train(
         f"Training complete. Final model saved at step {state.step}.",
     )
 
-  if metric_writer is not None:
-    metric_writer.flush()
-
   log.info(f"Final metrics: {list_display_dict}")
-
-  if hasattr(dataset_iterator, "close"):
-    dataset_iterator.close()
 
   return TrainResult(
       model_params=state.model_params,
       opt_state=state.opt_state,
       train_logs=train_logs,
       valid_logs=valid_logs,
-      num_train_step=effective_num_train_steps,
+      num_train_step=num_train_step,
       stop_reason=stop_reason,
   )

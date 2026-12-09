@@ -140,7 +140,9 @@ class FlaxTrainTest(parameterized.TestCase):
         dataset_iterator=dataset_iterator(num_steps=5),
         num_train_steps=100,
     )
-    self.assertEqual(result.stop_reason, flax_train.StopReason.DATASET_EXHAUSTED)
+    self.assertEqual(
+        result.stop_reason, flax_train.StopReason.DATASET_EXHAUSTED
+    )
 
   def test_stop_reason_max_training_time(self):
     result = self._train_with_constant_loss(
@@ -591,6 +593,230 @@ class FlaxTrainTest(parameterized.TestCase):
     self.assertEqual(
         result.model_params["params"]["Dense_0"]["kernel"].shape, (8, 8)
     )
+
+  def test_one_sided_valid_args_raise(self):
+    def valid_step(params, opt_state, batch):
+      del params, opt_state, batch
+      return {"loss": jnp.array(0.5)}
+
+    with self.assertRaisesRegex(
+        ValueError, "valid_step and valid_dataset_iterator_fn"
+    ):
+      self._train_with_constant_loss(
+          dataset_iterator=dataset_iterator(num_steps=2),
+          num_train_steps=2,
+          valid_step=valid_step,
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "valid_step and valid_dataset_iterator_fn"
+    ):
+      self._train_with_constant_loss(
+          dataset_iterator=dataset_iterator(num_steps=2),
+          num_train_steps=2,
+          valid_dataset_iterator_fn=lambda: dataset_iterator(num_steps=1),
+      )
+
+  def test_first_batch_not_dropped(self):
+    seen_ids = []
+    batches = [
+        {
+            "id": i,
+            "data": np.full((4, 8), float(i), dtype=np.float32),
+        }
+        for i in range(5)
+    ]
+
+    def train_step(params, opt_state, batch, rng_key):
+      del rng_key
+      seen_ids.append(batch["id"])
+      return params, opt_state, {"loss": jnp.array(1.0)}
+
+    result = flax_train.train(
+        model=SimpleModel(hidden_dim=8),
+        opt=optax.adam(1e-3),
+        train_step=train_step,
+        dataset_iterator=iter(batches),
+        dummy_data_fn=lambda x: x["data"],
+        num_train_steps=100,
+        rng_key=jax.random.PRNGKey(42),
+        prefetch=False,
+    )
+    self.assertEqual(seen_ids, [0, 1, 2, 3, 4])
+    self.assertEqual(result.num_train_step, 5)
+    self.assertEqual(
+        result.stop_reason, flax_train.StopReason.DATASET_EXHAUSTED
+    )
+
+  def test_cleanup_on_exception_and_writer_ownership(self):
+    closed = {"iter": False}
+
+    class ClosableIterator:
+
+      def __init__(self):
+        self._inner = dataset_iterator(num_steps=None)
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return next(self._inner)
+
+      def close(self):
+        closed["iter"] = True
+
+    def nan_train_step(params, opt_state, batch, rng_key):
+      del batch, rng_key
+      return params, opt_state, {"loss": jnp.array(jnp.nan)}
+
+    caller_writer = mock.MagicMock(spec=metric_writer_lib.MetricWriter)
+    with self.assertRaisesRegex(
+        ValueError, "Training metric 'loss' became NaN"
+    ):
+      flax_train.train(
+          model=SimpleModel(hidden_dim=8),
+          opt=optax.adam(1e-3),
+          train_step=nan_train_step,
+          dataset_iterator=ClosableIterator(),
+          dummy_data_fn=lambda x: x["data"],
+          num_train_steps=5,
+          rng_key=jax.random.PRNGKey(42),
+          train_log_every_n_steps=1,
+          metric_writer=caller_writer,
+          prefetch=False,
+      )
+    self.assertTrue(closed["iter"])
+    caller_writer.flush.assert_called_once()
+    caller_writer.close.assert_not_called()
+
+    # Internally created default metric writer is flushed and closed on exit.
+    default_writer = mock.MagicMock(spec=metric_writer_lib.MetricWriter)
+    with mock.patch.object(
+        metric_writer_lib,
+        "create_default_metric_writer",
+        return_value=default_writer,
+    ):
+      self._train_with_constant_loss(
+          dataset_iterator=dataset_iterator(num_steps=None),
+          num_train_steps=2,
+      )
+    default_writer.flush.assert_called_once()
+    default_writer.close.assert_called_once()
+
+  def test_resume_num_train_step_is_cumulative(self):
+    work_dir = self.create_tempdir()
+    self._train_with_constant_loss(
+        dataset_iterator=dataset_iterator(num_steps=None),
+        num_train_steps=4,
+        working_path=work_dir.full_path,
+    )
+    resumed = self._train_with_constant_loss(
+        dataset_iterator=dataset_iterator(num_steps=None),
+        num_train_steps=7,
+        working_path=work_dir.full_path,
+    )
+    self.assertEqual(resumed.num_train_step, 7)
+
+  def test_checkpoint_before_first_validation_does_not_poison_es_state(self):
+    work_dir = self.create_tempdir()
+    es_config = early_stopping_monitor.EarlyStoppingMonitorConfig(patience=2)
+
+    def train_step(params, opt_state, batch, rng_key):
+      del batch, rng_key
+      updated = jax.tree_util.tree_map(lambda x: x + 1.0, params)
+      return updated, opt_state, {"loss": jnp.array(1.0)}
+
+    # Stop at step 1 via exhaustion before validation (every 5 steps) runs, so
+    # the step-1 checkpoint has never recorded a validation loss.
+    flax_train.train(
+        model=SimpleModel(hidden_dim=8),
+        opt=optax.adam(1e-3),
+        train_step=train_step,
+        dataset_iterator=dataset_iterator(num_steps=1),
+        dummy_data_fn=lambda x: x["data"],
+        num_train_steps=10,
+        working_path=work_dir.full_path,
+        rng_key=jax.random.PRNGKey(42),
+        checkpoint_every_n_steps=1,
+        valid_every_n_steps=5,
+        early_stopping=es_config,
+        prefetch=False,
+    )
+
+    # Resume with validation loss 2.0 (> template best_loss 0.0) and decreasing
+    # loss; early stopping must not compare against a fake template best_loss=0.
+    losses = iter([2.0, 1.5])
+
+    def improving_valid_step(params, opt_state, batch):
+      del params, opt_state, batch
+      return {"loss": jnp.array(next(losses))}
+
+    resumed = flax_train.train(
+        model=SimpleModel(hidden_dim=8),
+        opt=optax.adam(1e-3),
+        train_step=train_step,
+        dataset_iterator=dataset_iterator(num_steps=None),
+        dummy_data_fn=lambda x: x["data"],
+        num_train_steps=10,
+        working_path=work_dir.full_path,
+        rng_key=jax.random.PRNGKey(42),
+        valid_every_n_steps=5,
+        valid_step=improving_valid_step,
+        valid_dataset_iterator_fn=lambda: dataset_iterator(num_steps=1),
+        early_stopping=es_config,
+        prefetch=False,
+    )
+    self.assertEqual(
+        resumed.stop_reason, flax_train.StopReason.MAX_NUM_TRAIN_STEPS
+    )
+    self.assertEqual(resumed.num_train_step, 10)
+
+  def test_aot_compile_matches_non_aot_rng_stream(self):
+    @jax.jit
+    def train_step(params, opt_state, batch, rng_key):
+      del batch
+      noise = jax.random.normal(rng_key, ())
+      updated = jax.tree_util.tree_map(lambda x: x + noise, params)
+      return updated, opt_state, {"loss": jnp.array(1.0)}
+
+    def run(aot_compile: bool):
+      return flax_train.train(
+          model=SimpleModel(hidden_dim=8),
+          opt=optax.adam(1e-3),
+          train_step=train_step,
+          dataset_iterator=dataset_iterator(num_steps=5),
+          dummy_data_fn=lambda x: x["data"],
+          num_train_steps=4,
+          rng_key=jax.random.PRNGKey(7),
+          aot_compile=aot_compile,
+          prefetch=False,
+      )
+
+    res_aot = run(aot_compile=True)
+    res_jit = run(aot_compile=False)
+    np.testing.assert_allclose(
+        res_aot.model_params["params"]["Dense_0"]["kernel"],
+        res_jit.model_params["params"]["Dense_0"]["kernel"],
+    )
+
+  def test_early_stopping_without_keep_best_param_reports_completed_step(self):
+    def valid_step(params, opt_state, batch):
+      del params, opt_state, batch
+      return {"loss": jnp.array(1.0)}
+
+    result = self._train_with_constant_loss(
+        dataset_iterator=dataset_iterator(num_steps=None),
+        num_train_steps=10,
+        valid_every_n_steps=1,
+        valid_step=valid_step,
+        valid_dataset_iterator_fn=lambda: dataset_iterator(num_steps=1),
+        early_stopping=early_stopping_monitor.EarlyStoppingMonitorConfig(
+            patience=2
+        ),
+        early_stopping_keep_best_param=False,
+    )
+    self.assertEqual(result.stop_reason, flax_train.StopReason.EARLY_STOPPING)
+    self.assertEqual(result.num_train_step, 3)
 
 
 if __name__ == "__main__":
