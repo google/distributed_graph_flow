@@ -16,7 +16,9 @@
   (`dgf.data.GraphSnapshots`), with a few snapshots in memory at a time. Slice
   `GraphSnapshots` without reading their graphs (e.g. `snapshots[:-10]`), and
   read only some of their features with the `schema_filter` argument of
-  `dgf.io.read_graph_snapshots`.
+  `dgf.io.read_graph_snapshots`. Snapshots in memory are reused across multiple
+  batches and replaced asynchronously from a prefetch buffer, which makes the
+  training faster.
 - Add GraphSAGE and GCN architectures (`architecture="graphsage"` and `architecture="gcn"`).
 - Add `model.analyze()` for feature importance and structural sensitivity analysis.
 - Add `dgf.sampling.BigQueryGraphSampler` and `dgf.sampling.create_bigquery_view_from_spanner` for BigQuery and Spanner Graph sampling.

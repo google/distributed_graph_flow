@@ -778,6 +778,44 @@ class SplitTrainValidSnapshotsTest(absltest.TestCase):
           self._snapshots(1), validation_ratio=0.1
       )
 
+  def test_prepare_datasets_uses_snapshot_reuse_only_for_training(self):
+    snapshots = self._snapshots(4)
+    train_dataset, valid_dataset = node_prediction_dataset.prepare_datasets(
+        graph=snapshots,
+        valid_graph=None,
+        schema=snapshots.schema,
+        target_nodeset="n1",
+        random_seed=42,
+        batch_size=2,
+        num_sampling_hops=1,
+        sampling_width=2,
+        verbose=0,
+        graph_format="auto",
+        validation_ratio=0.25,
+        train_seed_nodes=None,
+        valid_seed_nodes=None,
+        temporal_sampling=False,
+        nodeset_timestamp_features={},
+        edgeset_timestamp_features={},
+        num_valid_steps=None,
+        cache_valid_dataset=True,
+        cache_normalized_features=False,
+        cache_normalized_features_device="host",
+        sampling_plan=None,
+        padding_margin=0.0,
+        text_embedder="auto",
+        snapshot_reuse=5,
+    )
+    assert valid_dataset is not None
+    self.assertEqual(train_dataset.snapshot_reuse, 5)
+    self.assertEqual(
+        train_dataset.get_live().sample_generator.snapshot_reuse, 5
+    )
+    self.assertEqual(valid_dataset.snapshot_reuse, 1)
+    self.assertEqual(
+        valid_dataset.get_live().sample_generator.snapshot_reuse, 1
+    )
+
 
 class PrepareDatasetsTemporalStrategyTest(absltest.TestCase):
 

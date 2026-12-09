@@ -52,7 +52,17 @@ def _make_snapshots_sample_generator(
     batch_size: int,
     **kwargs,
 ) -> dataset.SampleGeneratorFromAnything:
-  """Returns a generator sampling the "N1" seed nodes of `snapshots`."""
+  """Returns a generator sampling the "N1" seed nodes of snapshots.
+
+  Unless set in kwargs, each snapshot is evicted after one batch-equivalent of
+  samples.
+
+  Args:
+    snapshots: The snapshots to sample.
+    batch_size: The number of seed nodes of a batch.
+    **kwargs: Other arguments of the SampleGeneratorFromAnything.
+  """
+  kwargs.setdefault("snapshot_reuse", 1)
   return dataset.SampleGeneratorFromAnything(
       graph=snapshots,
       schema=snapshots.schema,
@@ -575,7 +585,7 @@ class GraphSnapshotsTest(absltest.TestCase):
         )
     )
 
-  def test_batches_mix_the_nodes_of_consecutive_snapshots(self):
+  def test_batches_mix_the_nodes_of_active_snapshots(self):
     snapshots = _toy_snapshots(num_snapshots=4, num_n1_nodes=10)
     generator = _make_snapshots_sample_generator(
         snapshots,
@@ -590,18 +600,22 @@ class GraphSnapshotsTest(absltest.TestCase):
     batches = list(generator.batch_iterator())
     num_samples = len(list(generator.single_iterator()))
 
-    # Each batch has 2 nodes of a snapshot and 2 nodes of the next snapshot.
-    self.assertLen(batches, 3)
-    self.assertEqual(num_samples, 12)
+    # Snapshots 0 and 1 are each sampled 4 times across the first 2 batches,
+    # then evicted and replaced by snapshots 2 and 3 for the next 2 batches.
+    self.assertLen(batches, 4)
+    self.assertEqual(num_samples, 16)
     for batch_idx, batch in enumerate(batches):
       in_memory_graph_validate_lib.validate_graph(
           batch[0], snapshots.schema, raise_on_warning=False
       )
       seed_feature = self._seed_feature(batch)
       self.assertLen(seed_feature, 4)
-      self._assert_seeds_are_in_snapshot(seed_feature[:2], snapshots, batch_idx)
+      pair_start = (batch_idx // 2) * 2
       self._assert_seeds_are_in_snapshot(
-          seed_feature[2:], snapshots, batch_idx + 1
+          seed_feature[:2], snapshots, pair_start
+      )
+      self._assert_seeds_are_in_snapshot(
+          seed_feature[2:], snapshots, pair_start + 1
       )
 
   def test_without_shuffle_each_iteration_samples_the_same_seed_nodes(self):
@@ -624,32 +638,92 @@ class GraphSnapshotsTest(absltest.TestCase):
           self._seed_feature(first_batch), self._seed_feature(second_batch)
       )
 
-  def test_shuffle_makes_full_batches(self):
+  def test_shuffle_makes_full_batches_and_reuses_all_snapshots(self):
     snapshots = _toy_snapshots(num_snapshots=4, num_n1_nodes=10)
+    graphs = _RecordingGraphs(snapshots.graphs)
     generator = _make_snapshots_sample_generator(
-        snapshots,
+        dataclasses.replace(snapshots, graphs=graphs),
+        batch_size=8,
+        drop_remainder=True,
+        shuffle=True,
+        num_snapshots_per_batch=2,
+        snapshot_reuse=3,
+    )
+
+    batches = list(generator.batch_iterator())
+
+    self.assertGreaterEqual(len(batches), 4 * 3)
+    for batch in batches:
+      self.assertLen(self._seed_feature(batch), 8)
+    # Every snapshot is read once and sampled at least snapshot_reuse *
+    # batch_size times before eviction.
+    self.assertCountEqual(graphs.accessed_indices, [0, 1, 2, 3])
+    all_seeds = np.concatenate([self._seed_feature(b) for b in batches])
+    for index in range(4):
+      snapshot_seeds = snapshots.graphs[index].node_sets["N1"].features["f3"]
+      count = int(np.sum(np.isin(all_seeds, snapshot_seeds)))
+      self.assertGreaterEqual(count, 3 * 8)
+
+  def test_shuffle_prefetch_does_not_head_of_line_block(self):
+    snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
+    release = threading.Event()
+    blocked_first = False
+    lock = threading.Lock()
+
+    class _StragglerFirstGraphs(Sequence[in_memory_graph.InMemoryGraph]):
+
+      def __len__(self) -> int:
+        return len(snapshots)
+
+      def __getitem__(self, index):
+        nonlocal blocked_first
+        should_block = False
+        with lock:
+          if not blocked_first:
+            blocked_first = True
+            should_block = True
+        if should_block:
+          if not release.wait(timeout=30):
+            raise TimeoutError("Prefetch blocked on straggler snapshot.")
+        return snapshots.graphs[index]
+
+    generator = _make_snapshots_sample_generator(
+        dataclasses.replace(snapshots, graphs=_StragglerFirstGraphs()),
         batch_size=4,
         drop_remainder=True,
         shuffle=True,
         num_snapshots_per_batch=2,
     )
 
-    self.assertEqual(_num_seed_nodes_per_batch(generator), [4, 4, 4])
+    batch_iterator = generator.batch_iterator()
+    try:
+      # The other 2 snapshots fill the active pool while the first is blocked.
+      first_batch = next(batch_iterator)
+      self.assertLen(self._seed_feature(first_batch), 4)
+    finally:
+      release.set()
+      batch_iterator.close()  # pyrefly: ignore[missing-attribute]
 
-  def test_fewer_snapshots_than_in_a_batch_make_a_single_batch(self):
+  def test_fewer_snapshots_than_in_a_batch_samples_all_snapshots(self):
     snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
     generator = _make_snapshots_sample_generator(
         snapshots, batch_size=4, drop_remainder=True, shuffle=False
     )
 
-    (batch,) = generator.batch_iterator()
+    batches = list(generator.batch_iterator())
 
-    # The 4 nodes of the batch are split between the 3 snapshots.
-    seed_feature = self._seed_feature(batch)
-    self.assertLen(seed_feature, 4)
-    self._assert_seeds_are_in_snapshot(seed_feature[:2], snapshots, 0)
-    self._assert_seeds_are_in_snapshot(seed_feature[2:3], snapshots, 1)
-    self._assert_seeds_are_in_snapshot(seed_feature[3:], snapshots, 2)
+    # Each of the 3 snapshots contributes 4 samples across 3 batches.
+    self.assertLen(batches, 3)
+    for batch_idx in (0, 1):
+      seed_feature = self._seed_feature(batches[batch_idx])
+      self.assertLen(seed_feature, 4)
+      self._assert_seeds_are_in_snapshot(seed_feature[:2], snapshots, 0)
+      self._assert_seeds_are_in_snapshot(seed_feature[2:3], snapshots, 1)
+      self._assert_seeds_are_in_snapshot(seed_feature[3:], snapshots, 2)
+    last_seed_feature = self._seed_feature(batches[2])
+    self.assertLen(last_seed_feature, 4)
+    self._assert_seeds_are_in_snapshot(last_seed_feature[:2], snapshots, 1)
+    self._assert_seeds_are_in_snapshot(last_seed_feature[2:], snapshots, 2)
 
   def test_batch_smaller_than_the_snapshots_per_batch_samples_all_snapshots(
       self,
@@ -665,15 +739,78 @@ class GraphSnapshotsTest(absltest.TestCase):
 
     batches = list(generator.batch_iterator())
 
-    # Each batch has 1 node of a snapshot and 1 node of the next snapshot.
-    self.assertLen(batches, 3)
+    # Pool size is capped at batch_size (2): snapshots 0 and 1 are sampled in
+    # the first 2 batches, then replaced by snapshots 2 and 3.
+    self.assertLen(batches, 4)
     for batch_idx, batch in enumerate(batches):
       seed_feature = self._seed_feature(batch)
       self.assertLen(seed_feature, 2)
-      self._assert_seeds_are_in_snapshot(seed_feature[:1], snapshots, batch_idx)
+      pair_start = (batch_idx // 2) * 2
       self._assert_seeds_are_in_snapshot(
-          seed_feature[1:], snapshots, batch_idx + 1
+          seed_feature[:1], snapshots, pair_start
       )
+      self._assert_seeds_are_in_snapshot(
+          seed_feature[1:], snapshots, pair_start + 1
+      )
+
+  def test_snapshot_reuse_samples_each_snapshot_before_eviction(self):
+    snapshots = _toy_snapshots(num_snapshots=4, num_n1_nodes=10)
+    graphs = _RecordingGraphs(snapshots.graphs)
+    generator = _make_snapshots_sample_generator(
+        dataclasses.replace(snapshots, graphs=graphs),
+        batch_size=4,
+        drop_remainder=False,
+        shuffle=False,
+        num_snapshots_per_batch=2,
+        snapshot_reuse=3,
+    )
+
+    batches = list(generator.batch_iterator())
+
+    # Snapshots 0 and 1 each get 3 * 4 = 12 samples across 6 batches, then
+    # snapshots 2 and 3 get 12 samples across the next 6 batches.
+    self.assertLen(batches, 12)
+    for batch_idx, batch in enumerate(batches):
+      seed_feature = self._seed_feature(batch)
+      self.assertLen(seed_feature, 4)
+      pair_start = (batch_idx // 6) * 2
+      self._assert_seeds_are_in_snapshot(
+          seed_feature[:2], snapshots, pair_start
+      )
+      self._assert_seeds_are_in_snapshot(
+          seed_feature[2:], snapshots, pair_start + 1
+      )
+    # Each snapshot is read once.
+    self.assertCountEqual(graphs.accessed_indices, [0, 1, 2, 3])
+
+  def test_snapshot_reuse_with_fewer_snapshots_than_in_a_batch(self):
+    snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
+    generator = _make_snapshots_sample_generator(
+        snapshots,
+        batch_size=4,
+        drop_remainder=True,
+        shuffle=False,
+        snapshot_reuse=2,
+    )
+
+    self.assertEqual(_num_seed_nodes_per_batch(generator), [4] * 6)
+
+  def test_default_snapshot_reuse(self):
+    snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
+    generator = dataset.SampleGeneratorFromAnything(
+        graph=snapshots,
+        schema=snapshots.schema,
+        batch_size=4,
+        seed_node_idxs=None,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="N1"
+        ),
+        drop_remainder=True,
+        shuffle=False,
+    )
+
+    self.assertEqual(generator.snapshot_reuse, 8)
+    self.assertLen(_num_seed_nodes_per_batch(generator), 3 * 8)
 
   def test_snapshot_with_fewer_nodes_than_samples_fills_the_batch(self):
     snapshots = _toy_snapshots(num_snapshots=2, num_n1_nodes=3)
@@ -681,7 +818,9 @@ class GraphSnapshotsTest(absltest.TestCase):
         snapshots, batch_size=8, drop_remainder=True, shuffle=True
     )
 
-    self.assertEqual(_num_seed_nodes_per_batch(generator), [8])
+    batch_sizes = _num_seed_nodes_per_batch(generator)
+    self.assertGreaterEqual(len(batch_sizes), 2)
+    self.assertEqual(batch_sizes, [8] * len(batch_sizes))
 
   def test_snapshot_without_seed_nodes_is_not_sampled(self):
     snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
@@ -714,11 +853,12 @@ class GraphSnapshotsTest(absltest.TestCase):
         shuffle=False,
     )
 
-    (batch,) = generator.batch_iterator()
-
-    seed_feature = self._seed_feature(batch)
-    self._assert_seeds_are_in_snapshot(seed_feature[:2], snapshots, 0)
-    self._assert_seeds_are_in_snapshot(seed_feature[2:], snapshots, 2)
+    batches = list(generator.batch_iterator())
+    self.assertLen(batches, 2)
+    for batch in batches:
+      seed_feature = self._seed_feature(batch)
+      self._assert_seeds_are_in_snapshot(seed_feature[:2], snapshots, 0)
+      self._assert_seeds_are_in_snapshot(seed_feature[2:], snapshots, 2)
 
   def test_reads_each_snapshot_once_per_iteration(self):
     snapshots = _toy_snapshots(num_snapshots=3, num_n1_nodes=10)
@@ -756,7 +896,7 @@ class GraphSnapshotsTest(absltest.TestCase):
         shuffle=False,
     )
 
-    self.assertEqual(_num_seed_nodes_per_batch(generator), [4])
+    self.assertEqual(_num_seed_nodes_per_batch(generator), [4, 4])
 
   def test_stopping_the_iteration_early_does_not_block(self):
     snapshots = _toy_snapshots(num_snapshots=6, num_n1_nodes=10)
@@ -783,6 +923,19 @@ class GraphSnapshotsTest(absltest.TestCase):
           drop_remainder=False,
           shuffle=False,
           num_snapshots_per_batch=0,
+      )
+
+  def test_non_positive_snapshot_reuse_raises(self):
+    snapshots = _toy_snapshots(num_snapshots=2, num_n1_nodes=10)
+    with self.assertRaisesRegex(
+        ValueError, "snapshot_reuse must be positive"
+    ):
+      _make_snapshots_sample_generator(
+          snapshots,
+          batch_size=4,
+          drop_remainder=False,
+          shuffle=False,
+          snapshot_reuse=0,
       )
 
   def test_seed_node_idxs_raises(self):

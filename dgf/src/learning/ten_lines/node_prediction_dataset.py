@@ -154,6 +154,9 @@ class GNNDatasetPreparator:
       over seed nodes only rather than all sampled neighbor nodes.
     num_snapshots_per_batch: For graph snapshots, the number of snapshots whose
       nodes are mixed in each batch (capped at batch_size).
+    snapshot_reuse: For graph snapshots, the number of batch-equivalents
+      (snapshot_reuse * batch_size seed nodes) sampled from each snapshot before
+      it is evicted and replaced by the next snapshot.
   """
 
   # Required arguments
@@ -186,6 +189,7 @@ class GNNDatasetPreparator:
   padding_margin: float = 0.1
   target_column: str | None = None
   num_snapshots_per_batch: int = dataset.DEFAULT_NUM_SNAPSHOTS_PER_BATCH
+  snapshot_reuse: int = 8
 
   # The is_prepared data computed by the `prepare()` method.
   live: LiveData | None = dataclasses.field(init=False, default=None)
@@ -248,6 +252,7 @@ class GNNDatasetPreparator:
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
         num_snapshots_per_batch=self.num_snapshots_per_batch,
+        snapshot_reuse=self.snapshot_reuse,
     )
 
     # If the normalizer requires seed_timestamps or the schema has timeseries
@@ -325,6 +330,7 @@ class GNNDatasetPreparator:
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
         num_snapshots_per_batch=self.num_snapshots_per_batch,
+        snapshot_reuse=self.snapshot_reuse,
     )
 
     target_nodeset = sample_generator.sampling_config.root.nodeset  # pyrefly: ignore[missing-attribute]
@@ -798,6 +804,7 @@ def prepare_datasets(
     keep_raw_features: set[tuple[str, str]] | None = None,
     target_column: str | None = None,
     num_snapshots_per_batch: int = dataset.DEFAULT_NUM_SNAPSHOTS_PER_BATCH,
+    snapshot_reuse: int = 8,
 ) -> tuple[GNNDatasetPreparator, GNNDatasetPreparator | None]:
   """Prepares the training dataset by sampling, normalizing, and padding."""
   if (
@@ -902,6 +909,7 @@ def prepare_datasets(
       graph=graph,
       seed_node_idxs=train_seed_node_idxs,
       shuffle=True,
+      snapshot_reuse=snapshot_reuse,
       **common_kwargs,
   )
   train_dataset.prepare()
@@ -911,6 +919,7 @@ def prepare_datasets(
       seed_node_idxs=valid_seed_node_idxs,
       shuffle=not cache_valid_dataset,
       split_overflow_padding_error=True,
+      snapshot_reuse=1,
       **common_kwargs,
   )
   valid_dataset.prepare_from_existing_one(train_dataset)
