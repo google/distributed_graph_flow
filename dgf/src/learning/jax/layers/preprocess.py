@@ -26,10 +26,6 @@ The main layers are:
     producing named embedding and mask feature arrays alongside their schemas.
   - EmbedGraph: Applies EmbedFeatureSet to all node sets within a graph,
     producing a graph with embedded node features.
-  - EmbedAndHomogenizeGraph: Embeds features for all node sets and then
-    homogenizes the graph structure. This means all node sets are merged into a
-    single node set, and all edge sets are merged into a single edge set. This
-    is useful for models that expect a homogeneous graph input.
 
 
 All the layers follow the 3 steps:
@@ -47,10 +43,8 @@ from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers import message_passing_ops
-from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.jax.layers import timeseries_cnn
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
-from dgf.src.transform import homogenize as homogenize_lib
 from dgf.src.util import log
 import flax.linen as nn
 import jax
@@ -823,14 +817,12 @@ class EmbedGraphConfig(common.ArchitectureProvider):
 
 
 class EmbedGraph(nn.Module):
-  """Compute a fixed sized dense embedding for all the features in a graph.
-
-  Unlike "EmbedAndHomogenizeGraph", "EmbedGraph" does not homogenize the nodes.
+  """Computes a fixed sized dense embedding for all the features in a graph.
 
   Attributes:
     config: The configuration for this layer.
-    schema: A `schema_lib.GraphSchema` object defining the expected graph
-      structure and features.
+    schema: A GraphSchema object defining the expected graph structure and
+      features.
   """
 
   config: EmbedGraphConfig
@@ -877,215 +869,3 @@ class EmbedGraph(nn.Module):
         node_sets=new_nodesets,
         edge_sets=graph.edge_sets,
     )
-
-
-@dataclasses.dataclass
-class EmbedAndHomogenizeGraphConfig:
-  """Config for EmbedAndHomogenizeGraph.
-
-  See "EmbedAndHomogenizeGraph" class for details.
-
-  Attributes:
-    target_nodeset: The name of the nodeset that contains the seed nodes.
-    node_embedding_dim: The dimension of the node embeddings in the output
-      homogeneous graph.
-    node_type_dim: The dimension of the node type embeddings.
-    categorical_feature_embedding_dim: The dimension of the embedding for
-      categorical features.
-    ignore_target_nodeset_features: A set of feature names to ignore in the
-      target nodeset.
-    node_embedding: Module applied to each nodeset to convert the feature value
-      + type encoding into a consistent shaped embedding across all the
-      nodesets.
-  """
-
-  target_nodeset: str
-  node_embedding_dim: int = 64
-  node_type_dim: int = 16
-  categorical_feature_embedding_dim: int = 64
-  ignore_target_nodeset_features: list[str] = dataclasses.field(
-      default_factory=list
-  )
-  node_embedding: common.BuildableModule | None = layer_registry.field(
-      default=None
-  )
-
-  def __post_init__(self):
-    if self.node_embedding is None:
-      self.node_embedding = standard.ingest_feature(
-          dims=self.node_embedding_dim
-      )
-
-  def make(
-      self, schema: schema_lib.GraphSchema, name: str | None = None
-  ) -> "EmbedAndHomogenizeGraph":
-    return EmbedAndHomogenizeGraph(config=self, schema=schema, name=name)
-
-
-class EmbedAndHomogenizeGraph(nn.Module):
-  """Convert a heterogeneous graph into a homogeneous one.
-
-  This module takes a heterogeneous graph and transforms it into a single
-  homogeneous graph structure suitable for models that operate on homogeneous
-  graphs.
-
-  Operations:
-    - For each nodeset, all its static and timeseries sequence features are
-      first processed into a dense embedding using `EmbedFeatureSet`.
-    - The combined embedding is then projected to a fixed size
-      `node_embedding_dim` using a dense layer.
-    - A learned, nodeset-specific type encoding is added to the
-      embedding.
-    - All nodesets are merged into a single homogeneous nodeset.
-    - All edgesets are merged into a single homogeneous edgeset.
-    - The input `seed_node_idxs`, which are indices within the `target_nodeset`,
-      are mapped to their corresponding indices in the output homogeneous
-      nodeset.
-
-  Usage example:
-
-  ```python
-    class MyModel(nn.Module):
-
-    body: gnn_lib.MPNN
-    head: classification_lib.ClassificationHead
-    config: CoreModelConfig
-
-    @nn.compact
-    def __call__(self, batch: Batch, training: bool):
-      graph, seed_node_idxs = batch
-      homogenize_layer = jax_layer.EmbedAndHomogenizeGraph(
-        schema=self.schema,
-        target_nodeset=self.config.target_nodeset,
-        node_embedding_dim=self.config.node_embedding_dim,
-      )
-      homo_graph, homoe_nodeset_offsets = homogenize_layer(
-          graph, seed_node_idxs, training=training
-      )
-      homo_schema = homogenize_layer.output_schema
-      assert homo_schema is not None
-
-      # Example of application: Convert the graph to a SD graph.
-      sd_graph = sparse_deferred_lib.jax_graph_to_sparse_deferred_struct(
-        homo_graph, homo_schema)
-  ```
-  """
-
-  config: EmbedAndHomogenizeGraphConfig
-  schema: schema_lib.GraphSchema
-
-  output_schema: int = dataclasses.field(init=False)
-
-  def __post_init__(self):
-
-    projected_nodeset_schemas = {}
-    for nodeset_name, nodeset_schema in self.schema.node_sets.items():
-      projected_nodeset_schemas[nodeset_name] = schema_lib.NodeSchema(
-          features={
-              "initial_state": schema_lib.FeatureSchema(
-                  format=schema_lib.FeatureFormat.FLOAT_32,
-                  semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                  shape=(self.config.node_embedding_dim,),
-              )
-          }
-      )
-    projected_edgeset_schemas = {}
-    for edgeset_name, edgeset_schema in self.schema.edge_sets.items():
-      # TODO(gbm) Add support for edgeset features.
-      projected_edgeset_schemas[edgeset_name] = schema_lib.EdgeSchema(
-          source=edgeset_schema.source,
-          target=edgeset_schema.target,
-          features={},
-      )
-    projected_schema = schema_lib.GraphSchema(
-        node_sets=projected_nodeset_schemas,
-        edge_sets=projected_edgeset_schemas,
-    )
-
-    self._homogenizer = homogenize_lib.Homogenizer(projected_schema)
-    self.output_schema = self._homogenizer.output_schema()  # pyrefly: ignore[bad-assignment]
-    super().__post_init__()
-
-  @nn.compact
-  def __call__(
-      self,
-      graph: jax_in_memory_graph.JaxInMemoryGraph,
-      seed_node_idxs: jnp.ndarray,
-      training: bool,
-  ):
-
-    nodeset_type_embs = nn.Embed(
-        num_embeddings=len(self.schema.node_sets),
-        features=self.config.node_type_dim,
-        name="node_type_embedding",
-    )
-
-    process_nodesets = {}
-    for nodeset_idx, nodeset_name in enumerate(
-        sorted(self.schema.node_sets.keys())
-    ):
-      nodeset_schema = self.schema.node_sets[nodeset_name]
-      nodeset_value = graph.node_sets[nodeset_name]
-
-      # Remove ignored features
-      featureset_schema = nodeset_schema.features
-      if nodeset_name == self.config.target_nodeset:
-        # Filter ignored features.
-        featureset_schema = {
-            feature_name: feature_schema
-            for feature_name, feature_schema in featureset_schema.items()
-            if feature_name not in self.config.ignore_target_nodeset_features
-        }
-
-      # Project all the feature values into a dense embedding.
-      feature_embedder = EmbedFeatureSetConfig(
-          categorical_feature_embedding_dim=self.config.categorical_feature_embedding_dim
-      ).make(
-          schema=featureset_schema,
-          name=f"nodeset_feature_embedder_{nodeset_name}",
-      )
-      feature_embedding = feature_embedder(
-          nodeset_value.features, training=training
-      )
-
-      # Get the nodeset type encoding embedding.
-      nodeset_types = jnp.tile(nodeset_idx, (nodeset_value.num_nodes,))
-      nodeset_type_encoding = nodeset_type_embs(nodeset_types)
-
-      if feature_embedding is None:
-        # The node has no features, so its initial state is simply the nodeset
-        # type embedding.
-        node_embedding = nodeset_type_encoding
-      else:
-        # Concatenate the type and feature embedding.
-        node_embedding = jnp.concatenate(
-            [feature_embedding, nodeset_type_encoding],
-            axis=-1,
-        )
-
-      assert self.config.node_embedding is not None
-      node_embedding = self.config.node_embedding.make()(node_embedding)
-
-      if node_embedding.shape[-1] != self.config.node_embedding_dim:
-        raise ValueError(
-            "The output dimension of the node embedding module must be equal"
-            f" to node_embedding_dim, but got {node_embedding.shape[-1]} and"
-            f" {self.config.node_embedding_dim} respectively."
-        )
-
-      process_nodesets[nodeset_name] = jax_in_memory_graph.JaxInMemoryNodeSet(
-          features={"initial_state": node_embedding},
-          num_nodes=nodeset_value.num_nodes,
-      )
-
-    # TODO(gbm): Add support for edgeset features.
-    processed_graph = jax_in_memory_graph.JaxInMemoryGraph(
-        node_sets=process_nodesets,
-        edge_sets=graph.edge_sets,
-    )
-
-    homo_graph, homo_nodeset_offsets = self._homogenizer(processed_graph)
-    homo_seed_node_idxs = (
-        seed_node_idxs + homo_nodeset_offsets[self.config.target_nodeset]
-    )
-    return homo_graph, homo_seed_node_idxs

@@ -214,8 +214,6 @@ Flax modules implementing low level GNN operations.
 *   [`dgf.jax.layers.Combine`](api/dgf-jax-layers.md#section-combine): How the node embedding is combined with the aggregated messages.
 *   [`dgf.jax.layers.ConditionalGIN`](api/dgf-jax-layers.md#section-conditionalgin): Homogeneous Conditional GIN with a labeling trick.
 *   [`dgf.jax.layers.DotProductAttentionConfig`](api/dgf-jax-layers.md#section-dotproductattentionconfig): Relation-aware scaled dot-product attention.
-*   [`dgf.jax.layers.EmbedAndHomogenizeGraph`](api/dgf-jax-layers.md#section-embedandhomogenizegraph): Convert a heterogeneous graph into a homogeneous one.
-*   [`dgf.jax.layers.EmbedAndHomogenizeGraphConfig`](api/dgf-jax-layers.md#section-embedandhomogenizegraphconfig): Config for EmbedAndHomogenizeGraph.
 *   [`dgf.jax.layers.EmbedFeatureGroups`](api/dgf-jax-layers.md#section-embedfeaturegroups): Computes embeddings for static features and timeseries sequence groups.
 *   [`dgf.jax.layers.EmbedFeatureGroupsConfig`](api/dgf-jax-layers.md#section-embedfeaturegroupsconfig): Configuration for the EmbedFeatureGroups layer.
 *   [`dgf.jax.layers.EmbedFeatureSet`](api/dgf-jax-layers.md#section-embedfeatureset): Computes a fixed sized dense embedding for static and timeseries feature values.

@@ -32,16 +32,6 @@ py_library(
 )
 
 py_library(
-    name = "flax_gnn",
-    srcs = ["flax_gnn.py"],
-    deps = [
-        ":common",
-        # flax:core dep,
-        # frozendict dep,
-    ],
-)
-
-py_library(
     name = "test_utils",
     srcs = ["test_utils.py"],
     deps = [
@@ -78,18 +68,6 @@ py_library(
     ],
 )
 
-py_library(
-    name = "message_passing",
-    srcs = ["message_passing.py"],
-    deps = [
-        # sparse_deferred",
-        # sparse_deferred/jax",
-        "//dgf/src/data:jax_in_memory_graph",
-        "//dgf/src/data:schema",
-        # jax dep,
-    ],
-)
-
 # Test
 # ====
 
@@ -102,21 +80,6 @@ py_test(
         # absl/testing:parameterized dep,
         # chex dep,
         # jax dep,
-    ],
-)
-
-py_test(
-    name = "flax_gnn_test",
-    srcs = ["flax_gnn_test.py"],
-    deps = [
-        ":flax_gnn",
-        ":test_utils",
-        # sparse_deferred/structs:graph_struct",
-        # absl/testing:absltest dep,
-        "//dgf/src/learning/jax/layers:homo_gnn_sparse_deferred",
-        # flax:core dep,
-        # jax dep,
-        # numpy dep,
     ],
 )
 
@@ -143,17 +106,5 @@ py_test(
         # numpy dep,
         # optax dep,
         # orbax/checkpoint dep,
-    ],
-)
-
-py_test(
-    name = "message_passing_test",
-    srcs = ["message_passing_test.py"],
-    deps = [
-        ":message_passing",
-        # absl/testing:absltest dep,
-        # absl/testing:parameterized dep,
-        "//dgf/src/util:test_util",
-        # jax dep,
     ],
 )

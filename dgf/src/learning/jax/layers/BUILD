@@ -81,13 +81,11 @@ py_library(
     deps = [
         ":message_passing_ops",
         ":registry",
-        ":standard",
         ":timeseries_cnn",
         # dataclasses_json dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/learning/jax:common",
-        "//dgf/src/transform:homogenize",
         "//dgf/src/util:log",
         # flax:core dep,
         # jax dep,
@@ -102,7 +100,6 @@ py_library(
         # dataclasses_json dep,
         "//dgf/src/learning/jax:common",
         # flax:core dep,
-        # jax dep,
         # jaxtyping dep,
     ],
 )

@@ -22,13 +22,6 @@ import jax.numpy as jnp
 
 class ResidualMlpTest(absltest.TestCase):
 
-  def test_basic(self):
-    mlp = residual_mlp.ResidualMLP(hidden_dim=8, output_dim=12)
-    dummy_input = jnp.ones((4, 8))
-    params = mlp.init(jax.random.PRNGKey(42), dummy_input)
-    output = mlp.apply(params, dummy_input)
-    self.assertEqual(output.shape, (4, 12))
-
   def test_residual_mlp_v2(self):
     mlp = residual_mlp.ResidualMLPV2Config(dims=16, num_layers=2).make()
     dummy_input = jnp.ones((4, 8))

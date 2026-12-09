@@ -20,12 +20,6 @@ hide:
 ## dgf.jax.layers.DotProductAttentionConfig  # {: #section-dotproductattentionconfig}
 ::: dgf.jax.layers.DotProductAttentionConfig
 
-## dgf.jax.layers.EmbedAndHomogenizeGraph  # {: #section-embedandhomogenizegraph}
-::: dgf.jax.layers.EmbedAndHomogenizeGraph
-
-## dgf.jax.layers.EmbedAndHomogenizeGraphConfig  # {: #section-embedandhomogenizegraphconfig}
-::: dgf.jax.layers.EmbedAndHomogenizeGraphConfig
-
 ## dgf.jax.layers.EmbedFeatureGroups  # {: #section-embedfeaturegroups}
 ::: dgf.jax.layers.EmbedFeatureGroups
 

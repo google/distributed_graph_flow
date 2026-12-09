@@ -16,9 +16,6 @@
 
 # pylint: disable=unused-import,g-importing-member,g-import-not-at-top,g-bad-import-order,reimported,disable=attribute-error
 
-from dgf.src.learning.jax.layers.preprocess import EmbedAndHomogenizeGraphConfig
-from dgf.src.learning.jax.layers.preprocess import EmbedAndHomogenizeGraph
-
 from dgf.src.learning.jax.layers.preprocess import EmbedFeatureSetConfig
 from dgf.src.learning.jax.layers.preprocess import EmbedFeatureSet
 

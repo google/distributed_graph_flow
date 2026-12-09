@@ -70,13 +70,6 @@ class StopReason(enum.Enum):
   DATASET_EXHAUSTED = "dataset_exhausted"
 
 
-class BuildableModule(Protocol):
-  """Protocol for objects that define a `make` function and returns nn.Module."""
-
-  def make(self) -> nn.Module:
-    ...
-
-
 class GenericLayer(Protocol):
   """Protocol for objects that define a `make` function and returns nn.Module."""
 

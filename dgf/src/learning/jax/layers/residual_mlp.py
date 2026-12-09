@@ -19,49 +19,7 @@ import dataclasses_json
 from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
 import flax.linen as nn
-import jax.numpy as jnp
 import jaxtyping as jt
-
-
-class ResidualMLP(nn.Module):
-  """A simple Residual MLP."""
-
-  hidden_dim: int
-  output_dim: int
-  use_bias: bool = True
-  activation = "relu"
-  dropout_rate: float = common.DEFAULT_DROPOUT_RATE
-  matrix_dtype: jnp.dtype = common.DEFAULT_MATRIX_PRECISION
-  norm_dtype: jnp.dtype = common.DEFAULT_POINTWISE_NORM_PRECISION
-  name_prefix: str = "residual_mlp"
-
-  def setup(self):
-    self.activation = common.get_activation(self.activation)  # pyrefly: ignore[bad-assignment]
-
-    self.hidden_layer = nn.Dense(
-        features=self.hidden_dim,
-        use_bias=self.use_bias,
-        name=f"{self.name_prefix}/dense/hidden_layer",
-    )
-    self.output_layer = nn.Dense(
-        features=self.output_dim,
-        use_bias=self.use_bias,
-        name=f"{self.name_prefix}/dense/output_layer",
-    )
-
-    # Projects the input into the hidden state w/o activation for residual.
-    self.residual_layer = nn.Dense(
-        features=self.output_dim,
-        use_bias=self.use_bias,
-        name=f"{self.name_prefix}/dense/residual_layer",
-    )
-
-  def __call__(
-      self, x: jt.Float[jt.Array, "... D"], training: bool = False
-  ) -> jt.Float[jt.Array, "... D"]:
-    return self.output_layer(
-        self.activation(self.hidden_layer(x))  # pyrefly: ignore[not-callable]
-    ) + self.residual_layer(x)
 
 
 @layer_registry.register
