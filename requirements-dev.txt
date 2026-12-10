@@ -9,6 +9,9 @@ tf-keras
 # clu.metric_writers imports TensorFlow.
 clu
 tensorflow-hub
+# tensorflow-hub imports pkg_resources, which setuptools removed in 82.0 and
+# which Python 3.12+ virtual environments do not install by default.
+setuptools<82
 tensorflow-text
 keras-hub
 # jax>=0.11 exports StableHLO artifacts (e.g. `vhlo.custom_call_v2`) that
