@@ -119,3 +119,34 @@ jobs:
           # A re-run on the same day finds the version already published.
           skip-existing: true
           print-hash: true
+
+  # Opens a GitHub issue (or comments on the open one) when the scheduled
+  # nightly fails. GitHub emails the watchers of the repository.
+  report-failure:
+    name: Report failure
+    needs: [check, build, publish]
+    if: ${{ (failure() || cancelled()) && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Nightly build is broken
+          BODY: The nightly build of ${{ github.sha }} failed, see ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Restrict lookup to issues opened by github-actions[bot] with an
+          # exact title match (using the REST API because gh issue list has
+          # known quirks filtering by the github-actions app/bot actor).
+          NUMBER=$(gh api --method GET "repos/${GH_REPO}/issues" \
+            -f state=open -f creator='github-actions[bot]' -f per_page=100 \
+            --paginate \
+            --jq '.[] | select(.pull_request == null and .user.login == "github-actions[bot]" and .title == env.TITLE) | .number' \
+            | awk 'NR==1')
+          if [ -n "${NUMBER}" ]; then
+            gh issue comment "${NUMBER}" --body "${BODY}"
+          else
+            gh issue create --title "${TITLE}" --body "${BODY}"
+          fi
