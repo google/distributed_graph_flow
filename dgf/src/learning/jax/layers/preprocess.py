@@ -36,7 +36,9 @@ All the layers follow the 3 steps:
 """
 
 import collections
+from collections.abc import Sequence
 import dataclasses
+import math
 from typing import Protocol
 import dataclasses_json
 from dgf.src.data import jax_in_memory_graph
@@ -94,6 +96,150 @@ def _group_timeseries_features(
   )
 
 
+def _concat_last_axis(arrays: Sequence[jax.Array]) -> jax.Array:
+  """Concatenates non-empty arrays along their last axis."""
+  return arrays[0] if len(arrays) == 1 else jnp.concatenate(arrays, axis=-1)
+
+
+def _static_embedding_dim(feature_schema: schema_lib.FeatureSchema) -> int:
+  """Gets the static width of a non-timeseries EMBEDDING feature."""
+  shape = feature_schema.shape
+  if shape is not None and len(shape) > 0 and shape[0] is not None:
+    return shape[0]
+  return 1
+
+
+def _uniform_range_init(minval: float, maxval: float):
+  """Returns a Flax initializer drawing uniformly from [minval, maxval)."""
+
+  def _init(key, shape, dtype=jnp.float32):
+    return jax.random.uniform(
+        key, shape, dtype=dtype, minval=minval, maxval=maxval
+    )
+
+  return _init
+
+
+@dataclasses_json.dataclass_json
+@dataclasses.dataclass
+class PBLDConfig:
+  """Configuration for batched Periodic-Bias-Linear-DenseNet (PBLD) embeddings.
+
+  Each scalar numerical feature x is mapped to cos(2 * pi * x * w1 + b1) with
+  num_frequencies learned frequencies and phases, linearly projected to
+  effective_dim - 1 channels (with optional activation), and concatenated with
+  the raw scalar x. Frequencies w1 use normal(stddev=frequency_scale); phases b1
+  use uniform(-pi, pi); projection weights and biases use
+  uniform(-1 / sqrt(num_frequencies), 1 / sqrt(num_frequencies)).
+
+  Attributes:
+    num_frequencies: Number of periodic frequencies per scalar feature.
+    embedding_dim: Target output width per scalar feature including raw x.
+      Must be at least 2 (1 raw scalar plus at least 1 periodic channel).
+    frequency_scale: Standard deviation for initializing frequencies.
+    activation: Optional activation applied after the linear projection.
+    max_total_dim: Optional cap on total PBLD output width across all scalar
+      numerical features in a feature set. When the cap forces the per-feature
+      width down to 1, the periodic projection is bypassed.
+  """
+
+  num_frequencies: int = 16
+  embedding_dim: int = 8
+  frequency_scale: float = 0.5
+  activation: str | None = "silu"
+  max_total_dim: int | None = 512
+
+  def __post_init__(self):
+    if self.num_frequencies <= 0:
+      raise ValueError(
+          f"num_frequencies must be positive, got {self.num_frequencies}."
+      )
+    if self.embedding_dim < 2:
+      raise ValueError(
+          "embedding_dim must be at least 2 (1 raw scalar plus at least 1"
+          " periodic channel); pass pbld=None to disable PBLD, got"
+          f" {self.embedding_dim}."
+      )
+    if not math.isfinite(self.frequency_scale) or self.frequency_scale <= 0.0:
+      raise ValueError(
+          "frequency_scale must be finite and positive, got"
+          f" {self.frequency_scale}."
+      )
+    if self.max_total_dim is not None and self.max_total_dim <= 0:
+      raise ValueError(
+          f"max_total_dim must be positive or None, got {self.max_total_dim}."
+      )
+    if self.activation is not None:
+      common.get_activation(self.activation)
+
+  def effective_dim(self, num_scalars: int) -> int:
+    """Computes per-feature PBLD output width under max_total_dim."""
+    if num_scalars <= 0:
+      return 1
+    if self.max_total_dim is None:
+      return self.embedding_dim
+    return max(1, min(self.embedding_dim, self.max_total_dim // num_scalars))
+
+  def architecture(self) -> str:
+    """Gets a concise summary string for this PBLD configuration."""
+    desc = (
+        f"pbld=(freq={self.num_frequencies}, dim={self.embedding_dim},"
+        f" scale={self.frequency_scale:g}"
+    )
+    if self.activation is not None:
+      desc += f", act={self.activation}"
+    if self.max_total_dim is not None:
+      desc += f", max={self.max_total_dim}"
+    return desc + ")"
+
+
+class _BatchedPBLDEmbedding(nn.Module):
+  """Vectorized batched periodic embedding for scalar numerical features."""
+
+  config: PBLDConfig
+  projected_dim: int
+
+  @nn.compact
+  def __call__(self, x: jax.Array) -> jax.Array:
+    num_features = x.shape[1]
+    num_freq = self.config.num_frequencies
+    bound = 1.0 / math.sqrt(num_freq)
+    w1 = self.param(
+        "w1",
+        nn.initializers.normal(stddev=self.config.frequency_scale),
+        (num_features, num_freq),
+        jnp.float32,
+    )
+    b1 = self.param(
+        "b1",
+        _uniform_range_init(-math.pi, math.pi),
+        (num_features, num_freq),
+        jnp.float32,
+    )
+    w2 = self.param(
+        "w2",
+        _uniform_range_init(-bound, bound),
+        (num_features, num_freq, self.projected_dim),
+        jnp.float32,
+    )
+    b2 = self.param(
+        "b2",
+        _uniform_range_init(-bound, bound),
+        (num_features, self.projected_dim),
+        jnp.float32,
+    )
+    periodic = jnp.cos(
+        (2.0 * jnp.pi) * x[:, :, None] * w1[None, :, :] + b1[None, :, :]
+    )
+    projected = jnp.einsum("bnf,nfd->bnd", periodic, w2) + b2[None, :, :]
+    if self.config.activation is not None:
+      projected = common.get_activation(self.config.activation)(projected)
+    return jnp.concatenate(
+        [projected.reshape(x.shape[0], num_features * self.projected_dim), x],
+        axis=-1,
+    )
+
+
 @dataclasses.dataclass
 class EmbedFeatureGroupsConfig:
   """Configuration for the EmbedFeatureGroups layer.
@@ -102,13 +248,16 @@ class EmbedFeatureGroupsConfig:
     categorical_feature_embedding_dim: The dimension of the embedding for
       categorical features.
     normalize_embeddings: Whether to apply LayerNorm to concatenated static
-      EMBEDDING features when their total dimension is greater than 1. When
-      True, static EMBEDDING features are grouped before categorical embeddings
-      in the concatenated output.
+      EMBEDDING features when their total dimension is greater than 1. When pbld
+      is set, LayerNorm is applied only to multi-dimensional vector embeddings
+      (dim > 1), leaving PBLD scalar outputs unnormalized.
+    pbld: Optional PBLD configuration for scalar (dim == 1) static EMBEDDING
+      features.
   """
 
   categorical_feature_embedding_dim: int = 64
   normalize_embeddings: bool = False
+  pbld: PBLDConfig | None = None
 
   def make(
       self, schema: schema_lib.FeatureSetSchema, name: str | None = None
@@ -122,7 +271,9 @@ class EmbedFeatureGroupsConfig:
     output_schemas = {}
 
     # 1. Static features
-    num_static_dims = 0
+    num_scalar_embeddings = 0
+    num_vector_dims = 0
+    num_cat_dims = 0
     for feature_name, feature_schema in schema.items():
       if (
           feature_schema.is_timeseries
@@ -130,19 +281,27 @@ class EmbedFeatureGroupsConfig:
       ):
         continue
       if feature_schema.semantic == schema_lib.FeatureSemantic.EMBEDDING:
-        shape = feature_schema.shape
-        if shape is not None and len(shape) > 0 and shape[0] is not None:
-          num_static_dims += shape[0]
+        dim = _static_embedding_dim(feature_schema)
+        if dim == 1:
+          num_scalar_embeddings += 1
         else:
-          num_static_dims += 1
+          num_vector_dims += dim
       elif feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL:
-        num_static_dims += self.categorical_feature_embedding_dim
+        num_cat_dims += self.categorical_feature_embedding_dim
       else:
         log.warning(
             f"Feature {feature_name!r} with semantic {feature_schema.semantic}"
             " is unexpected/unsupported for embedding and will be ignored in"
             " output schema calculation."
         )
+
+    if self.pbld is not None and num_scalar_embeddings > 0:
+      num_scalar_dims = num_scalar_embeddings * self.pbld.effective_dim(
+          num_scalar_embeddings
+      )
+    else:
+      num_scalar_dims = num_scalar_embeddings
+    num_static_dims = num_scalar_dims + num_vector_dims + num_cat_dims
 
     if num_static_dims > 0:
       output_schemas["embedding"] = schema_lib.FeatureSchema(
@@ -336,7 +495,11 @@ class EmbedFeatureGroups(nn.Module):
     outputs: jax_in_memory_graph.Features = {}
 
     # 1. Process static features
+    group_static = (
+        self.config.pbld is not None or self.config.normalize_embeddings
+    )
     static_embedding_list = []
+    scalar_embedding_list = []
     dense_embedding_list = []
     categorical_embedding_list = []
     for feature_name in sorted(self.schema.keys()):
@@ -360,7 +523,16 @@ class EmbedFeatureGroups(nn.Module):
               f"Feature {feature_name!r} with EMBEDDING semantic must have"
               f" ndim 1 or 2, but got {raw_value.ndim}."
           )
-        if self.config.normalize_embeddings:
+        if self.config.pbld is not None and (
+            _static_embedding_dim(feature_schema) == 1
+        ):
+          if raw_value.shape[1] != 1:
+            raise ValueError(
+                f"Scalar EMBEDDING feature {feature_name!r} expected width 1,"
+                f" got shape {raw_value.shape}."
+            )
+          scalar_embedding_list.append(raw_value)
+        elif group_static:
           dense_embedding_list.append(raw_value)
         else:
           static_embedding_list.append(raw_value)
@@ -386,7 +558,7 @@ class EmbedFeatureGroups(nn.Module):
             name=f"embed_{feature_name}",
         )
         embedded_categorical = embedding(raw_value)
-        if self.config.normalize_embeddings:
+        if group_static:
           categorical_embedding_list.append(embedded_categorical)
         else:
           static_embedding_list.append(embedded_categorical)
@@ -397,29 +569,33 @@ class EmbedFeatureGroups(nn.Module):
             " embedding and will be ignored."
         )
 
-    if self.config.normalize_embeddings:
+    if group_static:
+      # Partition static features so PBLD and LayerNorm apply per kind.
+      parts = []
+      if scalar_embedding_list:
+        scalar_values = _concat_last_axis(scalar_embedding_list)
+        assert self.config.pbld is not None
+        eff_dim = self.config.pbld.effective_dim(len(scalar_embedding_list))
+        if eff_dim > 1:
+          # Skip periodic projection when max_total_dim caps width to 1.
+          scalar_values = _BatchedPBLDEmbedding(
+              config=self.config.pbld,
+              projected_dim=eff_dim - 1,
+              name="pbld",
+          )(scalar_values)
+        parts.append(scalar_values)
       if dense_embedding_list:
-        dense_embeddings = (
-            dense_embedding_list[0]
-            if len(dense_embedding_list) == 1
-            else jnp.concatenate(dense_embedding_list, axis=1)
-        )
-        if dense_embeddings.shape[1] > 1:
+        dense_embeddings = _concat_last_axis(dense_embedding_list)
+        if self.config.normalize_embeddings and dense_embeddings.shape[1] > 1:
           dense_embeddings = nn.LayerNorm(name="embedding_layer_norm")(
               dense_embeddings
           )
-        if categorical_embedding_list:
-          outputs["embedding"] = jnp.concatenate(
-              [dense_embeddings, *categorical_embedding_list], axis=1
-          )
-        else:
-          outputs["embedding"] = dense_embeddings
-      elif categorical_embedding_list:
-        outputs["embedding"] = jnp.concatenate(
-            categorical_embedding_list, axis=1
-        )
+        parts.append(dense_embeddings)
+      parts.extend(categorical_embedding_list)
+      if parts:
+        outputs["embedding"] = _concat_last_axis(parts)
     elif static_embedding_list:
-      outputs["embedding"] = jnp.concatenate(static_embedding_list, axis=1)
+      outputs["embedding"] = _concat_last_axis(static_embedding_list)
 
     # 2. Process timeseries features per sequence group
     grouped = _group_timeseries_features(self.schema)
@@ -482,7 +658,7 @@ class EmbedFeatureGroups(nn.Module):
           )
 
       if group_embedding_list:
-        ts_embedding = jnp.concatenate(group_embedding_list, axis=-1)
+        ts_embedding = _concat_last_axis(group_embedding_list)
         # Find or generate mask for this group
         mask_name = mask_features.get(grp_name)
 
@@ -550,7 +726,11 @@ class EmbedFeatureSetConfig:
       groups share the configuration but not the weights. Defaults to a
       `timeseries_cnn.TimeseriesCNNEncoderConfig(out_dim=64)`.
     normalize_embeddings: Whether to apply LayerNorm to concatenated static
-      EMBEDDING features when their total dimension is greater than 1.
+      EMBEDDING features when their total dimension is greater than 1. When pbld
+      is set, LayerNorm is applied only to multi-dimensional vector embeddings
+      (dim > 1), leaving PBLD scalar outputs unnormalized.
+    pbld: Optional PBLD configuration for scalar (dim == 1) static EMBEDDING
+      features.
   """
 
   categorical_feature_embedding_dim: int = 64
@@ -558,6 +738,15 @@ class EmbedFeatureSetConfig:
       default_factory=_default_timeseries_encoder
   )
   normalize_embeddings: bool = False
+  pbld: PBLDConfig | None = None
+
+  def to_feature_groups_config(self) -> EmbedFeatureGroupsConfig:
+    """Builds the matching EmbedFeatureGroupsConfig."""
+    return EmbedFeatureGroupsConfig(
+        categorical_feature_embedding_dim=self.categorical_feature_embedding_dim,
+        normalize_embeddings=self.normalize_embeddings,
+        pbld=self.pbld,
+    )
 
   def make(
       self, schema: schema_lib.FeatureSetSchema, name: str | None = None
@@ -567,10 +756,7 @@ class EmbedFeatureSetConfig:
   def output_schema(
       self, schema: schema_lib.FeatureSetSchema
   ) -> schema_lib.FeatureSchema | None:
-    groups_config = EmbedFeatureGroupsConfig(
-        categorical_feature_embedding_dim=self.categorical_feature_embedding_dim,
-        normalize_embeddings=self.normalize_embeddings,
-    )
+    groups_config = self.to_feature_groups_config()
     groups_schema = groups_config.output_schema(schema)
 
     total_dim = 0
@@ -671,10 +857,7 @@ class EmbedFeatureSet(nn.Module):
       features: jax_in_memory_graph.Features,
       training: bool,
   ) -> jnp.ndarray | None:
-    groups_config = EmbedFeatureGroupsConfig(
-        categorical_feature_embedding_dim=self.config.categorical_feature_embedding_dim,
-        normalize_embeddings=self.config.normalize_embeddings,
-    )
+    groups_config = self.config.to_feature_groups_config()
     groups_embedder = groups_config.make(schema=self.schema)
     groups_outputs = groups_embedder(features, training=training)
     groups_schemas = groups_config.output_schema(self.schema)
@@ -707,10 +890,7 @@ class EmbedFeatureSet(nn.Module):
     if not embeddings_to_concat:
       return None
 
-    if len(embeddings_to_concat) == 1:
-      return embeddings_to_concat[0]
-
-    return jnp.concatenate(embeddings_to_concat, axis=-1)
+    return _concat_last_axis(embeddings_to_concat)
 
 
 def _num_degree_features(
@@ -748,9 +928,7 @@ def _node_log_degrees(
       log_degrees.append(jnp.log1p(in_degrees))
   if not log_degrees:
     return None
-  if len(log_degrees) == 1:
-    return log_degrees[0]
-  return jnp.concatenate(log_degrees, axis=-1)
+  return _concat_last_axis(log_degrees)
 
 
 @layer_registry.register
@@ -776,10 +954,11 @@ class EmbedGraphConfig(common.ArchitectureProvider):
     return EmbedGraph(config=self, schema=schema, name=name)
 
   def architecture(self) -> str:
-    parts = [
-        f"cat-embedding={self.feature_embedder.categorical_feature_embedding_dim}"
-    ]
-    if self.feature_embedder.normalize_embeddings:
+    embedder = self.feature_embedder
+    parts = [f"cat-embedding={embedder.categorical_feature_embedding_dim}"]
+    if embedder.pbld is not None:
+      parts.append(embedder.pbld.architecture())
+    if embedder.normalize_embeddings:
       parts.append("normalize-embeddings=True")
     if self.include_node_degrees:
       parts.append("node-degrees=True")

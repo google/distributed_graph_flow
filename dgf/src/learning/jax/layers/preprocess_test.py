@@ -1511,6 +1511,408 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     assert deg_ab is not None and deg_ba is not None
     np.testing.assert_allclose(deg_ab, deg_ba, atol=1e-6)
 
+  def test_pbld_scalar_vs_vector_math_grads_and_activation(self):
+    input_schema = {
+        "s1": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+        "s2": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(1,),
+        ),
+        "vec": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(3,),
+        ),
+    }
+    input_data = {
+        "s1": jnp.array([0.1, -0.4, 0.5], dtype=jnp.float32),
+        "s2": jnp.array([[0.2], [0.3], [-0.5]], dtype=jnp.float32),
+        "vec": jnp.arange(9, dtype=jnp.float32).reshape(3, 3),
+    }
+    cfg = lib.EmbedFeatureGroupsConfig(
+        pbld=lib.PBLDConfig(
+            num_frequencies=8,
+            embedding_dim=4,
+            frequency_scale=0.2,
+            activation=None,
+        )
+    )
+    out_schema = cfg.output_schema(input_schema)
+    self.assertEqual(out_schema["embedding"].shape, (2 * 4 + 3,))
+
+    embedder = cfg.make(schema=input_schema)
+    variables = embedder.init(jax.random.PRNGKey(0), input_data, training=False)
+    pbld_params = variables["params"]["pbld"]
+    self.assertEqual(pbld_params["w1"].shape, (2, 8))
+    self.assertEqual(pbld_params["b1"].shape, (2, 8))
+    self.assertEqual(pbld_params["w2"].shape, (2, 8, 3))
+    self.assertEqual(pbld_params["b2"].shape, (2, 3))
+    for leaf in jax.tree_util.tree_leaves(pbld_params):
+      self.assertEqual(leaf.dtype, jnp.float32)
+
+    out = embedder.apply(variables, input_data, training=False)["embedding"]
+    self.assertEqual(out.shape, (3, 11))
+
+    x_scalars = jnp.concatenate(
+        [jnp.expand_dims(input_data["s1"], axis=1), input_data["s2"]], axis=1
+    )
+    periodic = jnp.cos(
+        2.0 * jnp.pi * x_scalars[:, :, None] * pbld_params["w1"][None, :, :]
+        + pbld_params["b1"][None, :, :]
+    )
+    projected = (
+        jnp.einsum("bnf,nfd->bnd", periodic, pbld_params["w2"])
+        + pbld_params["b2"][None, :, :]
+    )
+    expected_pbld = jnp.concatenate(
+        [projected.reshape(3, 6), x_scalars], axis=-1
+    )
+    np.testing.assert_allclose(out[:, :8], expected_pbld, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        out[:, 8:], input_data["vec"], rtol=1e-6, atol=1e-6
+    )
+
+    # Hand-derived analytical check: w1=0, b1=0 -> cos(0)=1, w2=1, b2=0 -> 8.0.
+    fixed_vars = {
+        "params": {
+            "pbld": {
+                "w1": jnp.zeros((2, 8), dtype=jnp.float32),
+                "b1": jnp.zeros((2, 8), dtype=jnp.float32),
+                "w2": jnp.ones((2, 8, 3), dtype=jnp.float32),
+                "b2": jnp.zeros((2, 3), dtype=jnp.float32),
+            }
+        }
+    }
+    fixed_out = embedder.apply(fixed_vars, input_data, training=False)[
+        "embedding"
+    ]
+    np.testing.assert_allclose(fixed_out[:, :6], np.full((3, 6), 8.0), atol=1e-6)
+    np.testing.assert_allclose(fixed_out[:, 6:8], x_scalars, atol=1e-6)
+
+    # Per-feature independence: perturbing s1 must not affect s2 channels.
+    perturbed_data = {**input_data, "s1": input_data["s1"] + 1.0}
+    out_perturbed = embedder.apply(variables, perturbed_data, training=False)[
+        "embedding"
+    ]
+    self.assertGreater(
+        float(jnp.max(jnp.abs(out_perturbed[:, :3] - out[:, :3]))), 1e-4
+    )
+    np.testing.assert_allclose(out_perturbed[:, 3:6], out[:, 3:6], atol=1e-6)
+    np.testing.assert_allclose(out_perturbed[:, 7:8], out[:, 7:8], atol=1e-6)
+
+    grads = jax.grad(
+        lambda p: jnp.sum(
+            embedder.apply({"params": p}, input_data, training=False)[
+                "embedding"
+            ]
+            ** 2
+        )
+    )(variables["params"])
+    for leaf in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(np.all(np.isfinite(leaf)))
+      self.assertGreater(float(jnp.max(jnp.abs(leaf))), 0.0)
+
+    cfg_relu = lib.EmbedFeatureGroupsConfig(
+        pbld=lib.PBLDConfig(
+            num_frequencies=8, embedding_dim=4, activation="relu"
+        )
+    )
+    embedder_relu = cfg_relu.make(schema=input_schema)
+    vars_relu = embedder_relu.init(
+        jax.random.PRNGKey(1), input_data, training=False
+    )
+    out_relu = embedder_relu.apply(vars_relu, input_data, training=False)[
+        "embedding"
+    ]
+    self.assertTrue(np.all(out_relu[:, :6] >= 0.0))
+
+  def test_pbld_budget_capping_empty_and_zero_batch(self):
+    self.assertEqual(
+        lib.PBLDConfig(embedding_dim=4, max_total_dim=1024).effective_dim(10), 4
+    )
+    self.assertEqual(
+        lib.PBLDConfig(embedding_dim=4, max_total_dim=1024).effective_dim(266),
+        3,
+    )
+    self.assertEqual(
+        lib.PBLDConfig(embedding_dim=4, max_total_dim=1024).effective_dim(600),
+        1,
+    )
+    self.assertEqual(
+        lib.PBLDConfig(embedding_dim=4, max_total_dim=None).effective_dim(600),
+        4,
+    )
+    self.assertEqual(
+        lib.PBLDConfig(embedding_dim=4, max_total_dim=1024).effective_dim(0), 1
+    )
+
+    wide_schema = {
+        f"f{i:02d}": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        )
+        for i in range(10)
+    }
+    wide_data = {
+        f"f{i:02d}": jnp.full((2,), float(i), dtype=jnp.float32)
+        for i in range(10)
+    }
+    capped_cfg = lib.EmbedFeatureGroupsConfig(
+        pbld=lib.PBLDConfig(embedding_dim=4, max_total_dim=12)
+    )
+    self.assertEqual(
+        capped_cfg.output_schema(wide_schema)["embedding"].shape, (10,)
+    )
+    capped_embedder = capped_cfg.make(schema=wide_schema)
+    capped_vars = capped_embedder.init(
+        jax.random.PRNGKey(0), wide_data, training=False
+    )
+    self.assertNotIn("pbld", capped_vars.get("params", {}))
+
+    vec_only_schema = {
+        "v": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(4,),
+        )
+    }
+    vec_only_data = {"v": jnp.ones((3, 4), dtype=jnp.float32)}
+    pbld_cfg = lib.EmbedFeatureGroupsConfig(pbld=lib.PBLDConfig())
+    vec_vars = pbld_cfg.make(schema=vec_only_schema).init(
+        jax.random.PRNGKey(0), vec_only_data, training=False
+    )
+    self.assertNotIn("pbld", vec_vars.get("params", {}))
+
+    zero_schema = {
+        "s0": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+        "s1": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+    }
+    zero_data = {
+        "s0": jnp.zeros((0,), dtype=jnp.float32),
+        "s1": jnp.zeros((0,), dtype=jnp.float32),
+    }
+    zero_embedder = pbld_cfg.make(schema=zero_schema)
+    zero_vars = zero_embedder.init(
+        jax.random.PRNGKey(0), zero_data, training=False
+    )
+    zero_out = zero_embedder.apply(zero_vars, zero_data, training=False)[
+        "embedding"
+    ]
+    self.assertEqual(zero_out.shape, (0, 16))
+
+    # End-to-end EmbedFeatureSet with PBLD + timeseries changes output vs None.
+    fs_schema = {
+        "s0": zero_schema["s0"],
+        "ts": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(4,),
+            is_timeseries=True,
+            group="seq",
+        ),
+    }
+    fs_data = {
+        "s0": jnp.array([0.2, -0.5], dtype=jnp.float32),
+        "ts": jnp.ones((2, 4), dtype=jnp.float32),
+    }
+    fs_cfg = lib.EmbedFeatureSetConfig(pbld=lib.PBLDConfig(embedding_dim=4))
+    fs_out_schema = fs_cfg.output_schema(fs_schema)
+    assert fs_out_schema is not None
+    fs_model = fs_cfg.make(schema=fs_schema)
+    fs_vars = fs_model.init(jax.random.PRNGKey(0), fs_data, training=False)
+    fs_out = fs_model.apply(fs_vars, fs_data, training=False)
+    assert fs_out is not None
+    self.assertEqual(fs_out.shape, (2, fs_out_schema.shape[0]))
+    plain_cfg = lib.EmbedFeatureSetConfig(pbld=None)
+    plain_out_schema = plain_cfg.output_schema(fs_schema)
+    assert plain_out_schema is not None
+    self.assertEqual(fs_out_schema.shape[0] - plain_out_schema.shape[0], 3)
+
+  def test_pbld_with_normalize_embeddings_isolates_vector_layer_norm(self):
+    input_schema = {
+        "scalar_a": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+        "vec_b": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(6,),
+        ),
+        "cat_c": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.INTEGER_32,
+            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+            num_categorical_values=4,
+        ),
+    }
+    input_data = {
+        "scalar_a": jnp.array([0.2, -0.3, 0.4], dtype=jnp.float32),
+        "vec_b": 50.0 * jax.random.normal(
+            jax.random.PRNGKey(3), (3, 6), dtype=jnp.float32
+        ),
+        "cat_c": jnp.array([0, 1, 2], dtype=jnp.int32),
+    }
+    cfg = lib.EmbedFeatureGroupsConfig(
+        categorical_feature_embedding_dim=4,
+        normalize_embeddings=True,
+        pbld=lib.PBLDConfig(embedding_dim=4),
+    )
+    embedder = cfg.make(schema=input_schema)
+    variables = embedder.init(jax.random.PRNGKey(0), input_data, training=False)
+    self.assertIn("pbld", variables["params"])
+    self.assertIn("embedding_layer_norm", variables["params"])
+    self.assertEqual(
+        variables["params"]["embedding_layer_norm"]["scale"].shape, (6,)
+    )
+    out = embedder.apply(variables, input_data, training=False)["embedding"]
+    self.assertEqual(out.shape, (3, 4 + 6 + 4))
+    vec_slice = out[:, 4:10]
+    np.testing.assert_allclose(
+        jnp.mean(vec_slice, axis=-1), jnp.zeros((3,)), atol=1e-5
+    )
+    np.testing.assert_allclose(
+        jnp.var(vec_slice, axis=-1), jnp.ones((3,)), rtol=1e-4, atol=1e-4
+    )
+
+    scalar_only_vars = cfg.make(
+        schema={"scalar_a": input_schema["scalar_a"]}
+    ).init(
+        jax.random.PRNGKey(0),
+        {"scalar_a": input_data["scalar_a"]},
+        training=False,
+    )
+    self.assertNotIn("embedding_layer_norm", scalar_only_vars["params"])
+
+  def test_pbld_sentinel_padding_invariance(self):
+    input_schema = {
+        "s0": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+        "s1": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        ),
+    }
+    real_data = {
+        "s0": jnp.array([0.25, -0.5, 10.0], dtype=jnp.float32),
+        "s1": jnp.array([-0.1, 0.4, -20.0], dtype=jnp.float32),
+    }
+    padded_data = {
+        "s0": jnp.concatenate([real_data["s0"], jnp.zeros((2,), jnp.float32)]),
+        "s1": jnp.concatenate([real_data["s1"], jnp.zeros((2,), jnp.float32)]),
+    }
+    cfg = lib.EmbedFeatureGroupsConfig(pbld=lib.PBLDConfig(embedding_dim=4))
+    embedder = cfg.make(schema=input_schema)
+    variables = embedder.init(jax.random.PRNGKey(0), real_data, training=False)
+    out_real = embedder.apply(variables, real_data, training=False)["embedding"]
+    out_padded = embedder.apply(variables, padded_data, training=False)[
+        "embedding"
+    ]
+    np.testing.assert_allclose(out_padded[:3], out_real, rtol=1e-6, atol=1e-6)
+    self.assertTrue(np.all(np.isfinite(out_padded)))
+
+    grad_real = jax.grad(
+        lambda p: jnp.sum(
+            embedder.apply({"params": p}, real_data, training=False)[
+                "embedding"
+            ]
+            ** 2
+        )
+    )(variables["params"])
+    grad_padded = jax.grad(
+        lambda p: jnp.sum(
+            embedder.apply({"params": p}, padded_data, training=False)[
+                "embedding"
+            ][:3]
+            ** 2
+        )
+    )(variables["params"])
+    for g_r, g_p in zip(
+        jax.tree_util.tree_leaves(grad_real),
+        jax.tree_util.tree_leaves(grad_padded),
+    ):
+      np.testing.assert_allclose(g_p, g_r, rtol=1e-5, atol=1e-5)
+
+  def test_pbld_embed_graph_architecture_json_roundtrip_and_validation(self):
+    cfg = lib.EmbedGraphConfig(
+        feature_embedder=lib.EmbedFeatureSetConfig(
+            categorical_feature_embedding_dim=32,
+            pbld=lib.PBLDConfig(
+                num_frequencies=16,
+                embedding_dim=4,
+                frequency_scale=0.1,
+                activation="relu",
+                max_total_dim=512,
+            ),
+        )
+    )
+    self.assertEqual(
+        cfg.architecture(),
+        "EmbedGraph(cat-embedding=32,"
+        " pbld=(freq=16, dim=4, scale=0.1, act=relu, max=512))",
+    )
+    self.assertEqual(lib.EmbedGraphConfig.from_json(cfg.to_json()), cfg)
+
+    legacy_dict = {
+        "feature_embedder": {
+            "categorical_feature_embedding_dim": 16,
+            "timeseries_encoder": cfg.to_dict()["feature_embedder"][
+                "timeseries_encoder"
+            ],
+        }
+    }
+    legacy_cfg = lib.EmbedGraphConfig.from_dict(legacy_dict)
+    self.assertIsNone(legacy_cfg.feature_embedder.pbld)
+    self.assertEqual(legacy_cfg.architecture(), "EmbedGraph(cat-embedding=16)")
+
+    with self.assertRaisesRegex(ValueError, "num_frequencies"):
+      lib.PBLDConfig(num_frequencies=0)
+    for bad_dim in (0, 1):
+      with self.assertRaisesRegex(ValueError, "embedding_dim"):
+        lib.PBLDConfig(embedding_dim=bad_dim)
+    for bad_scale in (-0.1, 0.0, float("nan"), float("inf")):
+      with self.assertRaisesRegex(ValueError, "frequency_scale"):
+        lib.PBLDConfig(frequency_scale=bad_scale)
+    with self.assertRaisesRegex(ValueError, "max_total_dim"):
+      lib.PBLDConfig(max_total_dim=0)
+    with self.assertRaisesRegex(AttributeError, "unknown_activation"):
+      lib.PBLDConfig(activation="unknown_activation")
+
+    scalar_schema = {
+        "s": schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_32,
+            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            shape=(),
+        )
+    }
+    bad_scalar_embedder = lib.EmbedFeatureGroupsConfig(
+        pbld=lib.PBLDConfig()
+    ).make(schema=scalar_schema)
+    with self.assertRaisesRegex(ValueError, "expected width 1"):
+      bad_scalar_embedder.init(
+          jax.random.PRNGKey(0),
+          {"s": jnp.ones((3, 2), dtype=jnp.float32)},
+          training=False,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -482,6 +482,126 @@ class ResidualHelpersAndSequentialTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "dropout_rate"):
       standard.modern_residual_mlp(dims=16, dropout_rate=1.0)
 
+  def test_parametric_activation_execution_init_bf16_and_grads(self):
+    x = jax.random.normal(jax.random.PRNGKey(7), (3, 6))
+    param_cfg = standard.GenericBlockConfig(
+        config="P", dims=6, activation="mish"
+    )
+    self.assertEqual(param_cfg.architecture(), "ParametricActivation(mish)")
+    self.assertEqual(
+        standard.GenericBlockConfig.from_json(param_cfg.to_json()), param_cfg
+    )
+    param_model = param_cfg.make()
+    param_vars = param_model.init(jax.random.PRNGKey(0), x, training=False)
+    self.assertEqual(param_vars["params"]["act_alpha_0"].shape, (6,))
+    self.assertEqual(param_vars["params"]["act_alpha_0"].dtype, jnp.float32)
+    np.testing.assert_allclose(
+        param_model.apply(param_vars, x, training=False),
+        jax.nn.mish(x),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        param_model.apply(
+            {"params": {"act_alpha_0": jnp.zeros((6,), dtype=jnp.float32)}},
+            x,
+            training=False,
+        ),
+        x,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        param_model.apply(
+            {
+                "params": {
+                    "act_alpha_0": jnp.full((6,), 0.25, dtype=jnp.float32)
+                }
+            },
+            x,
+            training=False,
+        ),
+        0.75 * x + 0.25 * jax.nn.mish(x),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    x_bf16 = x.astype(jnp.bfloat16)
+    bf16_vars = param_model.init(jax.random.PRNGKey(0), x_bf16, training=False)
+    self.assertEqual(bf16_vars["params"]["act_alpha_0"].dtype, jnp.float32)
+    self.assertEqual(
+        param_model.apply(bf16_vars, x_bf16, training=False).dtype,
+        jnp.bfloat16,
+    )
+
+    block_cfg = standard.GenericBlockConfig(
+        config="LPN", dims=8, norm="layer_norm", activation="mish"
+    )
+    block_model = block_cfg.make()
+    block_vars = block_model.init(jax.random.PRNGKey(0), x, training=False)
+    grads = jax.grad(
+        lambda p: jnp.sum(
+            block_model.apply({"params": p}, x, training=False) ** 2
+        )
+    )(block_vars["params"])
+    for leaf in jax.tree_util.tree_leaves(grads):
+      self.assertTrue(np.all(np.isfinite(leaf)))
+    self.assertGreater(
+        float(jnp.max(jnp.abs(grads["act_alpha_1"]))), 0.0
+    )
+
+  def test_parametric_activation_validation_and_fused_decomposition(self):
+    for bad_cfg in ("PP", "AP", "PA"):
+      with self.assertRaisesRegex(ValueError, "Redundant consecutive"):
+        standard.GenericBlockConfig(config=bad_cfg, dims=8, activation="silu")
+    with self.assertRaisesRegex(
+        ValueError, "Parametric activation layer 'P'.*activation.*None"
+    ):
+      standard.GenericBlockConfig(config="LP", dims=8, activation=None)
+
+    for config_str in ("LP", "LPL"):
+      cfg = standard.GenericBlockConfig(
+          config=config_str, dims=8, activation="silu"
+      )
+      self.assertIsNone(cfg.as_linear_activation_linear())
+
+  @parameterized.parameters(0, 1)
+  def test_residual_helpers_with_parametric_activation(self, num_blocks: int):
+    cfg = standard.residual_ingest_feature(
+        dims=12,
+        dropout_rate=0.1,
+        num_blocks=num_blocks,
+        expansion_ratio=2,
+        activation="mish",
+        parametric_activation=True,
+    )
+    self.assertTrue(
+        cfg.architecture().startswith("Dense(12)\nParametricActivation(mish)")
+    )
+    holder = _LayerHolder(block=cfg)
+    self.assertEqual(_LayerHolder.from_json(holder.to_json()), holder)
+
+    x = jax.random.normal(jax.random.PRNGKey(11), (3, 5))
+    model = cfg.make()
+    rngs = {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)}
+    variables = model.init(rngs, x, training=True)
+    y = model.apply(variables, x, training=False)
+    self.assertEqual(y.shape, (3, 12))
+    self.assertTrue(np.all(np.isfinite(y)))
+
+    proj_cfg = standard.residual_projection(
+        dims=12,
+        dropout_rate=0.0,
+        num_blocks=1,
+        activation="mish",
+        parametric_activation=True,
+    )
+    self.assertIn("ParametricActivation(mish)", proj_cfg.architecture())
+    proj_model = proj_cfg.make()
+    proj_vars = proj_model.init(jax.random.PRNGKey(0), y, training=False)
+    proj_out = proj_model.apply(proj_vars, y, training=False)
+    self.assertEqual(proj_out.shape, (3, 12))
+    self.assertTrue(np.all(np.isfinite(proj_out)))
+
 
 if __name__ == "__main__":
   absltest.main()

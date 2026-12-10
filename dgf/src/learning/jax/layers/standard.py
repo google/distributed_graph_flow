@@ -60,12 +60,16 @@ def modern_residual_mlp(
     expansion_ratio: int = 4,
     norm: str = "rms_norm",  # pylint: disable=redefined-outer-name
     activation: str = "silu",
+    parametric_activation: bool = False,
 ) -> "GenericBlockConfig":
   """Builds a GenericBlockConfig for a pre-norm residual MLP block."""
   _validate_dropout_rate(dropout_rate)
   has_dropout = dropout_rate is not None and dropout_rate > 0.0
+  act_token = "P" if parametric_activation else "A"
   block_str = (
-      f"NL{expansion_ratio}ALDR" if has_dropout else f"NL{expansion_ratio}ALR"
+      f"NL{expansion_ratio}{act_token}LDR"
+      if has_dropout
+      else f"NL{expansion_ratio}{act_token}LR"
   )
   return GenericBlockConfig(
       block_str,
@@ -125,8 +129,8 @@ def parse_config(config_str: str) -> list[tuple[str, int]]:
   if not config_str:
     return []
 
-  # Matches L followed by optional digits, or N, A, D, R
-  tokens = re.findall(r"(L\d*|N|A|D|R)", config_str)
+  # Matches L followed by optional digits, or N, A, P, D, R
+  tokens = re.findall(r"(L\d*|N|A|P|D|R)", config_str)
 
   # If sum of match lengths is not equal to the length of the config string,
   # it means there were invalid characters or invalid digit structures.
@@ -161,6 +165,11 @@ def validate_config(layers: list[tuple[str, int]]) -> None:
       raise ValueError(
           f"Redundant consecutive layers of type '{curr_type}' in config."
       )
+    if {curr_type, next_type} == {"A", "P"}:
+      raise ValueError(
+          "Redundant consecutive activation layers"
+          f" '{curr_type}' and '{next_type}' in config."
+      )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,6 +199,8 @@ class GenericBlockConfig(common.ArchitectureProvider):
     - N: Normalization layer (configured by norm: rms_norm, layer_norm, or
       batch_norm).
     - A: Activation function (configured by activation).
+    - P: Parametric activation (1.0 - alpha) * x + alpha * activation(x), with a
+      learned per-channel alpha initialized to 1.0.
     - D: Dropout layer (configured by dropout_rate).
     - R: Residual addition of the block input to the current tensor.
 
@@ -227,6 +238,11 @@ class GenericBlockConfig(common.ArchitectureProvider):
       raise ValueError(
           "Activation layer 'A' was requested in config, but 'activation'"
           " parameter is None."
+      )
+    if "P" in layer_types and self.activation is None:
+      raise ValueError(
+          "Parametric activation layer 'P' was requested in config, but"
+          " 'activation' parameter is None."
       )
     if "D" in layer_types and (
         self.dropout_rate is None or self.dropout_rate <= 0.0
@@ -271,6 +287,8 @@ class GenericBlockConfig(common.ArchitectureProvider):
         parts.append(f"Norm({self.norm})")
       elif layer_type == "A":
         parts.append(f"Activation({self.activation})")
+      elif layer_type == "P":
+        parts.append(f"ParametricActivation({self.activation})")
       elif layer_type == "D":
         parts.append(f"Dropout({self.dropout_rate})")
       elif layer_type == "R":
@@ -316,6 +334,16 @@ class GenericBlock(nn.Module):
       elif layer_type == "A":
         if self.config.activation is not None:
           x = common.get_activation(self.config.activation)(x)
+      elif layer_type == "P":
+        if self.config.activation is not None:
+          act_fn = common.get_activation(self.config.activation)
+          alpha = self.param(
+              f"act_alpha_{idx}",
+              nn.initializers.ones,
+              (x.shape[-1],),
+              jnp.float32,
+          ).astype(x.dtype)
+          x = (1.0 - alpha) * x + alpha * act_fn(x)
       elif layer_type == "D":
         if (
             self.config.dropout_rate is not None
@@ -379,6 +407,7 @@ def residual_ingest_feature(
     expansion_ratio: int = 2,
     norm: str = "layer_norm",  # pylint: disable=redefined-outer-name
     activation: str = "silu",
+    parametric_activation: bool = False,
 ) -> GenericBlockConfig | SequentialConfig:
   """Builds an ingestion block followed by pre-norm residual MLP blocks.
 
@@ -393,6 +422,8 @@ def residual_ingest_feature(
     expansion_ratio: Hidden width multiplier inside each residual MLP block.
     norm: Normalization type (layer_norm, rms_norm, or batch_norm).
     activation: Activation function name.
+    parametric_activation: Whether to use ParametricActivation instead of plain
+      Activation in the ingestion and residual blocks.
 
   Returns:
     A GenericBlockConfig (when num_blocks == 0) or SequentialConfig.
@@ -402,8 +433,10 @@ def residual_ingest_feature(
   _validate_dropout_rate(dropout_rate)
   has_dropout = dropout_rate is not None and dropout_rate > 0.0
   eff_dropout = dropout_rate if has_dropout else None
+  act_token = "P" if parametric_activation else "A"
+  dropout_suffix = "D" if has_dropout else ""
   ingest = GenericBlockConfig(
-      "LAND" if has_dropout else "LAN",
+      f"L{act_token}N{dropout_suffix}",
       dims=dims,
       norm=norm,
       activation=activation,
@@ -420,6 +453,7 @@ def residual_ingest_feature(
             expansion_ratio=expansion_ratio,
             norm=norm,
             activation=activation,
+            parametric_activation=parametric_activation,
         )
     )
   return SequentialConfig(layers=layers)
@@ -432,6 +466,7 @@ def residual_projection(
     expansion_ratio: int = 2,
     norm: str = "layer_norm",  # pylint: disable=redefined-outer-name
     activation: str = "silu",
+    parametric_activation: bool = False,
 ) -> GenericBlockConfig | SequentialConfig:
   """Builds pre-norm residual MLP blocks followed by a Norm + Dense projection.
 
@@ -446,6 +481,8 @@ def residual_projection(
     expansion_ratio: Hidden width multiplier inside each residual MLP block.
     norm: Normalization type (layer_norm, rms_norm, or batch_norm).
     activation: Activation function name.
+    parametric_activation: Whether to use ParametricActivation instead of plain
+      Activation inside each residual MLP block.
 
   Returns:
     A GenericBlockConfig (when num_blocks == 0) or SequentialConfig.
@@ -463,6 +500,7 @@ def residual_projection(
           expansion_ratio=expansion_ratio,
           norm=norm,
           activation=activation,
+          parametric_activation=parametric_activation,
       )
       for _ in range(num_blocks)
   ]
