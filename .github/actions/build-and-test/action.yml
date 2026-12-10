@@ -55,12 +55,12 @@ runs:
         df -h /
 
     # Cache of the build container's /root/.cache: Bazel output base and
-    # repository cache (compiled C++ dependencies, test results), and
-    # bazelisk. The pip cache is not saved (see below). Restored from the
-    # latest run for this Python version (CI or nightly), even if the
-    # dependencies changed since: Bazel and pip only reuse what is still valid,
-    # and script/test.sh invalidates the cached test results when the installed
-    # Python packages change.
+    # repository cache (compiled C++ dependencies, test results), bazelisk,
+    # and the JAX compilation cache. The pip cache is not saved (see below).
+    # Restored from the latest run for this Python version (CI or nightly),
+    # even if the dependencies changed since: Bazel and pip only reuse what is
+    # still valid, and script/test.sh invalidates the cached test results when
+    # the installed Python packages change.
     # Actions must be pinned to a commit hash (Google GitHub org policy).
     # The Linux key prefix is "dgf-cache-<python>-" and the macOS one is
     # "dgf-cache-macos-<python>-" (the caches are not compatible).
@@ -80,6 +80,9 @@ runs:
         # An absolute path is bind-mounted (instead of a Docker volume).
         BAZEL_CACHE: ${{ runner.temp }}/dgf-cache
         DGF_NIGHTLY: ${{ inputs.nightly == 'true' && '1' || '' }}
+        # On macOS, the JAX compilation cache of the tests is stored in the
+        # saved build cache. On Linux, it already is (see script/test.sh).
+        DGF_JAX_CACHE_DIR: ${{ runner.os == 'macOS' && format('{0}/dgf-cache/jax', runner.temp) || '' }}
       run: ./script/build_pip_package.sh "${PYVERSION}"
 
     - name: Disk usage

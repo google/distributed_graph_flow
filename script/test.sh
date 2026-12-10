@@ -109,10 +109,10 @@ report_failures_to_github() {
   fi
 }
 
-# Number of tests to run in parallel. Each test can use several GB of memory
-# (TensorFlow + JAX), so running one test per core gets tests OOM-killed on
-# machines with little memory per core (e.g. GitHub Actions runners: 4 cores,
-# 16GB). Can be overridden with DGF_TEST_JOBS.
+# Number of tests to run in parallel: one per 5GB of memory. A test can use up
+# to 4GB (TensorFlow + JAX), so running one test per core gets tests OOM-killed
+# on machines with little memory per core (e.g. GitHub Actions runners: 4
+# cores, 16GB). Can be overridden with DGF_TEST_JOBS.
 if [ -z "${DGF_TEST_JOBS:-}" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     MEM_KB=$(( $(sysctl -n hw.memsize) / 1024 ))
@@ -129,7 +129,7 @@ if [ -z "${DGF_TEST_JOBS:-}" ]; then
       MEM_KB="${CGROUP_MEM_KB}"
     fi
   fi
-  DGF_TEST_JOBS=$(( MEM_KB / (6 * 1024 * 1024) ))
+  DGF_TEST_JOBS=$(( MEM_KB / (5 * 1024 * 1024) ))
   if [ "${DGF_TEST_JOBS}" -lt 1 ]; then
     DGF_TEST_JOBS=1
   fi
@@ -144,6 +144,16 @@ echo "Running ${DGF_TEST_JOBS} tests in parallel"
 # survive a dependency change (e.g. a new jax release).
 # Computed with Python since "sha256sum" is not available on macOS.
 VENV_FINGERPRINT=$(${PYBIN} -m pip freeze | ${PYBIN} -c "import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())")
+
+# The programs compiled by JAX are cached on disk and reused by the next runs.
+# The default directory is in the build cache of the Linux build container.
+JAX_CACHE_DIR="${DGF_JAX_CACHE_DIR:-${HOME}/.cache/dgf_jax}"
+mkdir -p "${JAX_CACHE_DIR}"
+if [ "$(du -sk "${JAX_CACHE_DIR}" | awk '{print $1}')" -gt 1000000 ]; then
+  # JAX never removes entries: start again from an empty cache above 1GB.
+  rm -rf "${JAX_CACHE_DIR}"
+  mkdir -p "${JAX_CACHE_DIR}"
+fi
 
 # Run all tests via Bazel
 echo "Running all tests via Bazel..."
@@ -160,6 +170,8 @@ if ! bazel test \
     --test_env=PYTHONPATH \
     --test_env=PATH \
     --test_env=DGF_VENV_FINGERPRINT="${VENV_FINGERPRINT}" \
+    --test_env=JAX_COMPILATION_CACHE_DIR="${JAX_CACHE_DIR}" \
+    --test_env=JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0 \
     --@rules_python//python/config_settings:python_version="${PYVERSION}" \
     //dgf/... 2>&1 | tee "${BAZEL_TEST_LOG}"; then
   report_failures_to_github "${BAZEL_TEST_LOG}"
