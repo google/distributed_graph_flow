@@ -212,6 +212,11 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
   )
   is_timeseries: bool = False
   group: str | None = None
+  # Set from the missing-value policy and saved with the model, so training and
+  # serving agree. When True, NaN and ±inf inputs become NaN, which the model
+  # treats as missing. When False (NumericalMissingValuePolicy.ERROR), inputs
+  # are finite and no extra op runs.
+  mask_non_finite: bool = False
   type: str = dataclasses.field(default="SoftQuantileNormalizer", init=False)
 
   @classmethod
@@ -220,6 +225,8 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
       feature_name: str,
       input_schema: schema_lib.FeatureSchema,
       input_stats: statistics_lib.FeatureStatistics,
+      *,
+      mask_non_finite: bool = False,
   ) -> "SoftQuantileNormalizer":
     if (
         not input_schema.format.is_integer()
@@ -266,6 +273,7 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
         output_feature_name=f"{feature_name}_SOFT_QUANTILE",
         is_timeseries=input_schema.is_timeseries,
         group=input_schema.group,
+        mask_non_finite=mask_non_finite,
     )
 
   def output_schema(self) -> schema_lib.FeatureSetSchema:
@@ -283,9 +291,8 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
     # TODO(gbm): Add support for multi-dim features.
 
     value = value.astype(np.float32)
-    # Non-finite values (NaN, +-inf) pass through unchanged, also in
-    # `normalize_tensorflow`. Serving does not raise by default; training
-    # rejects missing values earlier, at the statistics.
+    # Without mask_non_finite, inputs are expected to be finite. A NaN still
+    # gives NaN and ±inf clips to ±100, the same as in normalize_tensorflow.
     quantiles = self.quantiles
     num_buckets = len(quantiles) - 1
 
@@ -315,9 +322,9 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
     # Note: This is not really a quantile, so it's fine to adjust it a little:
     #  * Center the output to [-0.5, 0.5] so that the median is 0.
     #  * Clip to [-100, 100] to avoid overflows when squaring downstream.
-    #  * We pass through not only NaNs, but also ±inf (instead of clipping).
     soft_quantile = np.clip(smooth_bucket_idx / num_buckets - 0.5, -100, 100)
-    soft_quantile = np.where(np.isfinite(value), soft_quantile, value)
+    if self.mask_non_finite:
+      soft_quantile = np.where(np.isfinite(value), soft_quantile, np.nan)
     return {self.output_feature_name: soft_quantile}
 
   def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
@@ -340,7 +347,10 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
     # See comment in normalize_numpy for details.
     soft_quantile = smooth_bucket_idx / num_buckets - 0.5
     soft_quantile = tf.clip_by_value(soft_quantile, -100, 100)
-    soft_quantile = tf.where(tf.math.is_finite(value), soft_quantile, value)
+    if self.mask_non_finite:
+      soft_quantile = tf.where(
+          tf.math.is_finite(value), soft_quantile, math.nan
+      )
     return {self.output_feature_name: soft_quantile}
 
 
@@ -2081,7 +2091,13 @@ def auto_normalize(
       ):
         nodeset_normalizers.append(
             SoftQuantileNormalizer.create(
-                feature_name, feature_schema, feature_stats
+                feature_name,
+                feature_schema,
+                feature_stats,
+                mask_non_finite=(
+                    config.numerical_missing_value_policy
+                    != NumericalMissingValuePolicy.ERROR
+                ),
             )
         )
         feature_has_normalized = True

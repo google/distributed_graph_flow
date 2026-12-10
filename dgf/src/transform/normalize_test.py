@@ -312,7 +312,15 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
           "test_feature", input_schema, input_stats
       )
 
-  def test_non_finite_input_passes_through(self):
+  @parameterized.named_parameters(
+      # Inputs are expected to be finite: NaN stays NaN and ±inf clips to ±100.
+      ("assume_finite", False, [-0.4, np.nan, 100.0, -100.0]),
+      # NaN and ±inf become NaN, which the model treats as missing.
+      ("mask_non_finite", True, [-0.4, np.nan, np.nan, np.nan]),
+  )
+  def test_non_finite_input_is_consistent_across_backends(
+      self, mask_non_finite, expected
+  ):
     input_schema = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.FLOAT_32,
         semantic=schema_lib.FeatureSemantic.NUMERICAL,
@@ -325,11 +333,13 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
         quantiles=[0.0, 5.0, 10.0],
     )
     normalizer = normalize_lib.SoftQuantileNormalizer.create(
-        "test_feature", input_schema, input_stats
+        "test_feature",
+        input_schema,
+        input_stats,
+        mask_non_finite=mask_non_finite,
     )
     input_values = np.array([1.0, np.nan, np.inf, -np.inf], dtype=np.float32)
-    # Non-finite values pass through unchanged.
-    expected = np.array([-0.4, np.nan, np.inf, -np.inf], dtype=np.float32)
+    expected = np.array(expected, dtype=np.float32)
 
     np_output = normalizer.normalize_numpy(input_values)
     tf_output = normalizer.normalize_tensorflow(tf.constant(input_values))
@@ -340,6 +350,48 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     np.testing.assert_allclose(
         tf_output["test_feature_SOFT_QUANTILE"].numpy(), expected, atol=1e-6
     )
+
+    # The serving graph has the finiteness check only when masking.
+    graph = (
+        tf.function(normalizer.normalize_tensorflow)
+        .get_concrete_function(tf.TensorSpec([None], tf.float32))
+        .graph
+    )
+    op_types = {op.type for op in graph.get_operations()}
+    self.assertEqual("IsFinite" in op_types, mask_non_finite)
+
+    # The setting is saved with the model.
+    cfg = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "n": normalize_lib.NodeSetNormalizerConfig(normalizers=[normalizer])
+        },
+        edgesets={},
+    )
+    restored = normalize_lib.GraphNormalizerConfig.from_json(  # pyrefly: ignore[missing-attribute]
+        cfg.to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    self.assertEqual(
+        restored.nodesets["n"].normalizers[0].mask_non_finite, mask_non_finite
+    )
+
+  def test_configs_saved_without_mask_non_finite_assume_finite_inputs(self):
+    normalizer = normalize_lib.SoftQuantileNormalizer(
+        input_feature="test_feature",
+        output_feature_name="test_feature_SOFT_QUANTILE",
+        output_shape=(),
+        quantiles=np.array([0.0, 5.0, 10.0], dtype=np.float32),
+        mask_non_finite=True,
+    )
+    cfg = normalize_lib.GraphNormalizerConfig(
+        nodesets={
+            "n": normalize_lib.NodeSetNormalizerConfig(normalizers=[normalizer])
+        },
+        edgesets={},
+    )
+    old_json = cfg.to_json().replace('"mask_non_finite": true, ', "")  # pyrefly: ignore[missing-attribute]
+    self.assertNotIn("mask_non_finite", old_json)
+    restored = normalize_lib.GraphNormalizerConfig.from_json(old_json)  # pyrefly: ignore[missing-attribute]
+    self.assertFalse(restored.nodesets["n"].normalizers[0].mask_non_finite)
 
   def test_timeseries_feature_2d(self):
     input_schema = schema_lib.FeatureSchema(
@@ -1984,6 +2036,10 @@ class NumericalMissingValuePolicyTest(parameterized.TestCase):
         "f_SOFT_QUANTILE",
         normalizer.output_schema().node_sets["nodes"].features,
     )
+    # Under ERROR, inputs are finite, so serving adds no finiteness check.
+    (soft_quantile,) = normalizer.config.nodesets["nodes"].normalizers
+    self.assertIsInstance(soft_quantile, normalize_lib.SoftQuantileNormalizer)
+    self.assertFalse(soft_quantile.mask_non_finite)
 
   @parameterized.parameters(
       dict(num_nan=1), dict(num_posinf=2), dict(num_neginf=3)
