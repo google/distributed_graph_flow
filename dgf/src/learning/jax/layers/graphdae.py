@@ -30,8 +30,9 @@ from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers import graph_masking
-from dgf.src.learning.jax.layers import graphmae
 from dgf.src.learning.jax.layers import hetero_gnn
+from dgf.src.learning.jax.layers import message_passing_ops
+from dgf.src.learning.jax.layers import ssl_common
 from dgf.src.learning.jax.layers.registry import registry as layer_registry  # pylint: disable=g-importing-member
 from dgf.src.util import log
 from flax import linen as nn
@@ -39,8 +40,8 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 
-EMBEDDING_FEATURE = graphmae.EMBEDDING_FEATURE
-Batch = graphmae.Batch
+EMBEDDING_FEATURE = ssl_common.EMBEDDING_FEATURE
+Batch = ssl_common.Batch
 
 # Range of the corruption strength of the partially masked nodes.
 _PARTIAL_MASK_RANGE = (0.15, 0.95)
@@ -273,13 +274,13 @@ def _neighbor_mean(
     num_targets: int,
 ) -> jax.Array:
   """Averages the values of the neighbors of each target node, 0 if none."""
-  degree = jax.ops.segment_sum(
-      jnp.ones(target_idxs.shape[0]), target_idxs, num_segments=num_targets
+  degree = message_passing_ops.node_degrees(
+      target_idxs, num_targets, values.dtype
   )
   total = jax.ops.segment_sum(
       values[source_idxs], target_idxs, num_segments=num_targets
   )
-  return total / jnp.maximum(degree, 1.0)[:, None]
+  return total / jnp.maximum(degree, 1.0)
 
 
 def _all_relations(
@@ -608,7 +609,7 @@ def _reconstruction_error(
   """Averages the row-weighted squared error and the scaled cosine error."""
   return 0.5 * jnp.mean(
       row_weights * (prediction - target) ** 2
-  ) + 0.5 * graphmae.sce_loss(prediction, target, alpha=2.0)
+  ) + 0.5 * ssl_common.sce_loss(prediction, target, alpha=2.0)
 
 
 @struct.dataclass(frozen=True)
@@ -633,25 +634,22 @@ class GraphDAEOutput:
 
 def compute_losses(
     output: GraphDAEOutput, config: "GraphDAEConfig"
-) -> graphmae.Losses:
+) -> ssl_common.Losses:
   """Computes the reconstruction and anti-collapse regularization losses."""
-  variance_loss, covariance_loss = graphmae.vicreg_loss(output.enc_rep)
-  return graphmae.Losses(
+  variance_loss, covariance_loss = ssl_common.vicreg_loss(output.enc_rep)
+  return ssl_common.Losses(
       reconstruction=output.reconstruction_loss,
       variance=config.variance_regularization_weight * variance_loss,
       covariance=config.covariance_regularization_weight * covariance_loss,
   )
 
 
-def compute_metrics(output: GraphDAEOutput) -> graphmae.Metrics:
-  """Computes the same interpretable metrics as graphmae.compute_metrics."""
-  return graphmae.compute_metrics(
-      graphmae.GraphMAEOutput(
-          recon=output.recon,
-          x_init=output.target,
-          loss_mask=jnp.ones(output.recon.shape[0], dtype=jnp.bool_),
-          enc_rep=output.enc_rep,
-      )
+def compute_metrics(output: GraphDAEOutput) -> ssl_common.Metrics:
+  """Computes interpretable reconstruction and rank metrics."""
+  return ssl_common.compute_reconstruction_metrics(
+      recon=output.recon,
+      target=output.target,
+      enc_rep=output.enc_rep,
   )
 
 
@@ -876,9 +874,9 @@ class GraphDAEConfig(common.ArchitectureProvider):
     """Gets the hidden dimension of the configured GNN encoder."""
     return self.encoder_conv.dims
 
-  def encoder_config(self) -> graphmae.GraphMAEEncoderConfig:
+  def encoder_config(self) -> ssl_common.GraphEncoderConfig:
     """Gets the configuration of the encoder."""
-    return graphmae.GraphMAEEncoderConfig(
+    return ssl_common.GraphEncoderConfig(
         conv=self.encoder_conv,
         num_layers=self.num_encoder_layers,
         norm=self.norm,
@@ -889,11 +887,11 @@ class GraphDAEConfig(common.ArchitectureProvider):
     """Gets the configuration of the edge dropping."""
     return graph_masking.DropEdgesConfig(drop_rate=self.drop_edge_rate)
 
-  def compute_losses(self, output: GraphDAEOutput) -> graphmae.Losses:
+  def compute_losses(self, output: GraphDAEOutput) -> ssl_common.Losses:
     """Computes the losses of an output of the layer. See compute_losses."""
     return compute_losses(output, self)
 
-  def compute_metrics(self, output: GraphDAEOutput) -> graphmae.Metrics:
+  def compute_metrics(self, output: GraphDAEOutput) -> ssl_common.Metrics:
     """Computes the metrics of an output of the layer. See compute_metrics."""
     return compute_metrics(output)
 
@@ -917,7 +915,7 @@ class GraphDAEConfig(common.ArchitectureProvider):
 class GraphDAE(nn.Module):
   """Graph denoising auto-encoder predicting node and neighborhood features.
 
-  See GraphDAEConfig. The encoder is a graphmae.GraphMAEEncoder submodule named
+  See GraphDAEConfig. The encoder is an ssl_common.GraphEncoder submodule named
   "encoder", shared by __call__ and embed.
   """
 

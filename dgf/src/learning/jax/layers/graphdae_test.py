@@ -22,9 +22,9 @@ from absl.testing import absltest
 from dgf.src.data import jax_in_memory_graph as jax_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import graphdae
-from dgf.src.learning.jax.layers import graphmae
 from dgf.src.learning.jax.layers import hetero_gnn
 from dgf.src.learning.jax.layers import preprocess
+from dgf.src.learning.jax.layers import ssl_common
 from dgf.src.util import gen_test_graph
 from dgf.src.util import log
 from dgf.src.util import test_util
@@ -1075,7 +1075,7 @@ class GraphDAETest(absltest.TestCase):
 
     losses = config.compute_losses(output)
     self.assertEqual(losses.reconstruction, output.reconstruction_loss)
-    variance_loss, covariance_loss = graphmae.vicreg_loss(output.enc_rep)
+    variance_loss, covariance_loss = ssl_common.vicreg_loss(output.enc_rep)
     self.assertAlmostEqual(
         float(losses.variance),
         config.variance_regularization_weight * float(variance_loss),
@@ -1202,12 +1202,12 @@ class GraphDAETest(absltest.TestCase):
     )
     self.assertAlmostEqual(
         float(metrics.embedding_rank_ratio),
-        float(graphmae.effective_rank_ratio(output.enc_rep)),
+        float(ssl_common.effective_rank_ratio(output.enc_rep)),
         places=5,
     )
     self.assertAlmostEqual(
         float(metrics.target_rank_ratio),
-        float(graphmae.effective_rank_ratio(output.target)),
+        float(ssl_common.effective_rank_ratio(output.target)),
         places=5,
     )
 

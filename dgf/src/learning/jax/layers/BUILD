@@ -134,12 +134,29 @@ py_library(
 )
 
 py_library(
+    name = "ssl_common",
+    srcs = ["ssl_common.py"],
+    deps = [
+        ":hetero_gnn",
+        ":registry",
+        ":standard",
+        # dataclasses_json dep,
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/learning/jax:common",
+        # flax:core dep,
+        # jax dep,
+    ],
+)
+
+py_library(
     name = "graphmae",
     srcs = ["graphmae.py"],
     deps = [
         ":graph_masking",
         ":hetero_gnn",
         ":registry",
+        ":ssl_common",
         ":standard",
         # dataclasses_json dep,
         "//dgf/src/data:jax_in_memory_graph",
@@ -155,9 +172,10 @@ py_library(
     srcs = ["graphdae.py"],
     deps = [
         ":graph_masking",
-        ":graphmae",
         ":hetero_gnn",
+        ":message_passing_ops",
         ":registry",
+        ":ssl_common",
         # dataclasses_json dep,
         "//dgf/src/analyse:schema",
         "//dgf/src/data:jax_in_memory_graph",
@@ -323,13 +341,29 @@ py_test(
 )
 
 py_test(
+    name = "ssl_common_test",
+    srcs = ["ssl_common_test.py"],
+    deps = [
+        ":hetero_gnn",
+        ":preprocess",
+        ":ssl_common",
+        # absl/testing:absltest dep,
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/util:gen_test_graph",
+        # jax dep,
+        # numpy dep,
+    ],
+)
+
+py_test(
     name = "graphdae_test",
     srcs = ["graphdae_test.py"],
     deps = [
         ":graphdae",
-        ":graphmae",
         ":hetero_gnn",
         ":preprocess",
+        ":ssl_common",
         # absl/testing:absltest dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
