@@ -21,6 +21,7 @@ import dataclasses_json
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers import standard
+from dgf.src.learning.jax.layers import timeseries_common
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
 import flax.linen as nn
 import jax
@@ -370,20 +371,11 @@ class TimeseriesTransformerEncoder(nn.Module):
     Returns:
       2D static embedding tensor of shape (batch_size, out_dim).
     """
-    assert x.ndim == 3
-
-    mask_expanded = None
-    if self.mask_schema is not None:
-      assert mask is not None
-      assert self.mask_schema.shape is not None
-      assert len(self.mask_schema.shape) == 1
-      assert mask.ndim == 2 and mask.shape == (x.shape[0], x.shape[1])
-      mask_expanded = jnp.expand_dims(mask.astype(x.dtype), axis=-1)
-      # `jnp.where` rather than `x * mask`: padded slots may hold NaN or inf,
-      # and `NaN * 0 = NaN` would leak through every later layer.
-      x = jnp.where(mask[..., jnp.newaxis], x, 0.0)
-    else:
-      assert mask is None
+    prepared = timeseries_common.prepare_masked_sequence(
+        x, mask, self.mask_schema
+    )
+    x = prepared.x
+    mask_expanded = prepared.mask_expanded
 
     # 1. Project the channels to the transformer width.
     x = nn.Dense(features=self.config.dims, name="input_projection")(x)
@@ -438,11 +430,7 @@ class TimeseriesTransformerEncoder(nn.Module):
       # steps, so index T-1 is the newest observed step for every entity.
       x_pooled = x[:, -1, :]
     elif self.config.pooling == "mean":
-      if mask_expanded is not None:
-        valid_counts = jnp.maximum(jnp.sum(mask_expanded, axis=1), 1.0)
-        x_pooled = jnp.sum(x, axis=1) / valid_counts
-      else:
-        x_pooled = jnp.mean(x, axis=1)
+      x_pooled = timeseries_common.masked_mean_pool(x, mask_expanded)
     else:
       raise ValueError(f"Unsupported pooling: {self.config.pooling}.")
 

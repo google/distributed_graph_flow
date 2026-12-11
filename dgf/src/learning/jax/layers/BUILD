@@ -31,16 +31,26 @@ py_library(
 )
 
 py_library(
+    name = "timeseries_common",
+    srcs = ["timeseries_common.py"],
+    deps = [
+        "//dgf/src/data:schema",
+        # jax dep,
+        # jaxtyping dep,
+    ],
+)
+
+py_library(
     name = "timeseries_cnn",
     srcs = ["timeseries_cnn.py"],
     deps = [
         ":registry",
         ":standard",
+        ":timeseries_common",
         # dataclasses_json dep,
         "//dgf/src/data:schema",
         "//dgf/src/learning/jax:common",
         # flax:core dep,
-        # jax dep,
         # jaxtyping dep,
     ],
 )
@@ -51,6 +61,7 @@ py_library(
     deps = [
         ":registry",
         ":standard",
+        ":timeseries_common",
         # dataclasses_json dep,
         "//dgf/src/data:schema",
         "//dgf/src/learning/jax:common",
@@ -465,6 +476,19 @@ py_test(
         ":all",
         ":registry",
         # absl/testing:absltest dep,
+    ],
+)
+
+py_test(
+    name = "timeseries_common_test",
+    srcs = ["timeseries_common_test.py"],
+    deps = [
+        ":timeseries_common",
+        # absl/testing:absltest dep,
+        # absl/testing:parameterized dep,
+        "//dgf/src/data:schema",
+        # jax dep,
+        # numpy dep,
     ],
 )
 
