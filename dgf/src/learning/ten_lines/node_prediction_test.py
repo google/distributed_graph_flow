@@ -1313,16 +1313,17 @@ class NodePredictionClassificationToy(absltest.TestCase):
     super().setUpClass()
 
     # Generate data
-    graph_kwargs = {
-        "num_n1_nodes": 1000,
-        "num_n2_nodes": 500,
-        "accuracy": 0.8,
-    }
     cls.graph_train, cls.schema = gen_test_graph.gen_toy_classification_dataset(
-        **graph_kwargs, random_seed=0
+        num_n1_nodes=4000,
+        num_n2_nodes=1000,
+        accuracy=0.8,
+        random_seed=0,
     )
     cls.graph_test, _ = gen_test_graph.gen_toy_classification_dataset(
-        **graph_kwargs, random_seed=1
+        num_n1_nodes=1000,
+        num_n2_nodes=500,
+        accuracy=0.8,
+        random_seed=1,
     )
 
     # Train a model
@@ -1344,7 +1345,6 @@ class NodePredictionClassificationToy(absltest.TestCase):
         evaluation.num_examples,
         self.graph_test.node_sets["N1"].num_nodes,
     )
-    # TODO(gbm): Stabilize quality.
     self.assertAlmostEqual(evaluation.accuracy, 0.8, delta=0.15)  # pyrefly: ignore[no-matching-overload]
     self.assertIsNotNone(evaluation.auc)
     self.assertGreater(evaluation.auc, 0.5)  # pyrefly: ignore[no-matching-overload]
