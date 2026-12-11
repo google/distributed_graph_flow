@@ -19,6 +19,7 @@ import os
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import graph_snapshots as data_graph_snapshots
 from dgf.src.data import graph_snapshots_metadata as data_snapshot_metadata
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
@@ -1023,6 +1024,21 @@ class CombineGraphSnapshotsTest(parameterized.TestCase):
     self.assertIn("creation_time", schema.edge_sets["e1"].features)
     self.assertIn("deletion_time", schema.edge_sets["e1"].features)
     self.assertEmpty(in_memory_graph_validate_lib.issues(graph, schema))
+
+  def test_combine_snapshots_with_the_same_timestamp_raises(self):
+    graph = _create_graph([b"1"], [1.0], timestamp=100)
+    snapshots = data_graph_snapshots.GraphSnapshots(
+        timestamps=np.array([100, 100], dtype=np.int64),
+        snapshot_ids=["a/s1", "b/s1"],
+        schema=_graph_schema(
+            _node_schema(f1=_feature(_FORMAT.FLOAT_32, _SEMANTIC.NUMERICAL))
+        ),
+        graphs=[graph, graph],
+    )
+    with self.assertRaisesRegex(
+        ValueError, "Cannot combine snapshots with the same timestamp"
+    ):
+      combine_lib.combine_graph_snapshots(snapshots)
 
   def test_combine_graph_snapshots_verbose_logging(self):
     dataset_dir = self.create_tempdir().full_path
