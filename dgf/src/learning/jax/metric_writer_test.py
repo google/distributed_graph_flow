@@ -14,11 +14,15 @@
 
 """Tests for the metric writers."""
 
+import json
 import os
 from unittest import mock
+import urllib.error
+import urllib.request
 
 from absl.testing import absltest
 from dgf.src.learning.jax import metric_writer as metric_writer_lib
+from dgf.src.util import monitoring_server as monitoring_server_lib
 
 
 class FakeWriter:
@@ -80,6 +84,51 @@ class MetricWriterTest(absltest.TestCase):
     writer.flush()
     writer.close()
     self.assertNotEmpty(os.listdir(os.path.join(working_path, "summary")))
+
+  def test_default_writer_with_monitoring_server(self):
+    writer = metric_writer_lib.create_default_metric_writer(
+        working_path=None, export_metrics_to_xm=False, monitoring_port=0
+    )
+    servers = [
+        w
+        for w in writer._writers
+        if isinstance(w, monitoring_server_lib.MonitoringServer)
+    ]
+    self.assertLen(servers, 1)
+    port = servers[0].port
+    try:
+      writer.set_status("Compiling model")
+      writer.write_scalars(10, {"train-loss": 0.25})
+      with urllib.request.urlopen(
+          f"http://127.0.0.1:{port}/metrics.json", timeout=5
+      ) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+      self.assertEqual(payload["status"], "Compiling model")
+      self.assertEqual(payload["series"]["train-loss"], [[10, 0.25]])
+    finally:
+      writer.close()
+    with self.assertRaises(urllib.error.URLError):
+      urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics.json", timeout=5)
+
+  def test_monitoring_server_not_started_if_other_writer_fails(self):
+    working_path = self.create_tempdir().full_path
+    with (
+        mock.patch.object(
+            metric_writer_lib.clu_metric_writers,
+            "SummaryWriter",
+            side_effect=ValueError("Invalid path"),
+        ),
+        mock.patch.object(
+            monitoring_server_lib, "MonitoringServer"
+        ) as mock_server,
+    ):
+      with self.assertRaises(ValueError):
+        metric_writer_lib.create_default_metric_writer(
+            working_path=working_path,
+            export_metrics_to_xm=False,
+            monitoring_port=0,
+        )
+    mock_server.assert_not_called()
 
 
 if __name__ == "__main__":

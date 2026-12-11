@@ -421,3 +421,20 @@ py_test(
         # absl/testing:absltest dep,
     ],
 )
+
+py_library(
+    name = "monitoring_server",
+    srcs = ["monitoring_server.py"],
+    deps = [
+        ":log",
+    ],
+)
+
+py_test(
+    name = "monitoring_server_test",
+    srcs = ["monitoring_server_test.py"],
+    deps = [
+        ":monitoring_server",
+        # absl/testing:absltest dep,
+    ],
+)

@@ -52,6 +52,7 @@ py_library(
     srcs = ["metric_writer.py"],
     deps = [
         # absl/logging dep,
+        "//dgf/src/util:monitoring_server",
         "//dgf/src/util/weak_dep:weak_dep_clu",
     ],
 )
@@ -77,6 +78,7 @@ py_test(
     deps = [
         ":metric_writer",
         # absl/testing:absltest dep,
+        "//dgf/src/util:monitoring_server",
     ],
 )
 
