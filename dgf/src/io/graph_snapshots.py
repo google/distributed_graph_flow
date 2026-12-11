@@ -61,18 +61,22 @@ def _parallel_map(
     return list(executor.map(fn, items))
 
 
-def _read_snapshot_timestamp(snapshot_path: str) -> int:
-  """Reads the timestamp of a single snapshot from its metadata."""
+def _read_snapshot_metadata(
+    snapshot_path: str,
+) -> gf_metadata_lib.GFGraphMetadata:
+  """Reads the metadata of a single snapshot."""
   meta_path = os.path.join(snapshot_path, graph_constants.FILENAME_METADATA)
   with filesystem.open_read(meta_path) as f:
     # pyrefly: ignore[missing-attribute]
     meta = gf_metadata_lib.GFGraphMetadata.from_json(f.read())
   assert meta.timestamp is not None
-  return meta.timestamp
+  return meta
 
 
-def _discover_snapshot(snapshot_path: str) -> tuple[int, str]:
-  """Reads the (timestamp, snapshot_id) of a snapshot."""
+def _discover_snapshot(
+    snapshot_path: str,
+) -> tuple[int, str, gf_metadata_lib.GFGraphMetadata]:
+  """Reads the (timestamp, snapshot_id, metadata) of a snapshot."""
   snapshot_id = os.path.basename(snapshot_path)
   meta_path = os.path.join(snapshot_path, graph_constants.FILENAME_METADATA)
   missing_metadata_error = ValueError(
@@ -82,7 +86,9 @@ def _discover_snapshot(snapshot_path: str) -> tuple[int, str]:
   if filesystem.is_gcs_path(snapshot_path) and not filesystem.exists(meta_path):
     raise missing_metadata_error
   try:
-    return _read_snapshot_timestamp(snapshot_path), snapshot_id
+    meta = _read_snapshot_metadata(snapshot_path)
+    assert meta.timestamp is not None
+    return meta.timestamp, snapshot_id, meta
   except OSError:
     if not filesystem.exists(meta_path):
       raise missing_metadata_error from None
@@ -91,7 +97,7 @@ def _discover_snapshot(snapshot_path: str) -> tuple[int, str]:
 
 def _discover_and_sort_snapshots(
     dataset_path: str, num_workers: int
-) -> list[tuple[int, str]]:
+) -> list[tuple[int, str, gf_metadata_lib.GFGraphMetadata]]:
   """Lists the snapshots of a dataset, sorted by increasing timestamp."""
   snapshots_dir = os.path.join(dataset_path, graph_constants.DIRNAME_SNAPSHOTS)
   if not filesystem.exists(snapshots_dir):
@@ -101,12 +107,15 @@ def _discover_and_sort_snapshots(
   snapshot_info = _parallel_map(_discover_snapshot, snapshot_paths, num_workers)
   if not snapshot_info:
     raise ValueError(f"No snapshot directories found in {snapshots_dir}")
-  snapshot_info.sort()
+  snapshot_info.sort(key=lambda item: (item[0], item[1]))
   return snapshot_info
 
 
 def _read_snapshot_graph(
-    dataset_path: str, snapshot_id: str, schema: schema_lib.GraphSchema
+    dataset_path: str,
+    snapshot_id: str,
+    schema: schema_lib.GraphSchema,
+    metadata: gf_metadata_lib.GFGraphMetadata,
 ) -> in_memory_graph_lib.InMemoryGraph:
   """Reads the in-memory graph of a single snapshot."""
   snapshot_dir = os.path.join(
@@ -115,6 +124,7 @@ def _read_snapshot_graph(
   return graph_in_memory.read_graph(
       snapshot_dir,
       override_schema=schema,
+      override_metadata=metadata,
       verbose=False,
   )[0]
 
@@ -122,15 +132,21 @@ def _read_snapshot_graph(
 def _load_snapshot_graphs(
     dataset_path: str,
     snapshot_ids: Sequence[str],
+    metadatas: Sequence[gf_metadata_lib.GFGraphMetadata],
     schema: schema_lib.GraphSchema,
     num_workers: int,
 ) -> list[in_memory_graph_lib.InMemoryGraph]:
   """Loads the in-memory graph of each snapshot in parallel."""
 
-  def _load_single(snapshot_id: str) -> in_memory_graph_lib.InMemoryGraph:
-    return _read_snapshot_graph(dataset_path, snapshot_id, schema)
+  def _load_single(
+      item: tuple[str, gf_metadata_lib.GFGraphMetadata],
+  ) -> in_memory_graph_lib.InMemoryGraph:
+    snapshot_id, metadata = item
+    return _read_snapshot_graph(dataset_path, snapshot_id, schema, metadata)
 
-  return _parallel_map(_load_single, snapshot_ids, num_workers)
+  return _parallel_map(
+      _load_single, list(zip(snapshot_ids, metadatas, strict=True)), num_workers
+  )
 
 
 class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
@@ -144,10 +160,12 @@ class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
       self,
       dataset_path: str,
       snapshot_ids: Sequence[str],
+      metadatas: Sequence[gf_metadata_lib.GFGraphMetadata],
       schema: schema_lib.GraphSchema,
   ):
     self._dataset_path = dataset_path
     self._snapshot_ids = list(snapshot_ids)
+    self._metadatas = list(metadatas)
     self._schema = schema
 
   def __len__(self) -> int:
@@ -164,10 +182,16 @@ class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
   def __getitem__(self, index):
     if isinstance(index, slice):
       return _SnapshotGraphsOnDisk(
-          self._dataset_path, self._snapshot_ids[index], self._schema
+          self._dataset_path,
+          self._snapshot_ids[index],
+          self._metadatas[index],
+          self._schema,
       )
     return _read_snapshot_graph(
-        self._dataset_path, self._snapshot_ids[index], self._schema
+        self._dataset_path,
+        self._snapshot_ids[index],
+        self._schema,
+        self._metadatas[index],
     )
 
 
@@ -254,8 +278,9 @@ def read_graph_snapshots(
   if verbose:
     log.info("Discovering snapshots in %s", path)
   snapshot_info = _discover_and_sort_snapshots(path, num_workers=num_workers)
-  timestamps = np.array([ts for ts, _ in snapshot_info], dtype=np.int64)
-  snapshot_ids = [snapshot_id for _, snapshot_id in snapshot_info]
+  timestamps = np.array([ts for ts, _, _ in snapshot_info], dtype=np.int64)
+  snapshot_ids = [snapshot_id for _, snapshot_id, _ in snapshot_info]
+  metadatas = [meta for _, _, meta in snapshot_info]
   if verbose:
     log.info(
         "Discovered %d snapshot(s) with timestamps: %s",
@@ -264,12 +289,12 @@ def read_graph_snapshots(
     )
 
   if lazy:
-    graphs = _SnapshotGraphsOnDisk(path, snapshot_ids, schema)
+    graphs = _SnapshotGraphsOnDisk(path, snapshot_ids, metadatas, schema)
   else:
     if verbose:
       log.info("Loading %d snapshot graphs...", len(snapshot_ids))
     graphs = _load_snapshot_graphs(
-        path, snapshot_ids, schema=schema, num_workers=num_workers
+        path, snapshot_ids, metadatas, schema=schema, num_workers=num_workers
     )
     if verbose:
       log.info("Loaded %d snapshot graphs.", len(graphs))
@@ -402,7 +427,7 @@ def write_graph_snapshots(
       if resume and filesystem.exists(
           os.path.join(snapshot_path, graph_constants.FILENAME_METADATA)
       ):
-        written_timestamp = _read_snapshot_timestamp(snapshot_path)
+        written_timestamp = _read_snapshot_metadata(snapshot_path).timestamp
         if written_timestamp != timestamp:
           raise ValueError(
               f"Cannot resume the writing of the dataset {path}: Its snapshot"

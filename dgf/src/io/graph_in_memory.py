@@ -368,6 +368,7 @@ def read_graph(
     path: str,
     *,
     override_schema: schema_lib.GraphSchema | None = None,
+    override_metadata: gf_metadata_lib.GFGraphMetadata | None = None,
     verbose: bool = False,
     remove_dangling_edges: bool = False,
     schema_filter: schema_lib.GraphSchemaFilter | None = None,
@@ -389,6 +390,8 @@ def read_graph(
     path: Path to the GF Graph directory.
     override_schema: If specified, overrides the schema. This can be used to
       load only a subset of nodesets/edgesets/features.
+    override_metadata: If specified, skips reading metadata.json from disk and
+      uses this metadata instead.
     verbose: If True, print progress information to stdout.
     remove_dangling_edges: If False (default), fails if an edge is dangling
       (i.e., it refers to non-existing nodes). If True, dangling edges are
@@ -429,10 +432,13 @@ def read_graph(
     )
 
   # Metadata
-  with filesystem.open_read(os.path.join(path, FILENAME_METADATA)) as f:
-    if verbose:
-      log.info("Reading metadata from %s", path)
-    metadata = gf_metadata_lib.GFGraphMetadata.from_json(f.read())  # pyrefly: ignore[missing-attribute]
+  if override_metadata is not None:
+    metadata = override_metadata
+  else:
+    with filesystem.open_read(os.path.join(path, FILENAME_METADATA)) as f:
+      if verbose:
+        log.info("Reading metadata from %s", path)
+      metadata = gf_metadata_lib.GFGraphMetadata.from_json(f.read())  # pyrefly: ignore[missing-attribute]
 
   if metadata.version > MAX_SUPPORTED_GF_VERSION:
     raise NotImplementedError(
@@ -480,10 +486,11 @@ def read_graph(
     )
 
   end_time = time.monotonic()
-  log.info(
-      "Graph read in memory in %s",
-      util_lib.format_duration(end_time - start_time),
-  )
+  if verbose:
+    log.info(
+        "Graph read in memory in %s",
+        util_lib.format_duration(end_time - start_time),
+    )
 
   graph = in_memory_graph_lib.InMemoryGraph(
       node_sets=node_sets,

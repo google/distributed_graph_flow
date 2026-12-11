@@ -148,9 +148,23 @@ py_library(
 )
 
 py_library(
+    name = "snapshots",
+    srcs = ["snapshots.py"],
+    deps = [
+        "//dgf/src/data:graph_snapshots",
+        "//dgf/src/data:in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/sampling:config",
+        "//dgf/src/sampling:in_memory_sampler",
+        # numpy dep,
+    ],
+)
+
+py_library(
     name = "dataset",
     srcs = ["dataset.py"],
     deps = [
+        ":snapshots",
         "//dgf/src/data:graph_snapshots",
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:padding",
@@ -563,10 +577,25 @@ py_test(
         ":dataset",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
-        "//dgf/src/data:graph_snapshots",
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/io:tf_graph_sample",
+        "//dgf/src/sampling:config",
+        "//dgf/src/util:gen_test_graph",
+        "//dgf/src/validate:in_memory_graph",
+        # numpy dep,
+    ],
+)
+
+py_test(
+    name = "snapshots_test",
+    srcs = ["snapshots_test.py"],
+    deps = [
+        ":dataset",
+        ":snapshots",
+        # absl/testing:absltest dep,
+        "//dgf/src/data:graph_snapshots",
+        "//dgf/src/data:in_memory_graph",
         "//dgf/src/sampling:config",
         "//dgf/src/util:gen_test_graph",
         "//dgf/src/validate:in_memory_graph",
