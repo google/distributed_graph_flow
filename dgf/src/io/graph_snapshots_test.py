@@ -157,6 +157,113 @@ class GraphSnapshotsTest(absltest.TestCase):
     self._write_dataset(root_dir, schema, snapshots)
     return schema
 
+  def _create_two_datasets(self, root_dir: str) -> schema_lib.GraphSchema:
+    """Creates the datasets "a" and "b", with a snapshot each at timestamp 100."""
+    schema = _create_schema()
+    snapshots_by_dataset = {
+        "a": [
+            ("late", _create_graph([b"1"], [1.0], timestamp=200)),
+            ("early", _create_graph([b"1", b"2"], [2.0, 3.0], timestamp=100)),
+        ],
+        "b": [
+            ("first", _create_graph([b"7"], [4.0], timestamp=100)),
+            ("second", _create_graph([b"7", b"8"], [5.0, 6.0], timestamp=300)),
+        ],
+    }
+    for name, snapshots in snapshots_by_dataset.items():
+      filesystem.makedirs(os.path.join(root_dir, name))
+      self._write_dataset(os.path.join(root_dir, name), schema, snapshots)
+    return schema
+
+  def test_read_several_datasets_as_one(self):
+    root_dir = self.create_tempdir().full_path
+    expected_schema = self._create_two_datasets(root_dir)
+
+    for lazy in (False, True):
+      snapshots = graph_snapshots.read_graph_snapshots(
+          root_dir, multi=["b", "a"], lazy=lazy
+      )
+
+      # The snapshots of the two datasets are sorted together by timestamp,
+      # then by id.
+      test_util.assert_are_equal(
+          self,
+          snapshots.timestamps,
+          np.array([100, 100, 200, 300], dtype=np.int64),
+      )
+      self.assertEqual(
+          list(snapshots.snapshot_ids),
+          ["a/early", "b/first", "a/late", "b/second"],
+      )
+      test_util.assert_are_equal(self, snapshots.schema, expected_schema)
+      self.assertLen(snapshots.graphs, 4)
+      self.assertEqual(
+          [
+              graph.node_sets["n1"].features["f1"].tolist()
+              for graph in snapshots.graphs
+          ],
+          [[2.0, 3.0], [4.0], [1.0], [5.0, 6.0]],
+      )
+      self.assertEqual(
+          [graph.timestamp for graph in snapshots.graphs], [100, 100, 200, 300]
+      )
+
+  def test_read_several_datasets_validates_each_dataset(self):
+    root_dir = self.create_tempdir().full_path
+    self._create_two_datasets(root_dir)
+
+    with mock.patch.object(
+        graph_snapshots.snapshots_validate_lib,
+        "validate_snapshots",
+        wraps=graph_snapshots.snapshots_validate_lib.validate_snapshots,
+    ) as validate_mock:
+      graph_snapshots.read_graph_snapshots(
+          root_dir, multi=["a", "b"], lazy=True, validate=True
+      )
+
+    self.assertEqual(
+        [call.args[0] for call in validate_mock.call_args_list],
+        [os.path.join(root_dir, "a"), os.path.join(root_dir, "b")],
+    )
+
+  def test_read_datasets_with_different_schemas_raises(self):
+    root_dir = self.create_tempdir().full_path
+    schema = self._create_two_datasets(root_dir)
+    del schema.node_sets["n1"].features["f1"]
+    io_schema.write_schema(
+        schema, os.path.join(root_dir, "b", graph_constants.FILENAME_SCHEMA)
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "The schema of .*/b is not the schema of .*/a"
+    ):
+      graph_snapshots.read_graph_snapshots(root_dir, multi=["a", "b"])
+
+  def test_read_invalid_dataset_names_raises(self):
+    root_dir = self.create_tempdir().full_path
+    self._create_two_datasets(root_dir)
+
+    for multi in ([], ["a", "a"], "ab"):
+      with self.assertRaisesRegex(
+          ValueError, "non-empty list of different dataset names"
+      ):
+        graph_snapshots.read_graph_snapshots(root_dir, multi=multi)
+
+  def test_write_snapshots_with_the_same_timestamp_raises(self):
+    snapshots = data_graph_snapshots.GraphSnapshots(
+        timestamps=np.array([100, 100], dtype=np.int64),
+        snapshot_ids=["first", "second"],
+        schema=_create_schema(),
+        graphs=[_create_graph([b"1"], [1.0], timestamp=100)] * 2,
+    )
+    path = os.path.join(self.create_tempdir().full_path, "dataset")
+
+    with self.assertRaisesRegex(
+        ValueError, "Cannot write snapshots with the same timestamp"
+    ):
+      graph_snapshots.write_graph_snapshots(snapshots, path)
+    self.assertFalse(filesystem.exists(path))
+
   def test_read_graph_snapshots_sorts_by_timestamp(self):
     dataset_dir = self.create_tempdir().full_path
     self._create_sample_dataset(dataset_dir)
@@ -232,7 +339,8 @@ class GraphSnapshotsTest(absltest.TestCase):
     self._create_sample_dataset(dataset_dir, include_duplicate=True)
 
     with self.assertRaisesRegex(
-        ValueError, "timestamps must be strictly increasing"
+        ValueError,
+        "'snap_alpha' and 'snap_beta' of .* have the same timestamp 100",
     ):
       graph_snapshots.read_graph_snapshots(dataset_dir)
     with self.assertRaisesRegex(ValueError, "errors found"):
@@ -293,7 +401,7 @@ class GraphSnapshotsTest(absltest.TestCase):
       )
 
     with self.assertRaisesRegex(
-        ValueError, "timestamps must be strictly increasing"
+        ValueError, "timestamps must be sorted in increasing order"
     ):
       data_graph_snapshots.GraphSnapshots(
           timestamps=np.array([200, 100], dtype=np.int64),
@@ -302,15 +410,14 @@ class GraphSnapshotsTest(absltest.TestCase):
           graphs=[g2, g1],
       )
 
-    with self.assertRaisesRegex(
-        ValueError, "timestamps must be strictly increasing"
-    ):
-      data_graph_snapshots.GraphSnapshots(
-          timestamps=np.array([100, 100], dtype=np.int64),
-          snapshot_ids=["s1", "s1_dup"],
-          schema=schema,
-          graphs=[g1, g1],
-      )
+    # Two snapshots of two datasets can have the same timestamp.
+    snapshots = data_graph_snapshots.GraphSnapshots(
+        timestamps=np.array([100, 100], dtype=np.int64),
+        snapshot_ids=["a/s1", "b/s1"],
+        schema=schema,
+        graphs=[g1, g1],
+    )
+    self.assertLen(snapshots, 2)
 
   def test_slicing_snapshots(self):
     graphs = [

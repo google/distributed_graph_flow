@@ -108,6 +108,10 @@ snapshots = dgf.io.read_graph_snapshots("/tmp/my_snapshots")
 temporal_graph, temporal_schema = dgf.io.read_graph_snapshots_as_temporal_graph(
     "/tmp/my_snapshots"
 )
+
+# Read several datasets with the same schema (/tmp/my_datasets/a and
+# /tmp/my_datasets/b) as a single one, e.g. to train a model on all of them.
+snapshots = dgf.io.read_graph_snapshots("/tmp/my_datasets", multi=["a", "b"])
 ```
 
 A GF Graph Snapshots dataset can be created manually (for example, by exporting

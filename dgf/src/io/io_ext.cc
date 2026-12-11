@@ -48,8 +48,11 @@ class ByteIdToIdxMapper {
 
     // Index the values.
     auto ids_array = std::move(ids_array_or.value());
-    for (size_t idx = 0; idx < ids_array.size(); idx++) {
-      index_[ids_array[idx]] = idx;
+    {
+      nb::gil_scoped_release release;
+      for (size_t idx = 0; idx < ids_array.size(); idx++) {
+        index_[ids_array[idx]] = idx;
+      }
     }
 
     // Keep a pointer to the values to make sure they are not deleted.
@@ -123,7 +126,13 @@ PairMapping(const ByteIdToIdxMapper& mapper1, const ByteIdToIdxMapper& mapper2,
 
   {
     nb::gil_scoped_release release;
-    util::concurrency::ThreadPool pool(num_threads);
+    // A thread takes about 0.1 ms to start and maps about 25'000 ids per ms:
+    // Small arrays are mapped in the calling thread, and large ones with at
+    // most one thread per 100'000 ids.
+    const int64_t max_num_threads =
+        std::min<int64_t>(num_threads, cols / 100'000);
+    util::concurrency::ThreadPool pool(
+        max_num_threads <= 1 ? 0 : static_cast<int>(max_num_threads));
 
     // Find the optimal parameters.
     const size_t target_block_size = 1000;

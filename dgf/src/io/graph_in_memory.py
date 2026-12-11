@@ -54,8 +54,8 @@ MAX_SUPPORTED_GF_VERSION = graph_constants.MAX_SUPPORTED_GF_VERSION
 
 
 IMPLICIT_EDGE_FEATURES = {KEY_SOURCE, KEY_TARGET}
-# Maximum number of nodesets and edgesets written in parallel by write_graph.
-_MAX_PARALLEL_WRITTEN_SETS = 8
+# Maximum number of nodesets and edgesets read or written in parallel.
+_MAX_PARALLEL_SETS = 8
 
 # Highest GF version number supported
 
@@ -446,44 +446,57 @@ def read_graph(
         f" {MAX_SUPPORTED_GF_VERSION} are supported."
     )
 
-  # Node sets
   node_sets = {}
-
   # Maps each node set name to a vectorized function that converts raw byte
   # IDs to integer indices.
   nodeset_mapping = {}
-
-  for nodeset_name, nodeset_def in schema.node_sets.items():
-    if verbose:
-      log.info("Reading nodeset %s from %s", nodeset_name, path)
-    features, num_nodes, mapper = _read_node_set(
-        path, nodeset_name, nodeset_def, metadata.container, verbose
-    )
-    node_sets[nodeset_name] = in_memory_graph_lib.InMemoryNodeSet(
-        features=features,
-        num_nodes=num_nodes,
-    )
-    nodeset_mapping[nodeset_name] = mapper
-
-  # Edge sets
   edge_sets = {}
-  for edgeset_name, edgeset_def in schema.edge_sets.items():
+  # Opening a file takes time on a distributed filesystem: The nodesets are
+  # read in parallel, then the edgesets, which need the node id mappings.
+  with futures.ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SETS) as executor:
     if verbose:
-      log.info("Reading edgeset %s from %s", edgeset_name, path)
-    adjacency, features = _read_edge_set(
-        path,
-        edgeset_name,
-        edgeset_def,
-        nodeset_mapping,
-        metadata.container,
-        schema,
-        remove_dangling_edges=remove_dangling_edges,
-        verbose=verbose,
-    )
-    edge_sets[edgeset_name] = in_memory_graph_lib.InMemoryEdgeSet(
-        adjacency=adjacency,
-        features=features,
-    )
+      log.info("Reading %d nodeset(s) from %s", len(schema.node_sets), path)
+    node_tasks = {
+        nodeset_name: executor.submit(
+            _read_node_set,
+            path,
+            nodeset_name,
+            nodeset_def,
+            metadata.container,
+            verbose,
+        )
+        for nodeset_name, nodeset_def in schema.node_sets.items()
+    }
+    for nodeset_name, node_task in node_tasks.items():
+      features, num_nodes, mapper = node_task.result()
+      node_sets[nodeset_name] = in_memory_graph_lib.InMemoryNodeSet(
+          features=features,
+          num_nodes=num_nodes,
+      )
+      nodeset_mapping[nodeset_name] = mapper
+
+    if verbose:
+      log.info("Reading %d edgeset(s) from %s", len(schema.edge_sets), path)
+    edge_tasks = {
+        edgeset_name: executor.submit(
+            _read_edge_set,
+            path,
+            edgeset_name,
+            edgeset_def,
+            nodeset_mapping,
+            metadata.container,
+            schema,
+            remove_dangling_edges=remove_dangling_edges,
+            verbose=verbose,
+        )
+        for edgeset_name, edgeset_def in schema.edge_sets.items()
+    }
+    for edgeset_name, edge_task in edge_tasks.items():
+      adjacency, features = edge_task.result()
+      edge_sets[edgeset_name] = in_memory_graph_lib.InMemoryEdgeSet(
+          adjacency=adjacency,
+          features=features,
+      )
 
   end_time = time.monotonic()
   if verbose:
@@ -637,9 +650,7 @@ def write_graph(
     )
 
   # Opening and closing a file takes seconds on a distributed filesystem.
-  with futures.ThreadPoolExecutor(
-      max_workers=_MAX_PARALLEL_WRITTEN_SETS
-  ) as executor:
+  with futures.ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SETS) as executor:
     write_tasks = [
         *(
             executor.submit(write_node_set, nodeset_name, nodeset_schema)

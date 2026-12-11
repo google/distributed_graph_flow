@@ -2226,6 +2226,35 @@ class NodeEmbeddingGraphSnapshotsTest(absltest.TestCase):
     self.assertEqual(embeddings.shape, (60, 8))
     self.assertTrue(np.all(np.isfinite(embeddings)))
 
+  def test_train_on_the_snapshots_of_several_datasets(self):
+    path = self.create_tempdir().full_path
+    # Two datasets, with a snapshot each at timestamp 200.
+    graph_snapshots_io.write_graph_snapshots(
+        self.snapshots[:3], os.path.join(path, "a")
+    )
+    graph_snapshots_io.write_graph_snapshots(
+        self.snapshots[2:], os.path.join(path, "b")
+    )
+    snapshots = graph_snapshots_io.read_graph_snapshots(
+        path, multi=["a", "b"], lazy=True
+    )
+    np.testing.assert_array_equal(
+        snapshots.timestamps, [0, 100, 200, 200, 300, 400]
+    )
+
+    model = node_embedding_train.train_node_embedding_model(
+        graph=snapshots,
+        schema=snapshots.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        validation_ratio=0.4,
+        **RAPID_TRAINING_KWARGS,
+    )
+
+    embeddings = model.predict(snapshots.graphs[-1], verbose=0)
+    self.assertEqual(embeddings.shape, (60, 8))
+    self.assertTrue(np.all(np.isfinite(embeddings)))
+
   def test_dae_mode_with_validation_snapshots(self):
     model = node_embedding_train.train_node_embedding_model(
         graph=self.snapshots[:3],
