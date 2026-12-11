@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import concurrent.futures
 import dataclasses
+import functools
 import os
 from typing import TypeVar, overload
 
@@ -73,11 +74,29 @@ def _read_snapshot_metadata(
   return meta
 
 
+@dataclasses.dataclass(frozen=True)
+class _SnapshotOnDisk:
+  """A snapshot of a dataset on disk.
+
+  Attributes:
+    timestamp: Timestamp of the snapshot.
+    snapshot_id: Name of the snapshot directory, after the name of its dataset
+      when several datasets are read.
+    path: Path of the snapshot directory.
+    metadata: Metadata of the graph of the snapshot.
+  """
+
+  timestamp: int
+  snapshot_id: str
+  path: str
+  metadata: gf_metadata_lib.GFGraphMetadata
+
+
 def _discover_snapshot(
-    snapshot_path: str,
-) -> tuple[int, str, gf_metadata_lib.GFGraphMetadata]:
-  """Reads the (timestamp, snapshot_id, metadata) of a snapshot."""
-  snapshot_id = os.path.basename(snapshot_path)
+    snapshot_path: str, snapshot_id_prefix: str
+) -> _SnapshotOnDisk:
+  """Reads the metadata of the snapshot in a directory."""
+  snapshot_id = snapshot_id_prefix + os.path.basename(snapshot_path)
   meta_path = os.path.join(snapshot_path, graph_constants.FILENAME_METADATA)
   missing_metadata_error = ValueError(
       f"Snapshot {snapshot_id!r} missing metadata.json at {meta_path}"
@@ -88,88 +107,83 @@ def _discover_snapshot(
   try:
     meta = _read_snapshot_metadata(snapshot_path)
     assert meta.timestamp is not None
-    return meta.timestamp, snapshot_id, meta
+    return _SnapshotOnDisk(
+        timestamp=meta.timestamp,
+        snapshot_id=snapshot_id,
+        path=snapshot_path,
+        metadata=meta,
+    )
   except OSError:
     if not filesystem.exists(meta_path):
       raise missing_metadata_error from None
     raise
 
 
-def _discover_and_sort_snapshots(
-    dataset_path: str, num_workers: int
-) -> list[tuple[int, str, gf_metadata_lib.GFGraphMetadata]]:
-  """Lists the snapshots of a dataset, sorted by increasing timestamp."""
+def _discover_snapshots(
+    dataset_path: str, snapshot_id_prefix: str, num_workers: int
+) -> list[_SnapshotOnDisk]:
+  """Lists the snapshots of a dataset, whose timestamps are all different."""
   snapshots_dir = os.path.join(dataset_path, graph_constants.DIRNAME_SNAPSHOTS)
   if not filesystem.exists(snapshots_dir):
     raise ValueError(f"Snapshots directory missing at {snapshots_dir}")
   # Each entry of the snapshots directory is a snapshot.
   snapshot_paths = sorted(filesystem.glob(os.path.join(snapshots_dir, "*")))
-  snapshot_info = _parallel_map(_discover_snapshot, snapshot_paths, num_workers)
-  if not snapshot_info:
+  snapshots = _parallel_map(
+      functools.partial(
+          _discover_snapshot, snapshot_id_prefix=snapshot_id_prefix
+      ),
+      snapshot_paths,
+      num_workers,
+  )
+  if not snapshots:
     raise ValueError(f"No snapshot directories found in {snapshots_dir}")
-  snapshot_info.sort(key=lambda item: (item[0], item[1]))
-  return snapshot_info
+  snapshot_by_timestamp: dict[int, _SnapshotOnDisk] = {}
+  for snapshot in snapshots:
+    other = snapshot_by_timestamp.setdefault(snapshot.timestamp, snapshot)
+    if other is not snapshot:
+      # Two snapshots of a dataset are states of the same graph at two times.
+      raise ValueError(
+          f"The snapshots {other.snapshot_id!r} and {snapshot.snapshot_id!r}"
+          f" of {dataset_path} have the same timestamp {snapshot.timestamp}."
+      )
+  return snapshots
+
+
+def _read_dataset_schema(dataset_path: str) -> schema_lib.GraphSchema:
+  """Reads the schema of a dataset."""
+  schema_path = os.path.join(dataset_path, graph_constants.FILENAME_SCHEMA)
+  if not filesystem.exists(schema_path):
+    raise ValueError(f"Root schema.json missing at {schema_path}")
+  return io_schema.read_schema(schema_path)
 
 
 def _read_snapshot_graph(
-    dataset_path: str,
-    snapshot_id: str,
-    schema: schema_lib.GraphSchema,
-    metadata: gf_metadata_lib.GFGraphMetadata,
+    snapshot: _SnapshotOnDisk, schema: schema_lib.GraphSchema
 ) -> in_memory_graph_lib.InMemoryGraph:
   """Reads the in-memory graph of a single snapshot."""
-  snapshot_dir = os.path.join(
-      dataset_path, graph_constants.DIRNAME_SNAPSHOTS, snapshot_id
-  )
   return graph_in_memory.read_graph(
-      snapshot_dir,
+      snapshot.path,
       override_schema=schema,
-      override_metadata=metadata,
+      override_metadata=snapshot.metadata,
       verbose=False,
   )[0]
 
 
-def _load_snapshot_graphs(
-    dataset_path: str,
-    snapshot_ids: Sequence[str],
-    metadatas: Sequence[gf_metadata_lib.GFGraphMetadata],
-    schema: schema_lib.GraphSchema,
-    num_workers: int,
-) -> list[in_memory_graph_lib.InMemoryGraph]:
-  """Loads the in-memory graph of each snapshot in parallel."""
-
-  def _load_single(
-      item: tuple[str, gf_metadata_lib.GFGraphMetadata],
-  ) -> in_memory_graph_lib.InMemoryGraph:
-    snapshot_id, metadata = item
-    return _read_snapshot_graph(dataset_path, snapshot_id, schema, metadata)
-
-  return _parallel_map(
-      _load_single, list(zip(snapshot_ids, metadatas, strict=True)), num_workers
-  )
-
-
 class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
-  """The graphs of the snapshots of a dataset, read from disk when accessed.
+  """The graphs of snapshots on disk, read from disk when accessed.
 
   A graph is read each time it is accessed and it is not kept: Only the graphs
   held by the caller are in memory. A slice of the graphs does not read them.
   """
 
   def __init__(
-      self,
-      dataset_path: str,
-      snapshot_ids: Sequence[str],
-      metadatas: Sequence[gf_metadata_lib.GFGraphMetadata],
-      schema: schema_lib.GraphSchema,
+      self, snapshots: Sequence[_SnapshotOnDisk], schema: schema_lib.GraphSchema
   ):
-    self._dataset_path = dataset_path
-    self._snapshot_ids = list(snapshot_ids)
-    self._metadatas = list(metadatas)
+    self._snapshots = snapshots
     self._schema = schema
 
   def __len__(self) -> int:
-    return len(self._snapshot_ids)
+    return len(self._snapshots)
 
   @overload
   def __getitem__(self, index: int) -> in_memory_graph_lib.InMemoryGraph:
@@ -181,18 +195,8 @@ class _SnapshotGraphsOnDisk(Sequence[in_memory_graph_lib.InMemoryGraph]):
 
   def __getitem__(self, index):
     if isinstance(index, slice):
-      return _SnapshotGraphsOnDisk(
-          self._dataset_path,
-          self._snapshot_ids[index],
-          self._metadatas[index],
-          self._schema,
-      )
-    return _read_snapshot_graph(
-        self._dataset_path,
-        self._snapshot_ids[index],
-        self._schema,
-        self._metadatas[index],
-    )
+      return _SnapshotGraphsOnDisk(self._snapshots[index], self._schema)
+    return _read_snapshot_graph(self._snapshots[index], self._schema)
 
 
 def read_graph_snapshots(
@@ -202,6 +206,7 @@ def read_graph_snapshots(
     lazy: bool = False,
     validate: bool = False,
     schema_filter: schema_lib.GraphSchemaFilter | None = None,
+    multi: Sequence[str] | None = None,
 ) -> graph_snapshots_lib.GraphSnapshots:
   """Reads a DGF Graph Snapshots dataset from disk.
 
@@ -240,11 +245,17 @@ def read_graph_snapshots(
           feature_fn=lambda name, feature_schema: name != "description"
       ),
   )
+
+  # The datasets /path/to/datasets/a and /path/to/datasets/b as a single one.
+  snapshots = dgf.io.read_graph_snapshots(
+      "/path/to/datasets", multi=["a", "b"], lazy=True
+  )
   ```
 
   Args:
     path: Path to the dataset directory containing 'schema.json' and a
-      'snapshots/' sub-directory.
+      'snapshots/' sub-directory. If multi is set, path to the directory of the
+      datasets.
     verbose: If True, print progress information.
     num_workers: Number of threads used to read the snapshots.
     lazy: If True, the graphs are not loaded: each one is read from disk each
@@ -252,56 +263,90 @@ def read_graph_snapshots(
     validate: If True, validates the dataset layout before returning. Set to
       False for a faster loading.
     schema_filter: Optional filter of the schema of the dataset. Only the
-      matching nodesets, edgesets and features are read, and they are the
-      schema of the returned snapshots. The primary ID feature of each nodeset
-      should be kept.
+      matching nodesets, edgesets and features are read, and they are the schema
+      of the returned snapshots. The primary ID feature of each nodeset should
+      be kept.
+    multi: Names of the sub-directories of path that are each a dataset. The
+      datasets should have the same schema. Their snapshots are returned
+      together, with ids of the form <dataset name>/<snapshot directory>. If
+      None, path is a single dataset.
 
   Returns:
     The graph snapshots, sorted by increasing timestamp.
   """
-  schema_path = os.path.join(path, graph_constants.FILENAME_SCHEMA)
-  if not filesystem.exists(schema_path):
-    raise ValueError(f"Root schema.json missing at {schema_path}")
+  if multi is None:
+    # A single dataset: Its snapshot ids are the names of its snapshot
+    # directories.
+    dataset_paths = [path]
+    snapshot_id_prefixes = [""]
+  else:
+    # Several datasets: The snapshot ids start with the name of the dataset.
+    if isinstance(multi, str) or not multi or len(set(multi)) != len(multi):
+      raise ValueError(
+          "multi should be a non-empty list of different dataset names. Got"
+          f" {multi!r}."
+      )
+    dataset_paths = [os.path.join(path, name) for name in multi]
+    snapshot_id_prefixes = [f"{name}/" for name in multi]
+
   if verbose:
-    log.info("Reading global schema from %s", schema_path)
-  schema = io_schema.read_schema(schema_path)
+    log.info("Reading the schema of %s", dataset_paths[0])
+  schema = _read_dataset_schema(dataset_paths[0])
+  for dataset_path in dataset_paths[1:]:
+    if _read_dataset_schema(dataset_path) != schema:
+      raise ValueError(
+          f"The schema of {dataset_path} is not the schema of"
+          f" {dataset_paths[0]}: Datasets read together should have the same"
+          " schema."
+      )
   if schema_filter is not None:
     schema = transform_schema.filter_schema(schema, schema_filter)
   # Reading a graph fixes its schema in place: The schema is fixed before it is
   # shared by the snapshots, whose graphs can be read in parallel.
   analyse_schema.fix_schema(schema)
 
-  if validate:
+  snapshots: list[_SnapshotOnDisk] = []
+  for dataset_path, snapshot_id_prefix in zip(
+      dataset_paths, snapshot_id_prefixes, strict=True
+  ):
+    if validate:
+      if verbose:
+        log.info("Validating the layout of %s", dataset_path)
+      snapshots_validate_lib.validate_snapshots(
+          dataset_path, validate_contents=False
+      )
     if verbose:
-      log.info("Validating the layout of %s", path)
-    snapshots_validate_lib.validate_snapshots(path, validate_contents=False)
-  if verbose:
-    log.info("Discovering snapshots in %s", path)
-  snapshot_info = _discover_and_sort_snapshots(path, num_workers=num_workers)
-  timestamps = np.array([ts for ts, _, _ in snapshot_info], dtype=np.int64)
-  snapshot_ids = [snapshot_id for _, snapshot_id, _ in snapshot_info]
-  metadatas = [meta for _, _, meta in snapshot_info]
+      log.info("Discovering snapshots in %s", dataset_path)
+    snapshots.extend(
+        _discover_snapshots(dataset_path, snapshot_id_prefix, num_workers)
+    )
+  snapshots.sort(
+      key=lambda snapshot: (snapshot.timestamp, snapshot.snapshot_id)
+  )
+  timestamps = np.array([s.timestamp for s in snapshots], dtype=np.int64)
   if verbose:
     log.info(
         "Discovered %d snapshot(s) with timestamps: %s",
-        len(snapshot_ids),
+        len(snapshots),
         timestamps,
     )
 
   if lazy:
-    graphs = _SnapshotGraphsOnDisk(path, snapshot_ids, metadatas, schema)
+    graphs = _SnapshotGraphsOnDisk(snapshots, schema)
   else:
     if verbose:
-      log.info("Loading %d snapshot graphs...", len(snapshot_ids))
-    graphs = _load_snapshot_graphs(
-        path, snapshot_ids, metadatas, schema=schema, num_workers=num_workers
+      log.info("Loading %d snapshot graphs...", len(snapshots))
+    graphs = _parallel_map(
+        lambda snapshot: _read_snapshot_graph(snapshot, schema),
+        snapshots,
+        num_workers,
     )
     if verbose:
       log.info("Loaded %d snapshot graphs.", len(graphs))
 
   return graph_snapshots_lib.GraphSnapshots(
       timestamps=timestamps,
-      snapshot_ids=snapshot_ids,
+      snapshot_ids=[snapshot.snapshot_id for snapshot in snapshots],
       schema=schema,
       graphs=graphs,
   )
@@ -390,6 +435,12 @@ def write_graph_snapshots(
   # written, so that a dataset is never written outside of `path`.
   for snapshot_id in snapshots.snapshot_ids:
     _check_snapshot_id(snapshot_id)
+  if len(np.unique(snapshots.timestamps)) != len(snapshots):
+    raise ValueError(
+        "Cannot write snapshots with the same timestamp in a dataset: The"
+        " snapshots of a dataset are the states of the same graph at different"
+        " times."
+    )
   schema_path = os.path.join(path, graph_constants.FILENAME_SCHEMA)
   if filesystem.exists(schema_path):
     # The dataset exists: The snapshots are added to it. The schema of the

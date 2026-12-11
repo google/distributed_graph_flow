@@ -17,6 +17,9 @@
   `dgf.io.read_graph_snapshots`. Snapshots in memory are reused across multiple
   batches and replaced asynchronously from a prefetch buffer, which makes the
   training faster. Add `dgf.io.write_graph_snapshots` with resumable writing.
+  Read several Graph Snapshots datasets with the same schema as a single one
+  with the `multi` argument of `dgf.io.read_graph_snapshots`, e.g. to train a
+  model on the snapshots of several graphs.
 - Add `FeatureSemantic.TEXT`, automatic text detection, and
   `dgf.transform.TextEmbeddingNormalizer` across `train_node_model`,
   `train_link_model`, and `model.describe()`.
