@@ -80,6 +80,33 @@ class IOCCTest(parameterized.TestCase):
     self.assertEqual(missmatch1, 2)
     self.assertEqual(missmatch2, -1)
 
+  def test_two_large_NumpyBytesArray(self):
+    # Large arrays are mapped with several threads.
+    num_ids = 1000
+    num_values = 300_000
+    mapper = lib.ByteIdToIdxMapper(
+        np.array([b"id_%d" % index for index in range(num_ids)])
+    )
+    rng = np.random.default_rng(0)
+    idxs1 = rng.integers(0, num_ids, num_values)
+    idxs2 = rng.integers(0, num_ids, num_values)
+    values1 = np.array([b"id_%d" % index for index in idxs1])
+    values2 = np.array([b"id_%d" % index for index in idxs2])
+    # The last value of the second array is not in the index.
+    values2[-1] = b"_"
+
+    result, missmatch1, missmatch2 = lib.PairMapping(
+        mapper, mapper, values1, values2, 4
+    )
+
+    expected_idxs2 = idxs2.copy()
+    expected_idxs2[-1] = -1
+    test_util.assert_are_equal(
+        self, result, np.stack([idxs1, expected_idxs2]).astype(np.int64)
+    )
+    self.assertEqual(missmatch1, -1)
+    self.assertEqual(missmatch2, num_values - 1)
+
 
 if __name__ == "__main__":
   absltest.main()

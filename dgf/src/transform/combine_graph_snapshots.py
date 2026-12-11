@@ -823,7 +823,8 @@ def combine_graph_snapshots(
   ```
 
   Args:
-    snapshots: The graph snapshots to combine, sorted by increasing timestamp.
+    snapshots: The graph snapshots of a single dataset to combine, sorted by
+      increasing timestamp.
     verbose: If True, print progress information.
 
   Returns:
@@ -838,6 +839,12 @@ def combine_graph_snapshots(
 
   snapshot_graphs = snapshots.graphs
   timestamps = snapshots.timestamps
+  if not np.all(timestamps[:-1] < timestamps[1:]):
+    raise ValueError(
+        "Cannot combine snapshots with the same timestamp: Only the snapshots"
+        " of a single dataset, which are the states of the same graph at"
+        " different times, can be combined."
+    )
 
   temporal_node_sets: dict[str, in_memory_graph_lib.InMemoryNodeSet] = {}
   temporal_node_schemas: dict[str, schema_lib.NodeSchema] = {}
