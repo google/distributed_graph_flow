@@ -16,6 +16,7 @@ import os
 import struct
 import tempfile
 from typing import Any
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import apache_beam as beam
@@ -177,6 +178,52 @@ class TfGnnGraphSampleTest(parameterized.TestCase):
             tf_samples,
             util.equal_to(expected_tf_samples, test_util.are_equal),
         )
+
+  def test_write_tf_graph_sample_all_formats(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={
+                    feature_format.name: schema_lib.FeatureSchema(
+                        format=feature_format
+                    )
+                    for feature_format in (
+                        feature_format_lib.FEATURE_FORMAT_TO_NP_DTYPE
+                    )
+                }
+            )
+        },
+        edge_sets={},
+    )
+    rng = np.random.default_rng(seed=1)
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph.InMemoryNodeSet(
+                num_nodes=3,
+                features={
+                    feature_name: _random_feature(rng, feature_schema, 3)
+                    for feature_name, feature_schema in schema.node_sets[
+                        "n1"
+                    ].features.items()
+                },
+            )
+        },
+        edge_sets={},
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      path = os.path.join(tmpdir, "samples@*.tfrecord.gz")
+      with beam.Pipeline(_get_runner()) as p:
+        tf_graph_sample.write_tfgnn_graphs_beam(
+            p
+            | beam.Create(
+                [distributed_graph_lib.KeyedInMemoryGraph(None, graph)]
+            ),
+            path,
+            schema=schema,
+        )
+      read_graphs = list(tf_graph_sample.read_tfgnn_graphs(path, schema))
+    self.assertLen(read_graphs, 1)
+    test_util.assert_are_equal(self, read_graphs[0], graph)
 
   def test_write_tfgnn_graphs(self):
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -380,6 +380,7 @@ py_test(
         ":combine_graph_snapshots",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
+        "//dgf/src/data:graph_snapshots",
         "//dgf/src/data:graph_snapshots_metadata",
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",

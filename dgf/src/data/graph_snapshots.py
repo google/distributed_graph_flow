@@ -35,7 +35,7 @@ class GraphSnapshots:
 
   The `timestamps`, `snapshot_ids` and `graphs` attributes are parallel
   sequences: index `t` of each refers to the same snapshot. Snapshots are
-  sorted by increasing timestamp, and timestamps are unique.
+  sorted by increasing timestamp.
 
   All snapshots share a single `schema`, read from the dataset root.
 
@@ -48,7 +48,8 @@ class GraphSnapshots:
     timestamps: Array of shape [num_snapshots]. Dtype: int64. The timestamp of
       each snapshot, sorted in increasing order.
     snapshot_ids: The directory name of each snapshot, used for error messages
-      and debugging.
+      and debugging. For the snapshots of several datasets, it is prefixed with
+      the name of the dataset: <dataset name>/<snapshot directory>.
     schema: The schema shared by all the snapshots.
     graphs: The graph of each snapshot, in memory or read from disk when it is
       accessed.
@@ -68,10 +69,8 @@ class GraphSnapshots:
           f" {len(self.timestamps)}, {len(self.snapshot_ids)} and"
           f" {len(self.graphs)} respectively."
       )
-    if len(self.timestamps) > 1 and not np.all(
-        self.timestamps[:-1] < self.timestamps[1:]
-    ):
-      raise ValueError("timestamps must be strictly increasing.")
+    if not np.all(self.timestamps[:-1] <= self.timestamps[1:]):
+      raise ValueError("timestamps must be sorted in increasing order.")
 
   def __len__(self) -> int:
     """Returns the number of snapshots."""
