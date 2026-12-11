@@ -1,5 +1,13 @@
 # Changelog
 
+## Head
+
+### Features
+
+- Embed numerical features with learned periodic embeddings (PBLD) by default in
+  `train_node_model`, `train_link_model`, and `train_node_embedding_model`.
+  Disable with `pbld=False`.
+
 ## 0.3.0
 
 ### Features

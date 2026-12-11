@@ -1890,6 +1890,7 @@ class NodePredictionPredictibleModelTest(absltest.TestCase):
         learning_rate=0.1,
         verbose=3,
         num_layers=0,
+        pbld=False,
         experimental_preprocess_core_model_config=preprocess_core_model_config,
     )
 
@@ -2013,6 +2014,8 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
     # The training is not seeded. With a larger learning rate, it sometimes
     # collapses to predicting the mean label (1.5) for both queries (~5% of the
     # runs with learning_rate=0.01 and 100 steps, 0/40 with these values).
+    # Without dropout: with the default dropout, the predictions are sometimes
+    # out of tolerance on this 2-example dataset.
     model = node_prediction_lib.train_node_model(
         graph=graph,
         valid_graph=graph,
@@ -2026,6 +2029,7 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
         num_sampling_hops=1,
         node_embedding_dim=16,
         num_layers=1,
+        dropout=0.0,
         learning_rate=0.005,
         verbose=0,
     )
@@ -2874,6 +2878,73 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
         restored.core_model_config.embbed_graph.feature_embedder.normalize_embeddings
     )
 
+  def test_pbld_default_disabled_save_load_and_legacy_json(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+
+    def train(**kwargs):
+      return node_prediction_lib.train_node_model(
+          graph=graph,
+          schema=schema,
+          target_nodeset="N1",
+          target_column="label",
+          num_train_steps=2,
+          batch_size=4,
+          # No neighbor sampling, so that the predictions are deterministic.
+          num_sampling_hops=0,
+          num_layers=0,
+          node_embedding_dim=8,
+          evaluate_final_model=False,
+          verbose=0,
+          fast_compile=True,
+          **kwargs,
+      )
+
+    model = train()
+    self.assertTrue(model.data().hparams.pbld)
+    architecture = model.data().core_model_config.architecture()
+    self.assertIn(
+        "pbld=(freq=16, dim=8, scale=0.5, act=silu, max=512)", architecture
+    )
+    self.assertIn("ParametricActivation(mish)", architecture)
+    predictions = model.predict(graph, [0, 1, 2, 3], verbose=0)
+
+    no_pbld_model = train(pbld=False)
+    self.assertFalse(no_pbld_model.data().hparams.pbld)
+    self.assertIsNone(
+        no_pbld_model.data().core_model_config.embbed_graph.feature_embedder.pbld
+    )
+    self.assertIn(
+        "pbld", str(jax.tree_util.tree_structure(model.data().model_params))
+    )
+    self.assertNotIn(
+        "pbld",
+        str(jax.tree_util.tree_structure(no_pbld_model.data().model_params)),
+    )
+
+    save_dir = self.create_tempdir().full_path
+    model.save(save_dir)
+    loaded_model = common_lib.load_model(save_dir)
+    assert isinstance(loaded_model, node_prediction_model.NodePredictionModel)
+    np.testing.assert_allclose(
+        loaded_model.predict(graph, [0, 1, 2, 3], verbose=0),
+        predictions,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # A model saved before PBLD existed has no pbld field.
+    raw = json.loads(
+        dataclasses.replace(model.data(), model_params=None).to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    del raw["hparams"]["pbld"]
+    del raw["core_model_config"]["embbed_graph"]["feature_embedder"]["pbld"]
+    restored = node_prediction_model.ModelData.from_json(json.dumps(raw))  # pyrefly: ignore[missing-attribute]
+    self.assertFalse(restored.hparams.pbld)
+    self.assertIsNone(
+        restored.core_model_config.embbed_graph.feature_embedder.pbld
+    )
 
 if __name__ == "__main__":
   absltest.main()

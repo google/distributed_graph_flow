@@ -1,6 +1,6 @@
-EmbedGraph(cat-embedding=64, node-degrees=True)
+EmbedGraph(cat-embedding=64, pbld=(freq=16, dim=8, scale=0.5, act=silu, max=512), node-degrees=True)
 Dense(8)
-Activation(silu)
+ParametricActivation(mish)
 Norm(layer_norm)
 Dropout(0.25)
 Graph Convolution Block x2:

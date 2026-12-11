@@ -112,6 +112,7 @@ def create_core_model_config(
               hparams,
               max_timeseries_len=max_timeseries_len,
           ),
+          pbld=preprocess.PBLDConfig() if hparams.pbld else None,
       )
   )
   mode = hparams.mode
@@ -294,6 +295,7 @@ def train_node_embedding_model(
     cache_valid_dataset: bool = True,
     time_aware: bool = False,
     message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
+    pbld: bool = True,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -441,6 +443,9 @@ def train_node_embedding_model(
       of hetero_gnn.MessageAggregation or its string value (e.g. "sum", "mean",
       "mean|sum", "mean|std|count", or "symmetric"). If None, defaults to
       "mean|sum" for mtalbis and "sum" for other architectures.
+    pbld: Whether to enable learned periodic embeddings (PBLD:
+      Periodic-Bias-Linear-DenseNet) for scalar numerical features in each node
+      set.
     experimental_preprocess_core_model_config: Advanced option. An optional
       callable to modify the `CoreModelConfig` before it is used to build the
       core model.
@@ -663,6 +668,7 @@ def train_node_embedding_model(
             early_stopping
         ),
         padding_margin=padding_margin,
+        pbld=pbld,
         mode=resolved_mode,
         norm=norm,
     )

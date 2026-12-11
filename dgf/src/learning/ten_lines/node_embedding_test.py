@@ -2035,6 +2035,39 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
           **RAPID_TRAINING_KWARGS,
       )
 
+  def test_pbld_default_and_disabled(self):
+    pbld_model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        **RAPID_TRAINING_KWARGS,
+    )
+    no_pbld_model = node_embedding_train.train_node_embedding_model(
+        self.graph,
+        self.schema,
+        target_nodeset="N1",
+        exclude_features=["label"],
+        pbld=False,
+        **RAPID_TRAINING_KWARGS,
+    )
+    self.assertTrue(pbld_model.data().hparams.pbld)
+    self.assertIsNotNone(
+        pbld_model.data().core_model_config.embed_graph.feature_embedder.pbld
+    )
+    self.assertFalse(no_pbld_model.data().hparams.pbld)
+    self.assertIsNone(
+        no_pbld_model.data().core_model_config.embed_graph.feature_embedder.pbld
+    )
+    self.assertIn(
+        "pbld",
+        str(jax.tree_util.tree_structure(pbld_model.data().model_params)),
+    )
+    self.assertNotIn(
+        "pbld",
+        str(jax.tree_util.tree_structure(no_pbld_model.data().model_params)),
+    )
+
 
 class NodeEmbeddingGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
   """Trains on already sampled graph samples without a `sampling_plan`."""
