@@ -48,8 +48,11 @@ class ByteIdToIdxMapper {
 
     // Index the values.
     auto ids_array = std::move(ids_array_or.value());
-    for (size_t idx = 0; idx < ids_array.size(); idx++) {
-      index_[ids_array[idx]] = idx;
+    {
+      nb::gil_scoped_release release;
+      for (size_t idx = 0; idx < ids_array.size(); idx++) {
+        index_[ids_array[idx]] = idx;
+      }
     }
 
     // Keep a pointer to the values to make sure they are not deleted.

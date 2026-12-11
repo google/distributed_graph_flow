@@ -300,6 +300,7 @@ def train_node_embedding_model(
     cache_normalized_features: bool = False,
     cache_normalized_features_device: Literal["host", "device"] = "device",
     export_metrics_to_xm: bool = False,
+    monitoring_port: int | None = None,
     architecture: common.Architecture | str = (
         common.DEFAULT_NODE_EMBEDDING_ARCHITECTURE
     ),
@@ -354,8 +355,8 @@ def train_node_embedding_model(
 
   Args:
     graph: The input graph data structure, or the snapshots of a graph (a
-      GraphSnapshots, e.g. from dgf.io.read_graph_snapshots). The snapshots
-      are not validated (see check_graph), and they do not support time_aware,
+      GraphSnapshots, e.g. from dgf.io.read_graph_snapshots). The snapshots are
+      not validated (see check_graph), and they do not support time_aware,
       train_seed_nodes and valid_seed_nodes.
     schema: The schema of the graph.
     target_nodeset: The name of the nodeset whose node embeddings are learned.
@@ -374,10 +375,9 @@ def train_node_embedding_model(
       None, only the final checkpoint is written at the end of training. Ignored
       if `work_dir` is not set.
     verbose: The verbosity level. Higher values provide more output.
-    check_graph: If True (default), validates the input graph and
-      the validation graph, if any, against the schema before training. Graph
-      snapshots are not validated: validate them with
-      dgf.validate.validate_snapshots.
+    check_graph: If True (default), validates the input graph and the validation
+      graph, if any, against the schema before training. Graph snapshots are not
+      validated: validate them with dgf.validate.validate_snapshots.
     validation_ratio: Ratio of the training dataset used to create the
       validation dataset in case no validation dataset is manually provided
       e.g., train_seed_nodes and valid_seed_nodes are provided. If `time_aware`
@@ -412,8 +412,8 @@ def train_node_embedding_model(
       use its default hyper-parameters, or its hyper-parameters. The algorithms
       are "MAE" (dgf.learning.NodeEmbeddingMAEHParam), a masked graph
       auto-encoder (GraphMAE), and "DAE" (dgf.learning.NodeEmbeddingDAEHParam),
-      a graph denoising auto-encoder predicting the features of each node and
-      of its neighbors with linear models.
+      a graph denoising auto-encoder predicting the features of each node and of
+      its neighbors with linear models.
     batch_size: The batch size to use for training. If None, it is selected
       automatically: 256, or 128 for small training sets (see
         `common.select_batch_size`). Large batches make the VICReg
@@ -455,6 +455,9 @@ def train_node_embedding_model(
       consumption on the device.
     export_metrics_to_xm: If True, metrics from the training and validation
       steps will be exported to XManager.
+    monitoring_port: Optional localhost TCP port for a live HTTP monitoring
+      server displaying training and validation metrics (0 picks an ephemeral
+      free port; None disables the server).
     architecture: The architecture of the GNN model. Either an `Architecture`
       value or its name as a string (e.g. "hmpnn", "hgat", "graphsage", "gcn",
       "gat", "gatv2", "mtalbis").
@@ -464,16 +467,16 @@ def train_node_embedding_model(
     timeseries_embedding_dim: The dimension of the embedding computed by
       `timeseries_encoder` for each timeseries feature group of a node.
     sampling_plan: An advanced option to provide a custom plan for the sampler,
-      as a `SamplingPlan` or a `SimpleSamplingConfig`. When you use this
-      option, the sampler ignores standard graph sampling arguments and
-      validation checks e.g., num_sampling_hops, sampling_width.
-      If `graph` contains already sampled graph samples (instead of a full
-      graph) and `sampling_plan` is not provided, the sampling plan used to
-      generate those samples is unknown: the model does not contain any sampling
-      plan (i.e., `model.data().sampling_plan` is None) and it cannot generate
-      embeddings from a full graph (e.g. `model.predict`, `model.evaluate` raise
-      an error). In this case, it is recommended to provide the sampling plan
-      used to generate the graph samples.
+      as a `SamplingPlan` or a `SimpleSamplingConfig`. When you use this option,
+      the sampler ignores standard graph sampling arguments and validation
+      checks e.g., num_sampling_hops, sampling_width. If `graph` contains
+      already sampled graph samples (instead of a full graph) and
+      `sampling_plan` is not provided, the sampling plan used to generate those
+      samples is unknown: the model does not contain any sampling plan (i.e.,
+      `model.data().sampling_plan` is None) and it cannot generate embeddings
+      from a full graph (e.g. `model.predict`, `model.evaluate` raise an error).
+      In this case, it is recommended to provide the sampling plan used to
+      generate the graph samples.
     diagnostic_dir: If provided, creates this directory and export to it
       artefacts that can be useful to understand and debug the model training.
     early_stopping: If True, use early stopping with default parameters
@@ -490,9 +493,9 @@ def train_node_embedding_model(
       (--xla_gpu_autotune_level=0).
     random_seed: Seed of the random split between the training and validation
       sets, of the initialization of the model weights, and of the random
-      operations of the model (e.g. dropout). Must be an integer in
-      [0, 2**63). The sampling of the graph is not seeded: two trainings with
-      the same seed can give slightly different models.
+      operations of the model (e.g. dropout). Must be an integer in [0, 2**63).
+      The sampling of the graph is not seeded: two trainings with the same seed
+      can give slightly different models.
     text_embedder: Pre-trained frozen text embedding model used to normalize
       `TEXT` features. Can be a built-in name (e.g. `"nnlm-en-dim128"`,
       `"use-en-dim512"`, `"bert-tiny-en-dim128"`, `"bge-base-en-dim768"`), a
@@ -845,6 +848,7 @@ def train_node_embedding_model(
             print_logs=verbose >= 2,
             max_training_time_seconds=max_training_time_seconds,
             export_metrics_to_xm=export_metrics_to_xm,
+            monitoring_port=monitoring_port,
             early_stopping=hparams.early_stopping,
             **train_kwargs,
         )

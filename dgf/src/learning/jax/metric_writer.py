@@ -27,6 +27,7 @@ import os
 from typing import Any, Protocol
 
 from absl import logging
+from dgf.src.util import monitoring_server as monitoring_server_lib
 from dgf.src.util.weak_dep.weak_dep_clu import metric_writers as clu_metric_writers
 
 
@@ -67,6 +68,11 @@ class MultiWriter:
     for writer in self._writers:
       writer.write_scalars(step, scalars)
 
+  def set_status(self, status: str) -> None:
+    for writer in self._writers:
+      if hasattr(writer, "set_status"):
+        writer.set_status(status)
+
   def flush(self) -> None:
     for writer in self._writers:
       writer.flush()
@@ -77,34 +83,44 @@ class MultiWriter:
 
 
 def create_default_metric_writer(
-    working_path: str | None, export_metrics_to_xm: bool
+    working_path: str | None,
+    export_metrics_to_xm: bool,
+    monitoring_port: int | None = None,
 ) -> MultiWriter:
   """Creates a writer that logs metrics, and uses CLU writers if available.
 
   If CLU (and TensorFlow) is available, metrics are also written as TensorBoard
-  summaries in `working_path` (if set), and exported to XManager (if
-  `export_metrics_to_xm`).
+  summaries in working_path (if set), and exported to XManager (if
+  export_metrics_to_xm). If monitoring_port is set, starts a localhost HTTP
+  server displaying live training and validation metrics.
 
   Args:
     working_path: Directory of the TensorBoard summaries.
     export_metrics_to_xm: Whether to export the metrics to XManager.
+    monitoring_port: Optional localhost TCP port for the live monitoring HTTP
+      server (0 picks a free ephemeral port; None disables the server).
 
   Returns:
     The metric writer.
   """
   writers: list[MetricWriter] = [LoggingWriter()]
-  if not clu_metric_writers.is_available():
-    return MultiWriter(writers)
-  if working_path is not None:
-    writers.append(
-        clu_metric_writers.SummaryWriter(os.path.join(working_path, "summary"))
-    )
-  if export_metrics_to_xm:
-    try:
+  if clu_metric_writers.is_available():
+    if working_path is not None:
       writers.append(
-          clu_metric_writers.XmMeasurementsWriter(asynchronous=True)
+          clu_metric_writers.SummaryWriter(
+              os.path.join(working_path, "summary")
+          )
       )
-    except (ImportError, AttributeError):
-      # The XManager writer is not available outside of Google.
-      pass
+    if export_metrics_to_xm:
+      try:
+        writers.append(
+            clu_metric_writers.XmMeasurementsWriter(asynchronous=True)
+        )
+      except (ImportError, AttributeError):
+        # The XManager writer is not available outside of Google.
+        pass
+  # Started last: A failure to create another writer does not leave the server
+  # running.
+  if monitoring_port is not None:
+    writers.append(monitoring_server_lib.MonitoringServer(port=monitoring_port))
   return MultiWriter(writers)
