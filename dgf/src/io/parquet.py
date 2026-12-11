@@ -31,7 +31,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 
-@numba.njit(parallel=False)
+@numba.njit(parallel=False, nogil=True)
 def _numba_copy_kernel(offset, offsets: np.ndarray, data, out, max_len):
   """Copies data from a flat array to a padded output array using Numba."""
   for i in numba.prange(len(offsets) - 1):  # pyrefly: ignore[not-iterable]

@@ -287,6 +287,14 @@ def _append_to_display_dict(
     output[f"{prefix}{k}"] = f"{v:.4f}"
 
 
+def _set_status(
+    metric_writer: metric_writer_lib.MetricWriter, status: str
+) -> None:
+  """Updates the status text on writers that support it."""
+  if hasattr(metric_writer, "set_status"):
+    metric_writer.set_status(status)
+
+
 LogItem = common.LogItem
 StopReason = common.StopReason
 
@@ -434,6 +442,7 @@ def train(
     print_initial_model_params: bool = False,
     max_training_time_seconds: int | None = None,
     export_metrics_to_xm: bool = False,
+    monitoring_port: int | None = None,
     early_stopping: (
         early_stopping_monitor.EarlyStoppingMonitorConfig | None
     ) = None,
@@ -507,7 +516,10 @@ def train(
       parameters and optimizer state will be logged.
     max_training_time_seconds: If specified, the maximum time in seconds to
       train for.
-    export_metrics_to_xm: If `True`, metrics will be exported to XManager.
+    export_metrics_to_xm: If True, metrics will be exported to XManager.
+    monitoring_port: Optional localhost TCP port for a live HTTP monitoring
+      server displaying training and validation metrics (0 picks an ephemeral
+      free port; None disables the server).
     early_stopping: If specified, enables early stopping using the "loss" metric
       of the validation dataset.
     early_stopping_keep_best_param: If true, and if early stopping is enabled,
@@ -547,7 +559,9 @@ def train(
     owns_metric_writer = metric_writer is None
     if metric_writer is None:
       metric_writer = metric_writer_lib.create_default_metric_writer(
-          working_path=working_path, export_metrics_to_xm=export_metrics_to_xm
+          working_path=working_path,
+          export_metrics_to_xm=export_metrics_to_xm,
+          monitoring_port=monitoring_port,
       )
     if owns_metric_writer:
       stack.callback(metric_writer.close)
@@ -627,6 +641,7 @@ def _run_training_loop(
   first_batch = None
   pending_first_batch = None
   if model_params is None:
+    _set_status(metric_writer, "Initializing model")
     if dummy_data is None:
       log.info("Generate first batch to initialize model")
       first_batch = next(dataset_iterator)
@@ -695,6 +710,7 @@ def _run_training_loop(
       checkpoint_manager = None
 
   if checkpoint_manager is not None:
+    _set_status(metric_writer, "Restoring checkpoint")
     restore_target = dataclasses.replace(
         state,
         es_state=(
@@ -728,10 +744,13 @@ def _run_training_loop(
   train_logs = []
   valid_logs = []
 
-  def run_valid_logs(step: int, print_duration: bool) -> dict[str, float]:
+  def run_valid_logs(
+      step: int, print_duration: bool, status: str = "Validation"
+  ) -> dict[str, float]:
     """Computes and logs validation metrics for step."""
     if valid_step is None:
       return last_valid_metrics
+    _set_status(metric_writer, status)
     valid_metric_accumulator = MetricAccumulator()
     with jax.profiler.TraceAnnotation("validation"):
 
@@ -788,6 +807,7 @@ def _run_training_loop(
   if aot_compile and hasattr(train_step, "lower"):
     sample_batch = first_batch if first_batch is not None else dummy_data
     if sample_batch is not None:
+      _set_status(metric_writer, "Compiling model")
       with util.print_timer("Compile train step", True):
         # .lower() only traces shapes/dtypes; keep state.rng_key unchanged so
         # aot_compile=True/False and resumed runs share the same RNG stream.
@@ -800,6 +820,7 @@ def _run_training_loop(
         ).compile()
 
   log.info("Start training.")
+  _set_status(metric_writer, "Training")
   start_time = time.time()
   pbar = tqdm.tqdm(
       range(state.step + 1, num_train_steps + 1),
@@ -879,6 +900,7 @@ def _run_training_loop(
         last_valid_metrics = run_valid_logs(
             step, print_duration=not validation_duration_was_printed
         )
+        _set_status(metric_writer, "Training")
         validation_duration_was_printed = True
         if es_monitor is not None and "loss" in last_valid_metrics:
           es_monitor.add_loss(
@@ -921,7 +943,9 @@ def _run_training_loop(
   if (es_monitor is None or not es_monitor.should_stop()) and state.step > 0:
     if valid_every_n_steps is None or state.step % valid_every_n_steps != 0:
       last_valid_metrics = run_valid_logs(
-          state.step, print_duration=not validation_duration_was_printed
+          state.step,
+          print_duration=not validation_duration_was_printed,
+          status="Final evaluation",
       )
       validation_duration_was_printed = True
       if es_monitor is not None and "loss" in last_valid_metrics:
@@ -953,6 +977,7 @@ def _run_training_loop(
 
   # Final checkpointing
   if checkpoint_manager is not None and state.step > 0:
+    _set_status(metric_writer, "Saving final checkpoint")
     pbar.write("Saving final checkpoint...")
     # Wait for the in-flight periodic checkpoint (if any) before saving the
     # final one. The step might already be saved by the periodic checkpoint.

@@ -667,6 +667,7 @@ def train_link_model(
     cache_normalized_features: bool = False,
     cache_normalized_features_device: Literal["host", "device"] = "device",
     export_metrics_to_xm: bool = False,
+    monitoring_port: int | None = None,
     architecture: common.Architecture | str = common.Architecture.MT_ALBIS,
     timeseries_encoder: common.TimeseriesEncoder | str = (
         common.DEFAULT_TIMESERIES_ENCODER
@@ -711,8 +712,8 @@ def train_link_model(
       None, only the final checkpoint is written at the end of training. Ignored
       if `work_dir` is not set.
     verbose: Verbosity level. From 0 (no logs) to 2 (lots of logs).
-    check_graph: If True (default), validates the input graph and
-      the validation graph, if any, against the schema before training.
+    check_graph: If True (default), validates the input graph and the validation
+      graph, if any, against the schema before training.
     validation_ratio: Ratio of edges to use for validation. Only used if the
       "valid_graph" and "valid_seed_edges" arguments are not provided.
     train_seed_edges: List of edge indices to use for training. If not provided,
@@ -724,11 +725,10 @@ def train_link_model(
       epochs and clamped to [200, max_steps].
     num_valid_steps: Optional. Maximum number of validation steps. If None,
       selected automatically (at least 16 steps). If validation caching is
-      enabled (cache_valid_dataset=True), the same validation batches are
-      reused each time. Otherwise, validation batches are sampled fresh each
-      time.
-    valid_every_n_steps: Validate every n steps. If None, selected
-      automatically from num_train_steps (clamped to [50, 500]).
+      enabled (cache_valid_dataset=True), the same validation batches are reused
+      each time. Otherwise, validation batches are sampled fresh each time.
+    valid_every_n_steps: Validate every n steps. If None, selected automatically
+      from num_train_steps (clamped to [50, 500]).
     valid_graph: An optional graph for validation. If None, graph is used.
     num_sampling_hops: Number of sampling hops. If None, defaults to 2, or to 0
       if there is no edgeset to sample (e.g. a single edgeset with
@@ -751,9 +751,9 @@ def train_link_model(
     padding_margin: Relative margin added to observed maximum node and edge
       counts when estimating static graph padding.
     cache_valid_dataset: If True, the validation dataset is cached in memory.
-    time_aware: Enables temporal-aware training. If False (default), no
-      temporal sampling is applied. If True, timestamp features are inferred
-      from the schema (via features marked as creation timestamps).
+    time_aware: Enables temporal-aware training. If False (default), no temporal
+      sampling is applied. If True, timestamp features are inferred from the
+      schema (via features marked as creation timestamps).
     num_negative_nodes: Number of negative target nodes to sample for each edge.
       If None, defaults to 4 when batch_size >= 64 and 8 otherwise.
     message_passing_on_target_edgeset: If True, message passing is allowed to
@@ -767,8 +767,8 @@ def train_link_model(
       negative sample when `negative_edges` is "random-walk".
     diagnostic_dir: If provided, creates this directory and export to it
       artefacts that can be useful to understand and debug the model training.
-    message_aggregation: How the messages received by a node are aggregated.
-      One of hetero_gnn.MessageAggregation, its string value ("sum", "mean",
+    message_aggregation: How the messages received by a node are aggregated. One
+      of hetero_gnn.MessageAggregation, its string value ("sum", "mean",
       "mean|sum", "mean|std|count", or "symmetric"), or None to use the
       architecture default.
     experimental_preprocess_core_model_config: An optional function to
@@ -785,6 +785,9 @@ def train_link_model(
       consumption on the device.
     export_metrics_to_xm: If True, export training and validation metrics to
       XManager.
+    monitoring_port: Optional localhost TCP port for a live HTTP monitoring
+      server displaying training and validation metrics (0 picks an ephemeral
+      free port; None disables the server).
     architecture: The architecture of the GNN model. Either an Architecture
       value or its name as a string (e.g. "mtalbis", "hmpnn", "hgat",
       "graphsage", "gcn"). Defaults to "mtalbis".
@@ -812,9 +815,9 @@ def train_link_model(
       (--xla_gpu_autotune_level=0).
     random_seed: Seed of the random split between the training and validation
       sets, of the initialization of the model weights, and of the random
-      operations of the model (e.g. dropout). Must be an integer in
-      [0, 2**63). The sampling of the graph is not seeded: two trainings with
-      the same seed can give slightly different models.
+      operations of the model (e.g. dropout). Must be an integer in [0, 2**63).
+      The sampling of the graph is not seeded: two trainings with the same seed
+      can give slightly different models.
     text_embedder: Pre-trained frozen text embedding model used to normalize
       `TEXT` features. Can be a built-in name (e.g. `"nnlm-en-dim128"`), a model
       handle/path, or a `TextEmbedderConfig`.
@@ -1242,6 +1245,7 @@ def train_link_model(
           print_logs=verbose >= 2,
           max_training_time_seconds=max_training_time_seconds,
           export_metrics_to_xm=export_metrics_to_xm,
+          monitoring_port=monitoring_port,
           early_stopping=hparams.early_stopping,
           **train_kwargs,
       )
