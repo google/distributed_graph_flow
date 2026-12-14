@@ -1,5 +1,13 @@
 # Changelog
 
+## New release
+
+### Features
+
+- Read several Graph Snapshots datasets with the same schema as a single one
+  with the `multi` argument of `dgf.io.read_graph_snapshots`, e.g. to train a
+  model on the snapshots of several graphs.
+
 ## 0.3.0
 
 ### Features
