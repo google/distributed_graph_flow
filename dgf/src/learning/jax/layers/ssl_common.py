@@ -45,6 +45,27 @@ def _safe_normalize(v: jax.Array, eps: float = 1e-6) -> jax.Array:
   return v * jax.lax.rsqrt(jnp.sum(v**2, axis=-1, keepdims=True) + eps**2)
 
 
+def per_node_sce_loss(
+    x: jax.Array,
+    y: jax.Array,
+    alpha: float = 2.0,
+    eps: float = 1e-6,
+) -> jax.Array:
+  """Computes per-node Scaled Cosine Error (SCE) loss of shape [N]."""
+  x = _safe_normalize(x, eps)
+  y = _safe_normalize(y, eps)
+  cosine_similarity = (x * y).sum(axis=-1)
+  # Float32 rounding can make cosine_similarity slightly larger than 1. Clamp
+  # so jnp.power with a non-integer exponent never gets a negative base (NaN).
+  cosine_distance = jnp.maximum(1 - cosine_similarity, 0.0)
+  if alpha == 2:
+    return jnp.square(cosine_distance)
+  elif alpha == 1:
+    return cosine_distance
+  else:
+    return jnp.power(cosine_distance + 1e-8, alpha)
+
+
 def sce_loss(
     x: jax.Array,
     y: jax.Array,
@@ -65,19 +86,7 @@ def sce_loss(
   Returns:
     Scalar mean SCE loss over the masked nodes.
   """
-  x = _safe_normalize(x, eps)
-  y = _safe_normalize(y, eps)
-  cos_sim = (x * y).sum(axis=-1)
-  # Float32 rounding can make cos_sim slightly larger than 1. Clamp so that
-  # jnp.power with a non-integer exponent never gets a negative base (NaN).
-  diff = jnp.maximum(1 - cos_sim, 0.0)
-  if alpha == 2:
-    loss = jnp.square(diff)
-  elif alpha == 1:
-    loss = diff
-  else:
-    loss = jnp.power(diff + 1e-8, alpha)
-
+  loss = per_node_sce_loss(x, y, alpha=alpha, eps=eps)
   if mask is not None:
     loss = jnp.where(mask, loss, 0.0)
     return loss.sum() / jnp.maximum(mask.sum(), 1.0)

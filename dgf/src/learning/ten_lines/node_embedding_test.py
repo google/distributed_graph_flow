@@ -137,6 +137,52 @@ class NodeEmbeddingModelStandaloneTest(absltest.TestCase):
     self.assertEqual(embeddings.shape, (0, 8))
     self.assertEqual(embeddings.dtype, np.float32)
 
+  def test_predict_reconstruction_errors_rejections_and_empty_seeds(self):
+    self.data.hparams.mode = node_embedding_model.NodeEmbeddingMAEHParam()
+    self.data.temporal_sampling = False
+    with self.assertRaisesRegex(ValueError, "only supported for DAE"):
+      self.model.predict_reconstruction_errors(self.graph, verbose=0)
+
+    self.data.hparams.mode = node_embedding_model.NodeEmbeddingDAEHParam()
+    self.data.model_params = None
+    with self.assertRaisesRegex(ValueError, "parameters are not loaded"):
+      self.model.predict_reconstruction_errors(self.graph, verbose=0)
+
+    self.data.model_params = {"params": {}}
+    live = unittest.mock.MagicMock()
+    with unittest.mock.patch.object(self.model, "_get_live", return_value=live):
+      self.data.temporal_sampling = True
+      live.normalizer.accepted_kwargs = frozenset()
+      with self.assertRaisesRegex(ValueError, "temporal_sampling"):
+        self.model.predict_reconstruction_errors(self.graph, verbose=0)
+
+      self.data.temporal_sampling = False
+      live.normalizer.accepted_kwargs = frozenset({"seed_timestamps"})
+      with self.assertRaisesRegex(ValueError, "seed_timestamps"):
+        self.model.predict_reconstruction_errors(self.graph, verbose=0)
+
+      live.normalizer.accepted_kwargs = frozenset()
+      with self.assertRaisesRegex(ValueError, "seed_node_idxs must be 1D"):
+        self.model.predict_reconstruction_errors(
+            self.graph, np.array([[0, 1]], dtype=np.int32), verbose=0
+        )
+      with self.assertRaisesRegex(ValueError, "seed_node_idxs must be in"):
+        self.model.predict_reconstruction_errors(self.graph, [-1], verbose=0)
+      with self.assertRaisesRegex(ValueError, "embeddings must have shape"):
+        self.model.predict_reconstruction_errors(
+            self.graph, [0, 1], embeddings=np.zeros((1, 8)), verbose=0
+        )
+
+      with unittest.mock.patch.object(
+          self.model, "predict", autospec=True
+      ) as mock_predict:
+        empty_errors = self.model.predict_reconstruction_errors(
+            self.graph, [], verbose=0
+        )
+      mock_predict.assert_not_called()
+    self.assertEqual(empty_errors.shape, (0,))
+    self.assertEqual(empty_errors.dtype, np.float32)
+
   def test_without_sampling_plan_raises(self):
     self.data.sampling_plan = None
     with self.assertRaisesRegex(ValueError, "does not have a sampling plan"):
@@ -1126,6 +1172,8 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         embeddings,
         atol=1e-6,
     )
+    with self.assertRaisesRegex(ValueError, "only supported for DAE"):
+      model.predict_reconstruction_errors(self.graph, [0, 1, 2], verbose=0)
 
   @parameterized.named_parameters(
       ("name", "dae"),
@@ -1194,6 +1242,30 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         loaded.predict(self.graph, [0, 1, 2], verbose=0),
         embeddings,
         atol=1e-6,
+    )
+
+    all_errors = model.predict_reconstruction_errors(self.graph, verbose=0)
+    self.assertEqual(all_errors.shape, (self.graph.node_sets["N1"].num_nodes,))
+    self.assertEqual(all_errors.dtype, np.float32)
+    self.assertTrue(np.all(np.isfinite(all_errors) & (all_errors >= 0.0)))
+    subset_errors = model.predict_reconstruction_errors(
+        self.graph, [0, 1, 2], verbose=0
+    )
+    np.testing.assert_allclose(subset_errors, all_errors[[0, 1, 2]], rtol=1e-4)
+    with unittest.mock.patch.object(
+        model, "predict", autospec=True
+    ) as mock_predict:
+      reused_errors = model.predict_reconstruction_errors(
+          self.graph, [0, 1, 2], embeddings=embeddings, verbose=0
+      )
+    mock_predict.assert_not_called()
+    np.testing.assert_allclose(reused_errors, subset_errors, atol=1e-5)
+    np.testing.assert_allclose(
+        loaded.predict_reconstruction_errors(
+            self.graph, [0, 1, 2], embeddings=embeddings, verbose=0
+        ),
+        subset_errors,
+        atol=1e-5,
     )
 
   def test_mae_mode_config(self):

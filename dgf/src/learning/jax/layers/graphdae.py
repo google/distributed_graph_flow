@@ -603,13 +603,27 @@ def _corruption_strength(
   )
 
 
+def _per_node_reconstruction_error(
+    prediction: jax.Array,
+    target: jax.Array,
+    row_weights: jax.Array | None = None,
+) -> jax.Array:
+  """Computes per-node average of squared error and scaled cosine error."""
+  squared_error = (prediction - target) ** 2
+  if row_weights is not None:
+    squared_error = row_weights * squared_error
+  return 0.5 * jnp.mean(
+      squared_error, axis=-1
+  ) + 0.5 * ssl_common.per_node_sce_loss(prediction, target, alpha=2.0)
+
+
 def _reconstruction_error(
     prediction: jax.Array, target: jax.Array, row_weights: jax.Array
 ) -> jax.Array:
   """Averages the row-weighted squared error and the scaled cosine error."""
-  return 0.5 * jnp.mean(
-      row_weights * (prediction - target) ** 2
-  ) + 0.5 * ssl_common.sce_loss(prediction, target, alpha=2.0)
+  return jnp.mean(
+      _per_node_reconstruction_error(prediction, target, row_weights)
+  )
 
 
 @struct.dataclass(frozen=True)
@@ -912,6 +926,12 @@ class GraphDAEConfig(common.ArchitectureProvider):
     ])
 
 
+class _ForwardMode(enum.Enum):
+  TRAIN_EVAL = "TRAIN_EVAL"
+  EMBED = "EMBED"
+  RECONSTRUCTION_ERRORS = "RECONSTRUCTION_ERRORS"
+
+
 class GraphDAE(nn.Module):
   """Graph denoising auto-encoder predicting node and neighborhood features.
 
@@ -948,7 +968,8 @@ class GraphDAE(nn.Module):
     """
     graph, seed_idxs = batch
     output = self._forward(
-        graph, feature_graph, seed_idxs, training=training, embed_only=False
+        graph, feature_graph, seed_idxs, training=training,
+        mode=_ForwardMode.TRAIN_EVAL,
     )
     assert isinstance(output, GraphDAEOutput)
     return output
@@ -971,25 +992,104 @@ class GraphDAE(nn.Module):
       [num_target_nodes, encoder_conv.dims].
     """
     enc_rep = self._forward(
-        graph, None, None, training=training, embed_only=True
+        graph, None, None, training=training, mode=_ForwardMode.EMBED
     )
     assert isinstance(enc_rep, jax.Array)
     return enc_rep
 
+  def predict_reconstruction_errors(
+      self,
+      embeddings: jax.Array,
+      *,
+      feature_graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      seed_idxs: jax.Array,
+  ) -> jax.Array:
+    """Computes deterministic per-node reconstruction errors of shape [S]."""
+    errors = self._forward(
+        None,
+        feature_graph,
+        seed_idxs,
+        training=False,
+        mode=_ForwardMode.RECONSTRUCTION_ERRORS,
+        embeddings=embeddings,
+    )
+    assert isinstance(errors, jax.Array)
+    return errors
+
+  def _apply_heads(
+      self,
+      embeddings: jax.Array,
+      targets: _Targets,
+      *,
+      self_row_weights: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Applies linear reconstruction heads and sums per-node errors."""
+    per_node_error = jnp.zeros((embeddings.shape[0],), dtype=jnp.float32)
+    reconstruction = target = None
+    if targets.features is not None:
+      reconstruction = nn.Dense(
+          targets.features.shape[-1], name="feature_head"
+      )(embeddings)
+      target = targets.features
+      per_node_error += _per_node_reconstruction_error(
+          reconstruction, target, row_weights=self_row_weights
+      )
+    for hop_index, neighbor_mean in enumerate(targets.neighbor_means):
+      if neighbor_mean is None:
+        continue
+      prediction = nn.Dense(
+          neighbor_mean.shape[-1], name=f"neighbor_head_{hop_index + 1}"
+      )(embeddings)
+      per_node_error += self.config.neighbor_hop_weights[
+          hop_index
+      ] * _per_node_reconstruction_error(prediction, neighbor_mean)
+      if reconstruction is None:
+        reconstruction, target = prediction, neighbor_mean
+    assert reconstruction is not None and target is not None
+    return per_node_error, reconstruction, target
+
   @nn.compact
   def _forward(
       self,
-      graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      graph: jax_in_memory_graph_lib.JaxInMemoryGraph | None,
       feature_graph: jax_in_memory_graph_lib.JaxInMemoryGraph | None,
       seed_idxs: jax.Array | None,
       *,
       training: bool,
-      embed_only: bool,
+      mode: _ForwardMode,
+      embeddings: jax.Array | None = None,
   ) -> GraphDAEOutput | jax.Array:
     """Runs the forward pass. Holds all the submodules of the layer."""
     target_nodeset = self.config.target_nodeset
+    if mode == _ForwardMode.RECONSTRUCTION_ERRORS:
+      assert embeddings is not None and feature_graph is not None
+      assert seed_idxs is not None
+      num_nodes = feature_graph.node_sets[target_nodeset].num_nodes
+      assert num_nodes is not None
+      all_targets = _compute_targets(
+          feature_graph,
+          self.feature_schema,
+          jnp.arange(num_nodes, dtype=jnp.int32),
+          target_nodeset,
+          num_hops=len(self.config.neighbor_hop_weights),
+          max_categorical_dims=self.config.max_categorical_target_dims,
+      )
+      sliced_targets = _Targets(
+          features=(
+              None
+              if all_targets.features is None
+              else all_targets.features[seed_idxs]
+          ),
+          neighbor_means=[
+              None if neighbor_mean is None else neighbor_mean[seed_idxs]
+              for neighbor_mean in all_targets.neighbor_means
+          ],
+      )
+      return self._apply_heads(embeddings, sliced_targets)[0]
+
+    assert graph is not None
     encoder = self.config.encoder_config().make(self.schema, name="encoder")
-    if embed_only:
+    if mode == _ForwardMode.EMBED:
       enc_rep, _ = encoder(graph, training)
       return enc_rep
     assert feature_graph is not None and seed_idxs is not None
@@ -1022,9 +1122,9 @@ class GraphDAE(nn.Module):
     )(corrupted_graph, training=training)
     enc_rep = encoder(corrupted_graph, training)[0][seed_idxs]
 
-    # Reconstruct the features of the seed nodes when present. Strongly
-    # corrupted nodes have a larger weight: their features can only come from
-    # their neighbors.
+    # Reconstruct the features of the seed nodes (when present) and their
+    # neighbors. Strongly corrupted nodes have a larger weight on their own
+    # features: those features can only come from their neighbors.
     targets = _compute_targets(
         feature_graph,
         self.feature_schema,
@@ -1033,45 +1133,14 @@ class GraphDAE(nn.Module):
         num_hops=len(self.config.neighbor_hop_weights),
         max_categorical_dims=self.config.max_categorical_target_dims,
     )
-    if targets.features is not None:
-      recon = nn.Dense(targets.features.shape[-1], name="feature_head")(enc_rep)
-      target = targets.features
-      reconstruction_loss = _reconstruction_error(
-          recon,
-          target,
-          row_weights=_CLEAN_NODE_WEIGHT + strength[seed_idxs] ** 2,
-      )
-    else:
-      # Featureless target nodeset: reconstruct only its neighbor hops.
-      recon = None
-      target = None
-      reconstruction_loss = jnp.array(0.0, dtype=jnp.float32)
-
-    # Reconstruct the features of the neighbors of the seed nodes.
-    for hop_idx, neighbor_mean in enumerate(targets.neighbor_means):
-      if neighbor_mean is None:
-        # No feature-bearing nodeset is reachable at this hop distance.
-        continue
-      prediction = nn.Dense(
-          neighbor_mean.shape[-1], name=f"neighbor_head_{hop_idx + 1}"
-      )(enc_rep)
-      reconstruction_loss += self.config.neighbor_hop_weights[
-          hop_idx
-      ] * _reconstruction_error(
-          prediction,
-          neighbor_mean,
-          row_weights=jnp.ones((seed_idxs.shape[0], 1)),
-      )
-      if recon is None:
-        # Use the first reconstructed neighbor hop for metrics when the target
-        # nodeset has no features of its own.
-        recon = prediction
-        target = neighbor_mean
-
-    assert recon is not None and target is not None
+    per_node_error, reconstruction, target = self._apply_heads(
+        enc_rep,
+        targets,
+        self_row_weights=_CLEAN_NODE_WEIGHT + strength[seed_idxs] ** 2,
+    )
     return GraphDAEOutput(
-        recon=recon,
+        recon=reconstruction,
         target=target,
-        reconstruction_loss=reconstruction_loss,
+        reconstruction_loss=jnp.mean(per_node_error),
         enc_rep=enc_rep,
     )

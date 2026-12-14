@@ -23,7 +23,7 @@ from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax import common
 from dgf.src.learning.jax.layers import graph_masking
-from dgf.src.learning.jax.layers import graphdae  # pylint: disable=unused-import
+from dgf.src.learning.jax.layers import graphdae
 from dgf.src.learning.jax.layers import graphmae as graphmae_lib
 from dgf.src.learning.jax.layers import preprocess
 from dgf.src.learning.jax.layers.registry import registry as layer_registry  # pylint: disable=g-importing-member
@@ -283,3 +283,20 @@ class CoreModel(nn.Module):
     )
     all_embeddings = self.algorithm.embed(embedded_graph, training=training)
     return all_embeddings[seed_node_idxs]
+
+  def predict_reconstruction_errors(
+      self,
+      embeddings: jax.Array,
+      *,
+      feature_graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+      seed_node_idxs: jax.Array,
+  ) -> jax.Array:
+    """Returns per-node GraphDAE reconstruction errors of shape [S]."""
+    if not isinstance(self.algorithm, graphdae.GraphDAE):
+      raise ValueError(
+          "Per-node reconstruction errors are only supported for GraphDAE"
+          f" models, got {type(self.algorithm).__name__}."
+      )
+    return self.algorithm.predict_reconstruction_errors(
+        embeddings, feature_graph=feature_graph, seed_idxs=seed_node_idxs
+    )

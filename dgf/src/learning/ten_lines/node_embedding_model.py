@@ -434,6 +434,100 @@ class NodeEmbeddingModel(common.Model):
       embedding_list.append(batch.embeddings)
     return np.concatenate(embedding_list, axis=0)
 
+  def predict_reconstruction_errors(
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      seed_node_idxs: common.SeedNodeIdxs | None = None,
+      *,
+      embeddings: np.ndarray | None = None,
+      verbose: int = 2,
+  ) -> np.ndarray:
+    """Computes deterministic per-node GraphDAE reconstruction errors.
+
+    Applies the trained reconstruction heads to clean embeddings and compares
+    them with targets standardized over all the nodes of the target nodeset of
+    graph. The errors are comparable between nodes of the same graph, but not
+    with the training loss, the recon_loss of evaluate(), or errors computed on
+    another graph.
+
+    Args:
+      graph: Input graph matching the model's training schema.
+      seed_node_idxs: Indices of the nodes in the target nodeset to score. If
+        None, all nodes in the target nodeset are scored.
+      embeddings: Optional precomputed clean embeddings of shape
+        [N, embedding_dim] corresponding to seed_node_idxs. When supplied, the
+        encoder is not run again.
+      verbose: Verbosity level (2+ displays a progress bar when computing
+        embeddings).
+
+    Returns:
+      A float32 array of shape [N] with non-negative reconstruction errors.
+    """
+    if self._data.hparams.mode.MODE != common.NodeEmbeddingMode.DAE:
+      raise ValueError(
+          "predict_reconstruction_errors is only supported for DAE models, got"
+          f" {self._data.hparams.mode.MODE.value}."
+      )
+    if self._data.model_params is None:
+      raise ValueError("The node embedding model parameters are not loaded.")
+    live = self._get_live()
+    if (
+        self._data.temporal_sampling
+        or "seed_timestamps" in live.normalizer.accepted_kwargs
+    ):
+      raise ValueError(
+          "predict_reconstruction_errors is not supported with"
+          " temporal_sampling or seed_timestamps."
+      )
+
+    num_nodes = graph.node_sets[self.target_nodeset].num_nodes
+    if seed_node_idxs is None:
+      seed_indices = np.arange(num_nodes, dtype=np.int32)
+    else:
+      seed_indices = np.asarray(seed_node_idxs, dtype=np.int32)
+      if seed_indices.ndim != 1:
+        raise ValueError(
+            f"seed_node_idxs must be 1D, got shape {seed_indices.shape}."
+        )
+      if seed_indices.size > 0 and (
+          int(seed_indices.min()) < 0
+          or int(seed_indices.max()) >= num_nodes
+      ):
+        raise ValueError(
+            f"seed_node_idxs must be in [0, {num_nodes}), got range"
+            f" [{int(seed_indices.min())}, {int(seed_indices.max())}]."
+        )
+
+    if embeddings is not None:
+      embeddings_array = np.asarray(embeddings, dtype=np.float32)
+      expected_shape = (len(seed_indices), self.embedding_dim)
+      if embeddings_array.shape != expected_shape:
+        raise ValueError(
+            f"embeddings must have shape {expected_shape}, got"
+            f" {embeddings_array.shape}."
+        )
+    else:
+      embeddings_array = None
+
+    if len(seed_indices) == 0:
+      return np.zeros((0,), dtype=np.float32)
+
+    if embeddings_array is None:
+      embeddings_array = self.predict(graph, seed_indices, verbose=verbose)
+
+    return np.asarray(
+        live.core_model.apply(
+            self._data.model_params,
+            jnp.asarray(embeddings_array, dtype=jnp.float32),
+            feature_graph=jax_lib.graph_to_jax_graph(
+                live.normalizer.normalize_numpy(graph)
+            ),
+            seed_node_idxs=jnp.asarray(seed_indices, dtype=jnp.int32),
+            method=CoreModel.predict_reconstruction_errors,
+        ),
+        dtype=np.float32,
+    )
+
   def predict_batch(
       self,
       graph: in_memory_graph.InMemoryGraph,

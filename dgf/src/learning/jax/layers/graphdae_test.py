@@ -1541,6 +1541,116 @@ class GraphDAETest(absltest.TestCase):
     self.assertEqual(output.target.shape, (3, 1))
     self.assertTrue(np.isfinite(float(output.reconstruction_loss)))
 
+  def _embed_for_test(self, feature_graph, feature_schema):
+    schema = preprocess.EmbedGraphConfig().output_schema(feature_schema)
+    for nodeset_schema in schema.node_sets.values():
+      nodeset_schema.features["embedding"].shape = (_DIMS,)
+    rng = np.random.RandomState(42)
+    node_sets = {
+        nodeset_name: jax_graph_lib.JaxInMemoryNodeSet(
+            features={"embedding": jnp.asarray(
+                rng.randn(nodeset.num_nodes, _DIMS).astype(np.float32))},
+            num_nodes=nodeset.num_nodes)
+        for nodeset_name, nodeset in feature_graph.node_sets.items()
+    }
+    return jax_graph_lib.JaxInMemoryGraph(
+        node_sets, feature_graph.edge_sets), schema
+
+  def test_predict_reconstruction_errors_parity_subset_and_empty(self):
+    feature_graph, feature_schema = _make_two_relation_graph()
+    embedded_graph, embedded_schema = self._embed_for_test(
+        feature_graph, feature_schema
+    )
+    config = _make_config("t", [1.0, 0.5])
+    model = config.make(embedded_schema, feature_schema=feature_schema)
+    all_indices = jnp.array([0, 1, 2], dtype=jnp.int32)
+    params = _init(model, (embedded_graph, all_indices), feature_graph)
+    all_embeddings = model.apply(params, embedded_graph, method=model.embed)
+
+    def compute_errors(embeddings, seed_indices):
+      return model.apply(
+          params,
+          embeddings,
+          feature_graph=feature_graph,
+          seed_idxs=seed_indices,
+          method=model.predict_reconstruction_errors,
+      )
+
+    all_errors = compute_errors(all_embeddings, all_indices)
+    targets = graphdae._compute_targets(
+        feature_graph,
+        feature_schema,
+        all_indices,
+        "t",
+        num_hops=2,
+        max_categorical_dims=config.max_categorical_target_dims,
+    )
+    algorithm_params = params["params"]
+
+    def head_error(head_name, target):
+      prediction = (
+          all_embeddings @ algorithm_params[head_name]["kernel"]
+          + algorithm_params[head_name]["bias"]
+      )
+      return graphdae._per_node_reconstruction_error(prediction, target)
+
+    assert targets.features is not None
+    expected = head_error("feature_head", targets.features) + sum(
+        hop_weight * head_error(f"neighbor_head_{hop_index + 1}", neighbor_mean)
+        for hop_index, (hop_weight, neighbor_mean) in enumerate(
+            zip([1.0, 0.5], targets.neighbor_means)
+        )
+        if neighbor_mean is not None
+    )
+    np.testing.assert_allclose(all_errors, expected, rtol=1e-5, atol=1e-6)
+    subset_indices = jnp.array([0, 2], dtype=jnp.int32)
+    np.testing.assert_allclose(
+        compute_errors(all_embeddings[subset_indices], subset_indices),
+        all_errors[subset_indices],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    self.assertEqual(
+        compute_errors(
+            all_embeddings[:0], jnp.array([], dtype=jnp.int32)
+        ).shape,
+        (0,),
+    )
+
+  def test_predict_reconstruction_errors_featureless_target_and_skipped_hop(
+      self,
+  ):
+    feature_graph, feature_schema = _make_chain_graph()
+    feature_schema.node_sets["a"].features.clear()
+    embedded_graph, embedded_schema = self._embed_for_test(
+        feature_graph, feature_schema
+    )
+    model = _make_config(
+        "a", [1.0, 2.0], clean_rate=1.0, full_mask_rate=0.0, drop_edge_rate=0.0
+    ).make(embedded_schema, feature_schema=feature_schema)
+    seed_indices = jnp.array([0, 1], dtype=jnp.int32)
+    params = _init(model, (embedded_graph, seed_indices), feature_graph)
+    embeddings = model.apply(params, embedded_graph, method=model.embed)[
+        seed_indices
+    ]
+    errors = model.apply(
+        params,
+        embeddings,
+        feature_graph=feature_graph,
+        seed_idxs=seed_indices,
+        method=model.predict_reconstruction_errors,
+    )
+    output = model.apply(
+        params,
+        (embedded_graph, seed_indices),
+        feature_graph=feature_graph,
+        training=False,
+        rngs=_rngs(),
+    )
+    self.assertAlmostEqual(
+        float(jnp.mean(errors)), float(output.reconstruction_loss), places=5
+    )
+
   def test_no_reconstructible_features_raises(self):
     graphs = _make_graphs()
     graphs.feature_schema.node_sets["n2"].features.clear()

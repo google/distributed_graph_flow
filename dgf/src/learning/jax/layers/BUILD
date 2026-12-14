@@ -370,6 +370,7 @@ py_test(
 py_test(
     name = "graphdae_test",
     srcs = ["graphdae_test.py"],
+    shard_count = 4,
     deps = [
         ":graphdae",
         ":hetero_gnn",

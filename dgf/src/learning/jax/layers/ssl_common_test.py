@@ -62,6 +62,18 @@ def _make_embedded_graph(
 
 class SslCommonTest(absltest.TestCase):
 
+  def test_per_node_sce_loss(self):
+    x = jnp.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+    y = jnp.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]])
+    for alpha, expected in (
+        (1.0, [0.0, 1.0, 2.0]),
+        (2.0, [0.0, 1.0, 4.0]),
+        (3.0, [0.0, 1.0, 8.0]),
+    ):
+      np.testing.assert_allclose(
+          ssl_common.per_node_sce_loss(x, y, alpha=alpha), expected, atol=1e-5
+      )
+
   def test_sce_loss_values_and_mask(self):
     x = jnp.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
     y = jnp.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]])
