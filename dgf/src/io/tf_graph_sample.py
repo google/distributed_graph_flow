@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 import enum
+import itertools
 import os
 import typing
 from typing import Any
@@ -542,6 +543,16 @@ class ReadFromTFGraphSample(PTransform):
     )
 
 
+def _feature_schemas(
+    schema: schema_lib.GraphSchema,
+) -> Iterator[schema_lib.FeatureSchema]:
+  """Iterates over the feature schemas of all the node sets and edge sets."""
+  for set_schema in itertools.chain(
+      schema.node_sets.values(), schema.edge_sets.values()
+  ):
+    yield from set_schema.features.values()
+
+
 def write_tfgnn_graphs_beam(
     graphs: distributed_graph_lib.PKeyedInMemoryGraph,
     path: str,
@@ -569,25 +580,18 @@ def write_tfgnn_graphs_beam(
   if isinstance(container_type, str):
     container_type = TFGraphSampleContainerType[container_type]
 
-  # Check if schema has any dynamic shapes
-  has_dynamic_shape = False
-  for nodeset_schema in schema.node_sets.values():
-    for feature_schema in nodeset_schema.features.values():
-      if not feature_schema.is_static_shape():
-        has_dynamic_shape = True
-        break
-    if has_dynamic_shape:
-      break
-  if not has_dynamic_shape:
-    for edgeset_schema in schema.edge_sets.values():
-      for feature_schema in edgeset_schema.features.values():
-        if not feature_schema.is_static_shape():
-          has_dynamic_shape = True
-          break
-      if has_dynamic_shape:
-        break
+  # The C++ serializer only supports the features with a static shape and
+  # whose values are stored as is in a TF GNN Graph Sample.
+  use_cpp_serializer = all(
+      feature_schema.is_static_shape()
+      and feature_format_lib.FEATURE_FORMAT_TO_TFGNN_STORAGE_FORMAT[
+          feature_schema.format
+      ]
+      == feature_schema.format
+      for feature_schema in _feature_schemas(schema)
+  )
 
-  if not has_dynamic_shape:
+  if use_cpp_serializer:
     coder = beam.coders.BytesCoder()
     tf_examples = graphs | "ToSerializedBytes" >> beam.MapTuple(
         lambda key, graph: (key, tf_graph_sample_ext.serialize_graph(graph))
