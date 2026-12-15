@@ -671,9 +671,7 @@ class GraphMAELossTest(absltest.TestCase):
     z_centered = z - z.mean(axis=0)
     cov = z_centered.T @ z_centered / 64
     eigvals = np.maximum(np.linalg.eigvalsh(cov), 0.0)
-    probs = eigvals / eigvals.sum()
-    probs = probs[probs > 0]
-    expected = np.exp(-np.sum(probs * np.log(probs))) / 40
+    expected = eigvals.sum() ** 2 / (eigvals**2).sum() / 40
     for rank_ratio_fn in [
         graphmae.effective_rank_ratio,
         jax.jit(graphmae.effective_rank_ratio),

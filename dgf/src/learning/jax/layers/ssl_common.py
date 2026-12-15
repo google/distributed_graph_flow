@@ -126,10 +126,14 @@ def vicreg_loss(
 def effective_rank_ratio(z: jax.Array) -> jax.Array:
   """Computes the effective rank of z divided by the maximum possible rank.
 
-  The effective rank (Roy & Vetterli, 2007) is the exponential of the entropy
-  of the normalized eigenvalues of the covariance matrix of z. It is 1 if all
-  the variance lies along a single direction (e.g., collapsed embeddings), and
-  equal to the number of dimensions if the variance is spread uniformly.
+  The effective rank is the participation ratio of the eigenvalues of the
+  covariance matrix of z, i.e., the square of their sum divided by the sum of
+  their squares. It is 1 if all the variance lies along a single direction
+  (e.g., collapsed embeddings), and equal to the number of dimensions if the
+  variance is spread uniformly.
+
+  The two sums are the trace of the covariance matrix and of its square: No
+  eigen-decomposition or SVD is computed, as those are slow on GPUs and TPUs.
 
   Since N rows span at most N - 1 dimensions after centering, the effective
   rank is divided by min(D, N - 1), so that 1 is reachable for any batch size.
@@ -144,15 +148,22 @@ def effective_rank_ratio(z: jax.Array) -> jax.Array:
   """
   num_nodes, dims = z.shape
   z_centered = z - z.mean(axis=0, keepdims=True)
-  # Squared singular values instead of the eigenvalues of the covariance matrix:
-  # the eigen-decomposition can return NaN on GPU.
-  singular_values = jnp.linalg.svd(z_centered, compute_uv=False)
-  eigvals = singular_values**2 / max(num_nodes, 1)
-  probs = eigvals / jnp.maximum(eigvals.sum(), 1e-12)
-  # 0 * log(0) = 0.
-  entropy = -jnp.sum(probs * jnp.log(jnp.where(probs > 0, probs, 1.0)))
+  # The covariance matrix (up to a scale that cancels in the participation
+  # ratio) and the Gram matrix of the rows have the same non-zero eigenvalues.
+  if num_nodes < dims:
+    # Fewer rows than dimensions: The Gram matrix is the smallest one.
+    gram = z_centered @ z_centered.T
+  else:
+    gram = z_centered.T @ z_centered
+  sum_eigvals = jnp.trace(gram)
+  # Without variance (e.g., constant z), the effective rank is 1. A NaN in z is
+  # not a collapse, and gives NaN.
+  collapsed = sum_eigvals <= 1e-12 * num_nodes
+  # Sum of the squared eigenvalues divided by the square of their sum.
+  inverse_rank = jnp.sum((gram / jnp.where(collapsed, 1.0, sum_eigvals)) ** 2)
+  effective_rank = 1.0 / jnp.where(collapsed, 1.0, inverse_rank)
   max_rank = max(min(dims, num_nodes - 1), 1)
-  return jnp.exp(entropy) / max_rank
+  return effective_rank / max_rank
 
 
 @struct.dataclass(frozen=True)

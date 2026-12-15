@@ -130,6 +130,48 @@ class SslCommonTest(absltest.TestCase):
     self.assertAlmostEqual(
         float(ssl_common.effective_rank_ratio(full_rank)), 1.0, places=4
     )
+    # Eigenvalues 8, 2 and 2 -> effective rank (8+2+2)^2 / (8^2+2^2+2^2) = 2.
+    scaled = full_rank * jnp.array([2.0, 1.0, 1.0])
+    self.assertAlmostEqual(
+        float(ssl_common.effective_rank_ratio(scaled)), 2.0 / 3.0, places=5
+    )
+    # 3 points at the same distance from each other span 2 dimensions.
+    simplex = jnp.eye(5)[:3]
+    self.assertAlmostEqual(
+        float(ssl_common.effective_rank_ratio(simplex)), 1.0, places=5
+    )
+
+  def test_effective_rank_ratio_matches_eigenvalues(self):
+    rng = np.random.default_rng(seed=1)
+    # More rows than dimensions, and the opposite.
+    for num_nodes, dims in [(30, 8), (8, 30), (8, 8)]:
+      z = rng.normal(size=(num_nodes, dims)) * rng.uniform(0.1, 3.0, size=dims)
+      z_centered = z - z.mean(axis=0)
+      eigvals = np.linalg.eigvalsh(z_centered.T @ z_centered)
+      expected = (
+          eigvals.sum() ** 2 / (eigvals**2).sum() / min(dims, num_nodes - 1)
+      )
+      for rank_ratio_fn in [
+          ssl_common.effective_rank_ratio,
+          jax.jit(ssl_common.effective_rank_ratio),
+      ]:
+        self.assertAlmostEqual(
+            float(rank_ratio_fn(jnp.asarray(z, dtype=jnp.float32))),
+            expected,
+            places=4,
+        )
+
+  def test_effective_rank_ratio_without_variance(self):
+    constant = jnp.ones((16, 8))
+    self.assertAlmostEqual(
+        float(ssl_common.effective_rank_ratio(constant)), 1.0 / 8
+    )
+    gradient = jax.grad(ssl_common.effective_rank_ratio)(constant)
+    self.assertTrue(np.all(np.isfinite(gradient)))
+
+  def test_effective_rank_ratio_nan(self):
+    z = jnp.ones((16, 8)).at[3, 2].set(jnp.nan)
+    self.assertTrue(np.isnan(float(ssl_common.effective_rank_ratio(z))))
 
   def test_losses_total(self):
     losses = ssl_common.Losses(
