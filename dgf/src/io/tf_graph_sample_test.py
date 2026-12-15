@@ -23,9 +23,11 @@ import apache_beam as beam
 from apache_beam.testing import util
 from dgf.src.data import distributed_graph as distributed_graph_lib
 from dgf.src.data import in_memory_graph
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import feature_format as feature_format_lib
 from dgf.src.io import tf_graph_sample
+from dgf.src.transform import merge as merge_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import test_util
 import numpy as np
@@ -909,6 +911,398 @@ class ReadTfgnnGraphsImplementationTest(parameterized.TestCase):
     # Futures can be destroyed before being consumed.
     del futures
     parser.submit([serialized] * 100)
+
+
+def _static_shape_schema() -> schema_lib.GraphSchema:
+  """Creates a schema with all the feature formats and many static shapes."""
+  schema = _all_formats_schema()
+  for set_schema in [*schema.node_sets.values(), *schema.edge_sets.values()]:
+    set_schema.features = {
+        feature_name: feature_schema
+        for feature_name, feature_schema in set_schema.features.items()
+        if feature_schema.is_static_shape()
+    }
+  return schema
+
+
+def _padding(
+    schema: schema_lib.GraphSchema, num_items: int
+) -> padding_lib.Padding:
+  """Pads all the node and edge sets to the same number of items."""
+  return padding_lib.Padding(
+      node_sets={
+          node_set_name: padding_lib.NodeSetPadding(num_nodes=num_items)
+          for node_set_name in schema.node_sets
+      },
+      edge_sets={
+          edge_set_name: padding_lib.EdgeSetPadding(num_edges=num_items)
+          for edge_set_name in schema.edge_sets
+      },
+  )
+
+
+class ReadMergedTfgnnGraphsTest(parameterized.TestCase):
+  """Checks read_merged_tfgnn_graphs against read_tfgnn_graphs + GraphMerger."""
+
+  def setUp(self):
+    super().setUp()
+    self.schema = _static_shape_schema()
+    rng = np.random.default_rng(seed=1)
+    self.graphs = [_random_graph(rng, self.schema) for _ in range(100)]
+    self.path = os.path.join(
+        self.create_tempdir().full_path, "samples@1.tfr.gz"
+    )
+    tf_graph_sample.write_tfgnn_graphs(
+        (graph for graph in self.graphs), self.path, schema=self.schema
+    )
+    # The graphs as read from disk (e.g. with their bytes item size).
+    self.read_graphs = list(
+        tf_graph_sample.read_tfgnn_graphs(
+            self.path, self.schema, deterministic=True
+        )
+    )
+
+  def _read_merged(
+      self,
+      batch_size: int,
+      padding: padding_lib.Padding | None,
+      *,
+      schema: schema_lib.GraphSchema | None = None,
+      drop_remainder: bool = False,
+      skip_overflow_padding_error: bool = False,
+      split_overflow_padding_error: bool = False,
+      on_skip_samples: Any = None,
+      num_threads: int | None = None,
+  ) -> list[tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]]]:
+    """Reads the merged batches of the test graphs, in order."""
+    return list(
+        tf_graph_sample.read_merged_tfgnn_graphs(
+            self.path,
+            self.schema if schema is None else schema,
+            batch_size=batch_size,
+            padding=padding,
+            drop_remainder=drop_remainder,
+            skip_overflow_padding_error=skip_overflow_padding_error,
+            split_overflow_padding_error=split_overflow_padding_error,
+            on_skip_samples=on_skip_samples,
+            deterministic=True,
+            num_threads=num_threads,
+        )
+    )
+
+  def _assert_same_dtypes(
+      self,
+      merged: tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]],
+      expected: tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]],
+  ):
+    """Checks that two merged batches have the same array dtypes."""
+    graph, offsets = merged
+    expected_graph, expected_offsets = expected
+    for node_set_name, node_set_schema in self.schema.node_sets.items():
+      self.assertEqual(
+          offsets[node_set_name].dtype, expected_offsets[node_set_name].dtype
+      )
+      for feature_name in node_set_schema.features:
+        self.assertEqual(
+            graph.node_sets[node_set_name].features[feature_name].dtype,
+            expected_graph.node_sets[node_set_name]
+            .features[feature_name]
+            .dtype,
+        )
+    for edge_set_name, edge_set_schema in self.schema.edge_sets.items():
+      edge_set = graph.edge_sets[edge_set_name]
+      expected_edge_set = expected_graph.edge_sets[edge_set_name]
+      self.assertEqual(
+          edge_set.adjacency.dtype, expected_edge_set.adjacency.dtype
+      )
+      for feature_name in edge_set_schema.features:
+        self.assertEqual(
+            edge_set.features[feature_name].dtype,
+            expected_edge_set.features[feature_name].dtype,
+        )
+
+  @parameterized.product(
+      padded=[False, True], drop_remainder=[False, True], num_threads=[0, 4]
+  )
+  def test_matches_graph_merger(self, padded, drop_remainder, num_threads):
+    # A graph has at most 3 nodes and edges in each set.
+    padding = _padding(self.schema, 16 * 3 + 1) if padded else None
+    merged = self._read_merged(
+        16, padding, drop_remainder=drop_remainder, num_threads=num_threads
+    )
+    merger = merge_lib.GraphMerger(self.schema, padding)
+    expected = [
+        merger(self.read_graphs[begin : begin + 16])
+        for begin in range(0, 96 if drop_remainder else 100, 16)
+    ]
+    self.assertLen(merged, 6 if drop_remainder else 7)
+    test_util.assert_are_equal(self, merged, expected)
+    for merged_batch, expected_batch in zip(merged, expected, strict=True):
+      self._assert_same_dtypes(merged_batch, expected_batch)
+
+  def test_default_arguments(self):
+    # Reads gzip TF Records into batches without padding, including the last
+    # smaller batch.
+    merged = list(
+        tf_graph_sample.read_merged_tfgnn_graphs(
+            self.path, self.schema, batch_size=16
+        )
+    )
+    merger = merge_lib.GraphMerger(self.schema)
+    expected = [
+        merger(self.read_graphs[begin : begin + 16])
+        for begin in range(0, 100, 16)
+    ]
+    test_util.assert_are_equal(self, merged, expected)
+
+  @parameterized.parameters(1, 100, 5000)
+  def test_batch_size(self, batch_size):
+    merged = self._read_merged(batch_size, None)
+    merger = merge_lib.GraphMerger(self.schema)
+    expected = [
+        merger(self.read_graphs[begin : begin + batch_size])
+        for begin in range(0, 100, batch_size)
+    ]
+    test_util.assert_are_equal(self, merged, expected)
+
+  @parameterized.parameters(False, True)
+  def test_padding_overflow(self, split_overflow_padding_error):
+    # Some of the batches (and of their halves) do not fit in the padding.
+    padding = _padding(self.schema, 12)
+    num_skipped = []
+    merged = self._read_merged(
+        8,
+        padding,
+        skip_overflow_padding_error=True,
+        split_overflow_padding_error=split_overflow_padding_error,
+        on_skip_samples=num_skipped.append,
+    )
+    merger = merge_lib.GraphMerger(self.schema, padding)
+    expected_num_skipped = []
+    expected = []
+    for begin in range(0, 100, 8):
+      for merged_graph, node_offsets, _ in merger.merge_sub_batches(
+          self.read_graphs[begin : begin + 8],
+          skip_overflow_padding_error=True,
+          split_overflow_padding_error=split_overflow_padding_error,
+          on_skip_samples=expected_num_skipped.append,
+      ):
+        expected.append((merged_graph, node_offsets))
+    self.assertNotEmpty(expected)
+    if split_overflow_padding_error:
+      # Batches are split, and no sample is skipped.
+      self.assertGreater(len(expected), 13)
+      self.assertEmpty(expected_num_skipped)
+    else:
+      self.assertNotEmpty(expected_num_skipped)
+    self.assertEqual(num_skipped, expected_num_skipped)
+    test_util.assert_are_equal(self, merged, expected)
+
+  def test_skip_single_sample_exceeding_padding(self):
+    # A graph with 3 nodes in a node set does not fit with the sentinel node.
+    padding = _padding(self.schema, 3)
+    num_skipped = []
+    merged = self._read_merged(
+        4,
+        padding,
+        skip_overflow_padding_error=True,
+        split_overflow_padding_error=True,
+        on_skip_samples=num_skipped.append,
+    )
+    merger = merge_lib.GraphMerger(self.schema, padding)
+    expected = []
+    for begin in range(0, 100, 4):
+      for merged_graph, node_offsets, _ in merger.merge_sub_batches(
+          self.read_graphs[begin : begin + 4],
+          skip_overflow_padding_error=True,
+          split_overflow_padding_error=True,
+      ):
+        expected.append((merged_graph, node_offsets))
+    self.assertNotEmpty(num_skipped)
+    self.assertEqual(set(num_skipped), {1})
+    test_util.assert_are_equal(self, merged, expected)
+
+  @parameterized.parameters(
+      # The nodes do not fit.
+      (12, 1000),
+      # The edges do not fit.
+      (1000, 12),
+  )
+  def test_padding_overflow_error(self, num_nodes, num_edges):
+    padding = padding_lib.Padding(
+        node_sets={
+            node_set_name: padding_lib.NodeSetPadding(num_nodes=num_nodes)
+            for node_set_name in self.schema.node_sets
+        },
+        edge_sets={
+            edge_set_name: padding_lib.EdgeSetPadding(num_edges=num_edges)
+            for edge_set_name in self.schema.edge_sets
+        },
+    )
+    with self.assertRaises(merge_lib.InsufficientPaddingError) as expected:
+      merge_lib.GraphMerger(self.schema, padding)(self.read_graphs)
+    with self.assertRaises(merge_lib.InsufficientPaddingError) as actual:
+      self._read_merged(100, padding)
+    self.assertEqual(str(actual.exception), str(expected.exception))
+
+  def test_invalid_padding(self):
+    with self.assertRaisesRegex(
+        ValueError, "Padding specifies unknown node sets"
+    ):
+      self._read_merged(
+          8,
+          padding_lib.Padding(
+              node_sets={"unknown": padding_lib.NodeSetPadding(num_nodes=5)},
+              edge_sets={},
+          ),
+      )
+    edge_set_name = next(iter(self.schema.edge_sets))
+    with self.assertRaisesRegex(ValueError, "requires sentinel nodes"):
+      self._read_merged(
+          8,
+          padding_lib.Padding(
+              node_sets={},
+              edge_sets={
+                  edge_set_name: padding_lib.EdgeSetPadding(num_edges=100)
+              },
+          ),
+      )
+
+  def test_unsupported_features(self):
+    self.assertTrue(tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema))
+
+    variable_length_schema = _all_formats_schema()
+    self.assertFalse(
+        tf_graph_sample.can_read_merged_tfgnn_graphs(variable_length_schema)
+    )
+    with self.assertRaisesRegex(ValueError, "does not support variable-length"):
+      self._read_merged(8, None, schema=variable_length_schema)
+
+    timeseries_schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={
+                    "f": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        shape=(4,),
+                        is_timeseries=True,
+                    )
+                }
+            )
+        },
+        edge_sets={},
+    )
+    self.assertFalse(
+        tf_graph_sample.can_read_merged_tfgnn_graphs(timeseries_schema)
+    )
+
+
+class GraphSampleMergerTest(absltest.TestCase):
+  """Tests the C++ merger of serialized graph samples."""
+
+  def setUp(self):
+    super().setUp()
+    self.schema = gen_test_graph.generate_schema(variable_length=False)
+    self.graph = gen_test_graph.generate_in_memory_graph(variable_length=False)
+    self.serialized = tf_graph_sample.graph_to_tfgnn_graph(
+        self.graph, self.schema
+    ).SerializeToString()
+    self.parser = tf_graph_sample.create_tfgnn_graph_parser(
+        self.schema, num_threads=2
+    )
+
+  def _create_merger(self, padding: padding_lib.Padding | None) -> Any:
+    padded_sizes = merge_lib.padded_sizes(self.schema, padding)
+    return self.parser.create_merger(
+        padded_sizes.num_nodes, padded_sizes.num_edges
+    )
+
+  def test_submit(self):
+    merger = self._create_merger(None)
+    futures = [merger.submit([self.serialized] * i) for i in range(1, 5)]
+    python_merger = merge_lib.GraphMerger(self.schema)
+    for i, future in enumerate(futures, start=1):
+      merged, decoded_batch = future.result()
+      self.assertIsNone(decoded_batch)
+      test_util.assert_are_equal(self, merged, python_merger([self.graph] * i))
+      with self.assertRaisesRegex(ValueError, "already consumed"):
+        future.result()
+
+  def test_submit_modified_list(self):
+    merger = self._create_merger(None)
+    serialized = [self.serialized] * 50
+    future = merger.submit(serialized)
+    # The merger keeps its own references to the samples.
+    serialized.clear()
+    merged, _ = future.result()
+    test_util.assert_are_equal(
+        self, merged, merge_lib.GraphMerger(self.schema)([self.graph] * 50)
+    )
+
+  def test_submit_invalid_samples(self):
+    merger = self._create_merger(None)
+    with self.assertRaises(TypeError):
+      merger.submit(5)
+    with self.assertRaisesRegex(ValueError, "Expecting a sequence of bytes"):
+      merger.submit(["not bytes"])
+    future = merger.submit([self.serialized, b"\x0a\xff\xff"])
+    with self.assertRaisesRegex(ValueError, "Cannot parse"):
+      future.result()
+
+  def test_future_destroyed_before_being_consumed(self):
+    merger = self._create_merger(None)
+    futures = [merger.submit([self.serialized] * 100) for _ in range(10)]
+    del futures
+    del merger
+
+  def test_unknown_padded_set(self):
+    with self.assertRaises(ValueError):
+      self.parser.create_merger({"unknown": 5}, {})
+    with self.assertRaises(ValueError):
+      self.parser.create_merger({}, {"unknown": 5})
+
+  def test_variable_length_features(self):
+    parser = tf_graph_sample.create_tfgnn_graph_parser(
+        gen_test_graph.generate_schema(variable_length=True)
+    )
+    with self.assertRaisesRegex(ValueError, "cannot be merged"):
+      parser.create_merger({}, {})
+
+  def test_decoded_batch(self):
+    # Two graphs do not fit in the padding.
+    num_nodes = max(
+        node_set.num_nodes for node_set in self.graph.node_sets.values()
+    )
+    padding = padding_lib.Padding(
+        node_sets={
+            node_set_name: padding_lib.NodeSetPadding(num_nodes=num_nodes + 1)
+            for node_set_name in self.schema.node_sets
+        },
+        edge_sets={},
+    )
+    merged, decoded_batch = (
+        self._create_merger(padding).submit([self.serialized] * 3).result()
+    )
+    self.assertIsNone(merged)
+    self.assertLen(decoded_batch, 3)
+
+    python_merger = merge_lib.GraphMerger(self.schema, padding)
+    for begin in range(3):
+      merged, overflow = decoded_batch.merge(begin, begin + 1)
+      self.assertIsNone(overflow)
+      test_util.assert_are_equal(self, merged, python_merger([self.graph]))
+
+    merged, overflow = decoded_batch.merge(0, 2)
+    self.assertIsNone(merged)
+    is_node_set, set_name, required, padded = overflow
+    self.assertTrue(is_node_set)
+    self.assertEqual(required, 2 * self.graph.node_sets[set_name].num_nodes + 1)
+    self.assertEqual(padded, num_nodes + 1)
+
+    with self.assertRaisesRegex(ValueError, "Invalid sample range"):
+      decoded_batch.merge(2, 4)
+    with self.assertRaisesRegex(ValueError, "Invalid sample range"):
+      decoded_batch.merge(2, 1)
 
 
 if __name__ == "__main__":

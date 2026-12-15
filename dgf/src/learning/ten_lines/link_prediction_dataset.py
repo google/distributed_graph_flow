@@ -1289,37 +1289,46 @@ class GNNLinkDatasetPreparator:
       norm_trg = (
           live.normalized_jax_target_graph or live.normalized_target_graph
       )
-      pos_src_jax = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
-          norm_src, raw.positive_source_graph  # pyrefly: ignore[bad-argument-type]
+      (
+          pos_src_jax,
+          pos_src_offsets,
+      ) = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
+          norm_src, raw.positive_source_graph, raw.positive_source_offsets  # pyrefly: ignore[bad-argument-type]
       )
-      pos_trg_jax = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
-          norm_trg, raw.positive_target_graph  # pyrefly: ignore[bad-argument-type]
+      (
+          pos_trg_jax,
+          pos_trg_offsets,
+      ) = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
+          norm_trg, raw.positive_target_graph, raw.positive_target_offsets  # pyrefly: ignore[bad-argument-type]
       )
-      neg_trg_jax = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
-          norm_trg, raw.negative_target_graph  # pyrefly: ignore[bad-argument-type]
+      (
+          neg_trg_jax,
+          neg_trg_offsets,
+      ) = node_prediction_dataset_lib.attach_features_from_jax_graph_and_cast_to_jax(
+          norm_trg, raw.negative_target_graph, raw.negative_target_offsets  # pyrefly: ignore[bad-argument-type]
       )
     else:
       pos_src_norm, pos_trg_norm, neg_trg_norm = self._normalize_raw_sample(
           live, raw, batch_seed
       )
 
-      pos_src_jax = jax_lib.graph_to_jax_graph(pos_src_norm)
-      pos_trg_jax = jax_lib.graph_to_jax_graph(pos_trg_norm)
-      neg_trg_jax = jax_lib.graph_to_jax_graph(neg_trg_norm)
+      pos_src_jax, pos_src_offsets = jax_lib.graph_and_arrays_to_jax(
+          pos_src_norm, raw.positive_source_offsets, may_alias=False
+      )
+      pos_trg_jax, pos_trg_offsets = jax_lib.graph_and_arrays_to_jax(
+          pos_trg_norm, raw.positive_target_offsets, may_alias=False
+      )
+      neg_trg_jax, neg_trg_offsets = jax_lib.graph_and_arrays_to_jax(
+          neg_trg_norm, raw.negative_target_offsets, may_alias=False
+      )
 
     return GNNLinkDatasetPreparatorJaxSample(
         positive_source_graph=pos_src_jax,
         positive_target_graph=pos_trg_jax,
         negative_target_graph=neg_trg_jax,
-        positive_source_offsets={
-            k: jnp.asarray(v) for k, v in raw.positive_source_offsets.items()
-        },
-        positive_target_offsets={
-            k: jnp.asarray(v) for k, v in raw.positive_target_offsets.items()
-        },
-        negative_target_offsets={
-            k: jnp.asarray(v) for k, v in raw.negative_target_offsets.items()
-        },
+        positive_source_offsets=pos_src_offsets,
+        positive_target_offsets=pos_trg_offsets,
+        negative_target_offsets=neg_trg_offsets,
         positive_target_node_idxs=jnp.asarray(
             batch_seed.pos_trg_node_idxs, dtype=jnp.int32
         ),

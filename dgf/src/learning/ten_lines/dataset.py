@@ -176,8 +176,8 @@ class SampleGeneratorFromAnything:
       batch_size.
     shuffle: Whether to shuffle the seed nodes before sampling.
     format: The format of the input graph.
-    padding: The padding strategy to use for the output graph samples. To change
-      the padding after initialization, use "set_padding".
+    padding: The padding strategy to use for the output graph samples. Can be
+      changed after initialization.
     skip_overflow_padding_error: If padding is set, the merging stage can fail
       if the "padding" is not large enough. If skip_overflow_padding_error=True,
       such batch is skipped. If skip_overflow_padding_error=False, an error is
@@ -450,7 +450,23 @@ class SampleGeneratorFromAnything:
           self.graph, self.schema, container_type=container_type
       )
 
-    return self._generator_from_single_sample_iterator_fn(single_generator)
+    if not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema):
+      return self._generator_from_single_sample_iterator_fn(single_generator)
+
+    def batch_generator():
+      return tf_graph_sample.read_merged_tfgnn_graphs(
+          self.graph,
+          self.schema,
+          batch_size=self.batch_size,
+          padding=self.padding,
+          container_type=container_type,
+          drop_remainder=self.drop_remainder,
+          skip_overflow_padding_error=self.skip_overflow_padding_error,
+          split_overflow_padding_error=self.split_overflow_padding_error,
+          on_skip_samples=self._record_skipped_samples,
+      )
+
+    return batch_generator, single_generator
 
   def iterator_builder(
       self,

@@ -10,20 +10,26 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "dgf/src/data/schema.h"
 #include "dgf/src/data/tensorflow.pb.h"
+#include "dgf/src/transform/merge.h"
 
 namespace dgf::tf_graph_sample {
 
 using Format = data::GraphSchema::Feature::eFormat;
+using transform::merge::MergeLayout;
+using transform::merge::MergePadding;
+using transform::merge::PaddingOverflow;
 
 // Owned, C-contiguous, n-dimensional array.
 struct Array {
@@ -71,6 +77,15 @@ struct DecodedGraph {
   std::vector<DecodedEdgeSet> edge_sets;
 };
 
+// Decoded graphs merged into a single graph.
+struct MergedGraph {
+  // Empty if overflow is set.
+  DecodedGraph graph;
+  MergeLayout layout;
+  // Set if the graphs do not fit in the padding.
+  std::optional<PaddingOverflow> overflow;
+};
+
 // Decodes serialized TF-GNN Graph Samples.
 class GraphSampleDecoder {
  public:
@@ -88,6 +103,19 @@ class GraphSampleDecoder {
   // each of them. Thread-safe.
   absl::Status DecodeBatch(absl::Span<const std::string_view> serialized,
                            absl::Span<DecodedGraph> graphs) const;
+
+  // Checks that the decoded graphs can be merged i.e. that the schema does not
+  // contain variable-length or imported id features.
+  const absl::Status& CheckMergeable() const { return mergeable_; }
+
+  // Merges decoded graphs into a single padded graph: The nodes, edges and
+  // features are concatenated, and the edges point to the merged nodes. The
+  // merged graph is the one returned by GraphMerger (see
+  // "dgf/src/transform/merge.py") on the same graphs. Fails if the graphs are
+  // not mergeable (see CheckMergeable) or if the padding does not match the
+  // schema. Thread-safe.
+  absl::StatusOr<MergedGraph> Merge(absl::Span<const DecodedGraph> graphs,
+                                    const MergePadding& padding) const;
 
   const data::GraphSchema& schema() const { return schema_; }
 
@@ -136,11 +164,24 @@ class GraphSampleDecoder {
                               FeaturesByKey features, int64_t num_items,
                               std::vector<DecodedFeature>* output) const;
 
+  // Merges the features of a node or edge set. get_features gets the features
+  // of the set in a graph, offsets[i] is the index of the first item of the
+  // i-th graph, and num_items is the number of items including the padding.
+  absl::Status MergeFeatures(
+      const std::vector<CompiledFeature>& compiled,
+      absl::Span<const DecodedGraph> graphs,
+      absl::FunctionRef<const std::vector<DecodedFeature>&(const DecodedGraph&)>
+          get_features,
+      const std::vector<size_t>& offsets, size_t num_items,
+      std::vector<DecodedFeature>* output) const;
+
   data::GraphSchema schema_;
   std::vector<std::string> keys_;
   absl::flat_hash_map<std::string, KeyIdx> key_to_idx_;
   std::vector<CompiledSet> node_sets_;
   std::vector<CompiledSet> edge_sets_;
+  // See CheckMergeable.
+  absl::Status mergeable_;
 };
 
 }  // namespace dgf::tf_graph_sample

@@ -21,6 +21,7 @@ from dgf.src.io import tf_graph_sample
 from dgf.src.learning.ten_lines import dataset
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import numpy as np
 
@@ -217,6 +218,132 @@ class EvaluationTest(parameterized.TestCase):
       num_graphs += len(offsets["n1"]) - 1
     self.assertEqual(num_batches, 11)
     self.assertEqual(num_graphs, 21)
+
+  def _static_shape_samples_generator(
+      self,
+      padded_num_samples: int,
+      drop_remainder: bool,
+      split_overflow_padding_error: bool,
+  ) -> dataset.SampleGeneratorFromAnything:
+    """Creates a generator of batches of 2 samples, out of 21 static samples.
+
+    The i-th sample is identified by its feature "f3" (set to i).
+
+    Args:
+      padded_num_samples: Number of samples that fit in the padding.
+      drop_remainder: Whether to drop the last (incomplete) batch.
+      split_overflow_padding_error: Whether to split the batches that do not fit
+        in the padding.
+
+    Returns:
+      The generator.
+    """
+    path = os.path.join(self.create_tempdir().full_path, "samples@5.tfrecord")
+    schema = gen_test_graph.generate_schema(variable_length=False)
+
+    def samples():
+      for sample_idx in range(21):
+        sample = gen_test_graph.generate_in_memory_graph(variable_length=False)
+        sample.node_sets["n2"].features["f3"][:] = sample_idx
+        yield sample
+
+    sample = next(samples())
+    tf_graph_sample.write_tfgnn_graphs(samples(), path, schema=schema)
+    padding = dataset.padding_lib.Padding(
+        node_sets={
+            node_set_name: dataset.padding_lib.NodeSetPadding(
+                num_nodes=padded_num_samples
+                * sample.node_sets[node_set_name].num_nodes
+                + 1
+            )
+            for node_set_name in schema.node_sets
+        },
+        edge_sets={
+            edge_set_name: dataset.padding_lib.EdgeSetPadding(
+                num_edges=padded_num_samples
+                * sample.edge_sets[edge_set_name].num_edges()
+            )
+            for edge_set_name in schema.edge_sets
+        },
+    )
+    return dataset.SampleGeneratorFromAnything(
+        graph=path,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=None,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1"
+        ),
+        drop_remainder=drop_remainder,
+        shuffle=False,
+        padding=padding,
+        skip_overflow_padding_error=True,
+        split_overflow_padding_error=split_overflow_padding_error,
+    )
+
+  def test_tf_gnn_samples_tfrecord_static_shape(self):
+    # The padding fits a single sample: Each batch of 2 samples is split.
+    generator = self._static_shape_samples_generator(
+        padded_num_samples=1,
+        drop_remainder=False,
+        split_overflow_padding_error=True,
+    )
+    merger = dataset.merge_lib.GraphMerger(generator.schema, generator.padding)
+    expected_batches = {
+        int(sample.node_sets["n2"].features["f3"][0]): merger([sample])
+        for sample in generator.single_iterator()
+    }
+    self.assertCountEqual(expected_batches, range(21))
+    batches = {
+        int(batch.node_sets["n2"].features["f3"][0]): (batch, offsets)
+        for batch, offsets in generator.batch_iterator()
+    }
+    self.assertCountEqual(batches, range(21))
+    for sample_idx, batch in batches.items():
+      test_util.assert_are_equal(self, batch, expected_batches[sample_idx])
+    self.assertEqual(generator.num_skipped_samples, 0)
+
+  @parameterized.parameters((False, 11), (True, 10))
+  def test_tf_gnn_samples_tfrecord_static_shape_drop_remainder(
+      self, drop_remainder, expected_num_batches
+  ):
+    generator = self._static_shape_samples_generator(
+        padded_num_samples=2,
+        drop_remainder=drop_remainder,
+        split_overflow_padding_error=True,
+    )
+    sample_idxs = []
+    for batch, offsets in generator.batch_iterator():
+      num_samples = len(offsets["n2"]) - 1
+      # A sample has two "n2" nodes.
+      sample_idxs.extend(
+          batch.node_sets["n2"].features["f3"][: 2 * num_samples : 2].tolist()
+      )
+    self.assertLen(sample_idxs, 20 if drop_remainder else 21)
+    self.assertLen(set(sample_idxs), len(sample_idxs))
+    self.assertLen(list(generator.batch_iterator()), expected_num_batches)
+
+  def test_tf_gnn_samples_tfrecord_static_shape_skip(self):
+    # Without split, the batches of 2 samples are skipped. Only the last
+    # (incomplete) batch fits in the padding.
+    generator = self._static_shape_samples_generator(
+        padded_num_samples=1,
+        drop_remainder=False,
+        split_overflow_padding_error=False,
+    )
+    self.assertLen(list(generator.batch_iterator()), 1)
+    self.assertEqual(generator.num_skipped_samples, 20)
+
+  def test_tf_gnn_samples_tfrecord_static_shape_early_stop(self):
+    generator = self._static_shape_samples_generator(
+        padded_num_samples=2,
+        drop_remainder=False,
+        split_overflow_padding_error=True,
+    )
+    iterator = generator.batch_iterator()
+    next(iterator)
+    # The batches being merged in the background are dropped.
+    del iterator
 
   def test_graph_sample_generator(self):
     schema = gen_test_graph.generate_schema()

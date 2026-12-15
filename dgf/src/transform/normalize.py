@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 import copy
 import dataclasses
 import enum
+import functools
 import inspect
 import math
 from typing import Any, Literal
@@ -148,16 +149,21 @@ class DictionaryIndexNormalizer(AbstractFeatureNormalizer):
     }
 
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
-    # TODO(gbm): Would sorting the key + np.searchsorted be much faster?
-    def _lookup(v):
-      return self.dictionary_map.get(
-          v.decode("utf-8", "surrogateescape"),
-          self.out_of_vocab_value,
-      )
-
-    vectorized_lookup = np.vectorize(_lookup, otypes=[np.int64])
+    # Looks up each unique value once: A batch contains few of them.
+    unique_values, inverse = np.unique(value, return_inverse=True)
+    unique_idxs = np.fromiter(
+        (
+            self.dictionary_map.get(
+                unique_value.decode("utf-8", "surrogateescape"),
+                self.out_of_vocab_value,
+            )
+            for unique_value in unique_values
+        ),
+        dtype=np.int64,
+        count=len(unique_values),
+    )
     # TODO(gbm): Parametrize to int32.
-    return {self.output_feature_name: vectorized_lookup(value)}
+    return {self.output_feature_name: unique_idxs[inverse].reshape(value.shape)}
 
   def tensorflow_resources(self) -> list[tf.Tensor]:
     if self.tf_table is None:
@@ -287,42 +293,52 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
         )
     }
 
+  @functools.cached_property
+  def _bucket_widths(self) -> np.ndarray:
+    """Gets the difference between the two quantiles of each bucket.
+
+    Computed once: The quantiles should not be modified after the first
+    normalization.
+    """
+    return np.maximum(self.quantiles[1:] - self.quantiles[:-1], 1e-12)
+
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
     # TODO(gbm): Add support for multi-dim features.
 
     value = value.astype(np.float32)
     # Without mask_non_finite, inputs are expected to be finite. A NaN still
     # gives NaN and ±inf clips to ±100, the same as in normalize_tensorflow.
-    quantiles = self.quantiles
-    num_buckets = len(quantiles) - 1
 
-    # Find the index of the quantile bucket for each value.
-    # indices will range from 0 to len(quantiles)-2.
-    # `value` is expected to be in
-    # [quantiles[bucket_idx], quantiles[bucket_idx+1]).
-    bucket_idx = np.searchsorted(quantiles, value, side="right") - 1
-    bucket_idx = np.clip(bucket_idx, 0, len(quantiles) - 2)
+    # Index of the quantile bucket of each value, between 0 and
+    # len(quantiles)-2. A value is in
+    # [quantiles[bucket_idx], quantiles[bucket_idx+1]), or outside of the
+    # quantiles for the first and last buckets.
+    bucket_idx = np.searchsorted(self.quantiles[1:-1], value, side="right")
 
-    # The `smooth_bucket_idx` similar to `bucket_idx`, but with the decimal part
-    # indicating where in the bucket we are located. The interger part of
-    # `smooth_bucket_idx` is always equal to `bucket_idx`.
+    # The soft quantile starts as the position of the value in the buckets: The
+    # integer part is bucket_idx and the decimal part indicates where in the
+    # bucket the value is located.
     #
     # Example:
     #     quantiles = [0.0, 3.0, 5.0, 102.0, 202.5, 303.0]
     #     value = [4.0]
     #     # We have
     #     bucket_idx = 1 # since 4 is in [3, 5)
-    #     smooth_bucket_idx = 1.5 # since 4 is in the middle of [3, 5).
-    lower = quantiles[bucket_idx]
-    upper = quantiles[bucket_idx + 1]
-    delta = np.maximum(upper - lower, 1e-12)
-    adjusted = (value - lower) / delta
-    smooth_bucket_idx = bucket_idx.astype(np.float32) + adjusted
+    #     position = 1.5 # since 4 is in the middle of [3, 5).
+    #
+    # Note: The difference of 0-d arrays is a scalar, which cannot be updated in
+    # place.
+    soft_quantile = np.asarray(value - self.quantiles[bucket_idx])
+    soft_quantile /= self._bucket_widths[bucket_idx]
+    soft_quantile += bucket_idx.astype(np.float32)
 
     # Note: This is not really a quantile, so it's fine to adjust it a little:
     #  * Center the output to [-0.5, 0.5] so that the median is 0.
     #  * Clip to [-100, 100] to avoid overflows when squaring downstream.
-    soft_quantile = np.clip(smooth_bucket_idx / num_buckets - 0.5, -100, 100)
+    soft_quantile /= len(self.quantiles) - 1
+    soft_quantile -= 0.5
+    np.maximum(soft_quantile, -100, out=soft_quantile)
+    np.minimum(soft_quantile, 100, out=soft_quantile)
     if self.mask_non_finite:
       soft_quantile = np.where(np.isfinite(value), soft_quantile, np.nan)
     return {self.output_feature_name: soft_quantile}

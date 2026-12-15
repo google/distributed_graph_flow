@@ -440,54 +440,6 @@ TEST(InMemorySamplerTest, SampleWithoutTimestamp_Temporal) {
   EXPECT_THAT(result, UnorderedElementsAre(1, 2));
 }
 
-TEST(MergeTest, ComputeMergeLayout) {
-  // 2 nodesets, 1 edgeset, 3 samples. The first nodeset is padded.
-  const MergeLayout layout = ComputeMergeLayout(
-      /*sample_num_nodes=*/{{1, 2, 3}, {0, 4, 1}},
-      /*sample_num_edges=*/{{2, 0, 5}},
-      MergePadding{/*num_nodes=*/{10, std::nullopt},
-                   /*num_edges=*/{std::nullopt}});
-  EXPECT_THAT(layout.node_offsets,
-              ElementsAre(ElementsAre(0, 1, 3, 6), ElementsAre(0, 0, 4, 5)));
-  EXPECT_THAT(layout.edge_offsets, ElementsAre(ElementsAre(0, 2, 2, 7)));
-  EXPECT_THAT(layout.num_nodes, ElementsAre(10, 5));
-  EXPECT_THAT(layout.num_edges, ElementsAre(7));
-}
-
-TEST(MergeTest, ComputeMergeLayout_NoSamples) {
-  const MergeLayout layout = ComputeMergeLayout(
-      {{}}, {{}},
-      MergePadding{/*num_nodes=*/{4}, /*num_edges=*/{std::nullopt}});
-  EXPECT_THAT(layout.node_offsets, ElementsAre(ElementsAre(0)));
-  EXPECT_THAT(layout.num_nodes, ElementsAre(4));
-  EXPECT_THAT(layout.num_edges, ElementsAre(0));
-}
-
-TEST(MergeTest, FindPaddingOverflow) {
-  const auto overflow = [](std::optional<std::size_t> padded_nodes,
-                           std::optional<std::size_t> padded_edges) {
-    const MergePadding padding{{padded_nodes}, {padded_edges}};
-    return FindPaddingOverflow(ComputeMergeLayout({{2, 3}}, {{4}}, padding),
-                               padding);
-  };
-  // 5 nodes + 1 sentinel node, and 4 edges.
-  EXPECT_FALSE(overflow(6, 4).has_value());
-  EXPECT_FALSE(overflow(std::nullopt, std::nullopt).has_value());
-
-  const auto node_overflow = overflow(5, 4);
-  ASSERT_TRUE(node_overflow.has_value());
-  EXPECT_TRUE(node_overflow->is_nodeset);
-  EXPECT_EQ(node_overflow->set_idx, 0);
-  EXPECT_EQ(node_overflow->required, 6);
-  EXPECT_EQ(node_overflow->padded, 5);
-
-  const auto edge_overflow = overflow(6, 3);
-  ASSERT_TRUE(edge_overflow.has_value());
-  EXPECT_FALSE(edge_overflow->is_nodeset);
-  EXPECT_EQ(edge_overflow->required, 4);
-  EXPECT_EQ(edge_overflow->padded, 3);
-}
-
 // Gathers the rows `idxs` of `src` (with `row_size` values per row) into a
 // `num_dst_rows` rows output initialized with -1.
 template <typename T>

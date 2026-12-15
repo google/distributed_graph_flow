@@ -57,6 +57,20 @@ def _reference_calendar_feature(
   raise ValueError(f"Unsupported calendar feature: '{calendar_feature}'.")
 
 
+def _reference_soft_quantile(
+    quantiles: np.ndarray, values: np.ndarray
+) -> np.ndarray:
+  """Computes the soft quantiles (before clipping) from their definition."""
+  num_buckets = len(quantiles) - 1
+  bucket_idx = np.searchsorted(quantiles, values, side="right") - 1
+  bucket_idx = np.clip(bucket_idx, 0, len(quantiles) - 2)
+  lower = quantiles[bucket_idx]
+  upper = quantiles[bucket_idx + 1]
+  return (
+      bucket_idx.astype(np.float32) + (values - lower) / (upper - lower)
+  ) / num_buckets - 0.5
+
+
 class DictionaryIndexNormalizerTest(absltest.TestCase):
 
   def test_basic(self):
@@ -83,6 +97,19 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
 
     expected_output_features = {"test_feature_INDEX": np.array([0, 2, 1, 0])}
     test_util.assert_are_equal(self, output_features, expected_output_features)
+
+    test_util.assert_are_equal(
+        self,
+        normalizer.normalize_numpy(
+            np.array([[b"green", b"red"], [b"", b"green"]])
+        ),
+        {"test_feature_INDEX": np.array([[1, 0], [2, 1]])},
+    )
+    test_util.assert_are_equal(
+        self,
+        normalizer.normalize_numpy(np.zeros((0, 2), dtype="S5")),
+        {"test_feature_INDEX": np.zeros((0, 2), dtype=np.int64)},
+    )
 
     tf_output_features = normalizer.normalize_tensorflow(
         tf.constant(input_values)
@@ -199,6 +226,48 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
       normalize_lib.SoftQuantileNormalizer.create(
           "test_feature", input_schema, input_stats
       )
+
+  @parameterized.parameters(2, 3, 10)
+  def test_matches_definition(self, num_quantiles):
+    rng = np.random.default_rng(seed=1)
+    quantiles = np.unique(rng.normal(size=num_quantiles).astype(np.float32))
+    normalizer = normalize_lib.SoftQuantileNormalizer(
+        input_feature="feature",
+        quantiles=quantiles,
+        output_shape=(),
+        output_feature_name="output",
+    )
+    value = np.concatenate([
+        rng.normal(scale=2.0, size=200).astype(np.float32),
+        quantiles,
+        np.array([np.inf, -np.inf, np.nan], dtype=np.float32),
+    ])
+    expected = np.clip(_reference_soft_quantile(quantiles, value), -100, 100)
+
+    input_value = value.copy()
+    output = normalizer.normalize_numpy(input_value)["output"]
+    self.assertEqual(output.dtype, np.float32)
+    np.testing.assert_array_equal(output, expected)
+    # The input is not modified.
+    np.testing.assert_array_equal(input_value, value)
+
+    # Other shapes and dtypes.
+    np.testing.assert_array_equal(
+        normalizer.normalize_numpy(value[:200].reshape(10, 20))["output"],
+        expected[:200].reshape(10, 20),
+    )
+    np.testing.assert_array_equal(
+        normalizer.normalize_numpy(value[3].reshape(()))["output"], expected[3]
+    )
+    int_value = np.arange(-3, 4)
+    np.testing.assert_array_equal(
+        normalizer.normalize_numpy(int_value)["output"],
+        np.clip(
+            _reference_soft_quantile(quantiles, int_value.astype(np.float32)),
+            -100,
+            100,
+        ),
+    )
 
   def test_basic(self):
     input_schema = schema_lib.FeatureSchema(
@@ -542,15 +611,8 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
         np.array([-15.0, -10.5, 50.5, 60.0], dtype=np.float32),
     ])
 
-    # Unmodified pre-CL3 reference formula.
     num_buckets = len(quantiles) - 1
-    bucket_idx = np.searchsorted(quantiles, input_values, side="right") - 1
-    bucket_idx = np.clip(bucket_idx, 0, len(quantiles) - 2)
-    lower = quantiles[bucket_idx]
-    upper = quantiles[bucket_idx + 1]
-    legacy_np = (
-        bucket_idx.astype(np.float32) + (input_values - lower) / (upper - lower)
-    ) / num_buckets - 0.5
+    legacy_np = _reference_soft_quantile(quantiles, input_values)
 
     tf_val = tf.constant(input_values, dtype=tf.float32)
     tf_q = tf.constant(quantiles, dtype=tf.float32)

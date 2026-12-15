@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 import enum
 import itertools
@@ -26,11 +25,14 @@ from typing import Any
 
 from dgf.src.data import distributed_graph as distributed_graph_lib
 from dgf.src.data import in_memory_graph
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import feature_format as feature_format_lib
 from dgf.src.io import tf as io_tf_lib
 from dgf.src.io import tf_graph_sample_ext
+from dgf.src.transform import merge as merge_lib
 from dgf.src.util import shard as shard_lib
+from dgf.src.util import util
 from dgf.src.util.weak_dep.weak_dep_apache_beam import PTransform, beam
 from dgf.src.util.weak_dep.weak_dep_bagz import bag_io, bagz
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
@@ -972,6 +974,13 @@ def create_tfgnn_graph_parser(
   )
 
 
+def _cpp_num_threads(num_threads: int | None) -> int:
+  """Gets the number of threads of the C++ parser."""
+  if num_threads is None:
+    return min(_CPP_DEFAULT_MAX_NUM_THREADS, os.cpu_count() or 1)
+  return num_threads
+
+
 def _parse_tfgnn_graphs_cpp(
     dataset: tf.data.Dataset,
     schema: schema_lib.GraphSchema,
@@ -987,14 +996,12 @@ def _parse_tfgnn_graphs_cpp(
       num_threads=num_threads,
   )
   dataset = dataset.batch(_CPP_BATCH_SIZE).prefetch(_CPP_NUM_BATCHES_IN_FLIGHT)
-  # Batches being parsed in the background, in order.
-  futures = collections.deque()
-  for batch in dataset:
-    futures.append(parser.submit(batch.numpy().tolist()))
-    if len(futures) >= _CPP_NUM_BATCHES_IN_FLIGHT:
-      yield from futures.popleft().result()
-  while futures:
-    yield from futures.popleft().result()
+  # Batches are parsed in the background, a few batches ahead.
+  futures = (parser.submit(batch.numpy().tolist()) for batch in dataset)
+  for future in util.lookahead_iterator(
+      futures, _CPP_NUM_BATCHES_IN_FLIGHT - 1
+  ):
+    yield from future.result()
 
 
 def read_tfgnn_graphs(
@@ -1069,6 +1076,7 @@ def read_tfgnn_graphs(
   _check_imported_ids(schema.edge_sets, import_edge_ids, "edge")
 
   paths = shard_lib.expand_input_paths(path)
+  # TODO(gbm): Add an option to shuffle the files and the graph samples.
   dataset = _serialized_tfgnn_graph_dataset(
       paths, container_type, compression, deterministic
   )
@@ -1078,13 +1086,132 @@ def read_tfgnn_graphs(
         dataset, schema, import_node_ids, import_edge_ids, deterministic
     )
   elif implementation in (ReadImplementation.AUTO, ReadImplementation.CPP):
-    if num_threads is None:
-      num_threads = min(_CPP_DEFAULT_MAX_NUM_THREADS, os.cpu_count() or 1)
     yield from _parse_tfgnn_graphs_cpp(
-        dataset, schema, import_node_ids, import_edge_ids, num_threads
+        dataset,
+        schema,
+        import_node_ids,
+        import_edge_ids,
+        _cpp_num_threads(num_threads),
     )
   else:
     raise ValueError(f"Unsupported implementation: {implementation}")
+
+
+def can_read_merged_tfgnn_graphs(schema: schema_lib.GraphSchema) -> bool:
+  """Checks if read_merged_tfgnn_graphs supports the features of a schema."""
+  return all(
+      feature_schema.is_static_shape() and not feature_schema.is_timeseries
+      for feature_schema in _feature_schemas(schema)
+  )
+
+
+def read_merged_tfgnn_graphs(
+    path: str | Sequence[str],
+    schema: schema_lib.GraphSchema,
+    batch_size: int,
+    padding: padding_lib.Padding | None = None,
+    container_type: (
+        TFGraphSampleContainerType | str
+    ) = TFGraphSampleContainerType.TF_RECORD,
+    compression: str = "GZIP",
+    *,
+    drop_remainder: bool = False,
+    skip_overflow_padding_error: bool = False,
+    split_overflow_padding_error: bool = False,
+    on_skip_samples: Callable[[int], None] | None = None,
+    deterministic: bool = False,
+    num_threads: int | None = None,
+) -> Iterator[tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]]]:
+  """Reads TF Graph Samples from disk and merges them into batches.
+
+  Returns the same batches as merging the graphs of read_tfgnn_graphs with
+  dgf.transform.GraphMerger(schema, padding).merge_sub_batches, but much faster:
+  The graph samples of several batches are parsed and merged in parallel in C++.
+
+  Usage example:
+
+  ```python
+  for merged_graph, node_offsets in dgf.io.read_merged_tfgnn_graphs(
+      "/my/data@10", schema, batch_size=256, padding=padding
+  ):
+    pass
+  ```
+
+  Only supports the schemas accepted by can_read_merged_tfgnn_graphs.
+
+  Args:
+    path: The sharded path to read the TF Graph Samples from.
+    schema: Schema of the graph samples.
+    batch_size: Number of graph samples in a batch.
+    padding: Padding of the batches. If None, the batches are not padded.
+    container_type: Container format.
+    compression: TFRecord compression. See read_tfgnn_graphs.
+    drop_remainder: Whether to drop the last batch if it has less than
+      batch_size graph samples.
+    skip_overflow_padding_error: See GraphMerger.merge_sub_batches.
+    split_overflow_padding_error: See GraphMerger.merge_sub_batches.
+    on_skip_samples: See GraphMerger.merge_sub_batches.
+    deterministic: See read_tfgnn_graphs.
+    num_threads: Number of parsing and merging threads. If None, uses min(8,
+      number of CPUs).
+
+  Yields:
+    The merged graph and the node offsets of each batch, as returned by
+    GraphMerger.
+  """
+  if isinstance(container_type, str):
+    container_type = TFGraphSampleContainerType[container_type]
+  if not can_read_merged_tfgnn_graphs(schema):
+    raise ValueError(
+        "read_merged_tfgnn_graphs does not support variable-length or"
+        " timeseries features."
+    )
+  merge_lib.validate_padding(schema, padding)
+  padded_sizes = merge_lib.padded_sizes(schema, padding)
+  num_threads = _cpp_num_threads(num_threads)
+  merger = create_tfgnn_graph_parser(
+      schema, num_threads=num_threads
+  ).create_merger(padded_sizes.num_nodes, padded_sizes.num_edges)
+
+  def merge_sub_batches(
+      batch: Any,
+  ) -> Iterator[tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]]]:
+    """Merges the sub-batches of a decoded batch exceeding the padding."""
+    for merged, _ in merge_lib.merge_range_sub_batches(
+        lambda begin, end: merge_lib.merged_or_insufficient_padding_error(
+            batch.merge(begin, end)
+        ),
+        0,
+        len(batch),
+        skip_overflow_padding_error=skip_overflow_padding_error,
+        split_overflow_padding_error=split_overflow_padding_error,
+        on_skip_samples=on_skip_samples,
+    ):
+      yield merged
+
+  # Keeps the threads busy, with at most as many graph samples in memory as
+  # _parse_tfgnn_graphs_cpp for the large batches.
+  num_batches_in_flight = max(
+      1, num_threads, _CPP_NUM_BATCHES_IN_FLIGHT * _CPP_BATCH_SIZE // batch_size
+  )
+  # TODO(gbm): Add an option to shuffle the files and the graph samples.
+  dataset = (
+      _serialized_tfgnn_graph_dataset(
+          shard_lib.expand_input_paths(path),
+          container_type,
+          compression,
+          deterministic,
+      )
+      .batch(batch_size, drop_remainder=drop_remainder)
+      .prefetch(num_batches_in_flight)
+  )
+  futures = (merger.submit(batch.numpy().tolist()) for batch in dataset)
+  for future in util.lookahead_iterator(futures, num_batches_in_flight):
+    merged, decoded_batch = future.result()
+    if decoded_batch is None:
+      yield merged
+    else:
+      yield from merge_sub_batches(decoded_batch)
 
 
 def graph_to_serialized_tfgnn_graph(

@@ -93,6 +93,27 @@ class JaxUtilsTest(parameterized.TestCase):
     }
     chex.assert_trees_all_close(gathered, expected)
 
+  def test_jit_gather_node_set_features(self):
+    features = {
+        "n1": {
+            "feat1": jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            "feat2": jnp.array([10, 20, 30]),
+        },
+        "n2": {"feat3": jnp.array([1, 2])},
+        "n3": {"feat4": jnp.array([5])},
+    }
+    gathered = common.jit_gather_node_set_features(
+        features, {"n1": jnp.array([0, 2]), "n2": jnp.array([1, 1, 0])}
+    )
+    expected = {
+        "n1": {
+            "feat1": jnp.array([[1.0, 2.0], [5.0, 6.0]]),
+            "feat2": jnp.array([10, 30]),
+        },
+        "n2": {"feat3": jnp.array([2, 2, 1])},
+    }
+    chex.assert_trees_all_close(gathered, expected)
+
 
 if __name__ == "__main__":
   absltest.main()

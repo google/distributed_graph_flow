@@ -20,6 +20,7 @@ from dgf.src.data import tf_in_memory_graph as tf_in_memory_graph_lib
 from dgf.src.io import jax as jax_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import test_util
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -57,6 +58,134 @@ class JaxTest(parameterized.TestCase):
     test_util.assert_are_equal(
         self, jax_in_memory_graph, expected_jax_in_memory_graph
     )
+    # The arrays are JAX arrays with the JAX default precision.
+    n2_f3 = jax_in_memory_graph.node_sets["n2"].features["f3"]
+    self.assertIsInstance(n2_f3, jax.Array)
+    self.assertEqual(
+        in_memory_graph.node_sets["n2"].features["f3"].dtype, np.int64
+    )
+    self.assertEqual(n2_f3.dtype, jnp.int32)
+    self.assertIsInstance(
+        jax_in_memory_graph.edge_sets["e1"].adjacency, jax.Array
+    )
+
+    numpy_graph = jax_lib.graph_to_jax_graph(in_memory_graph, cast_arrays=False)
+    self.assertIs(
+        numpy_graph.node_sets["n2"].features["f3"],
+        in_memory_graph.node_sets["n2"].features["f3"],
+    )
+    self.assertIs(
+        numpy_graph.edge_sets["e1"].adjacency,
+        in_memory_graph.edge_sets["e1"].adjacency,
+    )
+
+  def test_graph_to_jax_graph_features(self):
+    float32_feature = np.array([3.0, 4.0], dtype=np.float32)
+    in_memory_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                # The features are not in the alphabetical order.
+                features={
+                    "float32": float32_feature,
+                    "float64": np.array([5.0, 6.0], dtype=np.float64),
+                    "bool": np.array([True, False]),
+                },
+                num_nodes=2,
+            )
+        },
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1, 1], [1, 0, 1]]),
+                features={
+                    "w": np.array([1, 2, 3], dtype=np.int32),
+                    "a": np.array([[1.0], [2.0], [3.0]], dtype=np.float32),
+                },
+            )
+        },
+    )
+    jax_graph = jax_lib.graph_to_jax_graph(in_memory_graph)
+
+    node_features = jax_graph.node_sets["n"].features
+    self.assertEqual(list(node_features), ["float32", "float64", "bool"])
+    self.assertEqual(
+        [feature.dtype for feature in node_features.values()],
+        [jnp.float32, jnp.float32, jnp.bool_],
+    )
+    for feature in node_features.values():
+      self.assertIsInstance(feature, jax.Array)
+    np.testing.assert_array_equal(node_features["float64"], [5.0, 6.0])
+    np.testing.assert_array_equal(node_features["bool"], [True, False])
+
+    edge_set = jax_graph.edge_sets["e"]
+    self.assertEqual(list(edge_set.features), ["w", "a"])
+    np.testing.assert_array_equal(edge_set.adjacency, [[0, 1, 1], [1, 0, 1]])
+    np.testing.assert_array_equal(edge_set.features["w"], [1, 2, 3])
+    np.testing.assert_array_equal(edge_set.features["a"], [[1.0], [2.0], [3.0]])
+
+    # By default, the JAX arrays do not share the memory of the NumPy arrays.
+    float32_feature[:] = 0.0
+    np.testing.assert_array_equal(node_features["float32"], [3.0, 4.0])
+
+    float32_feature[:] = [3.0, 4.0]
+    test_util.assert_are_equal(
+        self,
+        jax_lib.graph_to_jax_graph(in_memory_graph, may_alias=True),
+        jax_lib.graph_to_jax_graph(in_memory_graph),
+    )
+
+  def test_graph_to_jax_graph_without_arrays(self):
+    jax_graph = jax_lib.graph_to_jax_graph(
+        in_memory_graph_lib.InMemoryGraph(
+            node_sets={
+                "n": in_memory_graph_lib.InMemoryNodeSet(
+                    features={}, num_nodes=2
+                )
+            },
+            edge_sets={},
+        )
+    )
+    self.assertEqual(jax_graph.node_sets["n"].num_nodes, 2)
+    self.assertEmpty(jax_graph.node_sets["n"].features)
+
+  @parameterized.parameters(False, True)
+  def test_graph_and_arrays_to_jax(self, may_alias):
+    in_memory_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False
+    )
+    del in_memory_graph.node_sets["n1"].features["f1"]
+    arrays = {"b": np.array([1, 2]), "a": np.array([3.5], dtype=np.float64)}
+    jax_graph, jax_arrays = jax_lib.graph_and_arrays_to_jax(
+        in_memory_graph, arrays, may_alias=may_alias
+    )
+    test_util.assert_are_equal(
+        self, jax_graph, jax_lib.graph_to_jax_graph(in_memory_graph)
+    )
+    self.assertEqual(list(jax_arrays), ["b", "a"])
+    self.assertEqual(jax_arrays["b"].dtype, jnp.int32)
+    np.testing.assert_array_equal(jax_arrays["b"], [1, 2])
+    self.assertEqual(jax_arrays["a"].dtype, jnp.float32)
+    np.testing.assert_array_equal(jax_arrays["a"], [3.5])
+
+  @parameterized.parameters(False, True)
+  def test_arrays_to_jax(self, may_alias):
+    jax_array = jnp.array([1, 2])
+    arrays = jax_lib.arrays_to_jax(
+        [np.array([1.5, 2.5], dtype=np.float64), jax_array, [3, 4]],
+        may_alias=may_alias,
+    )
+    self.assertLen(arrays, 3)
+    self.assertEqual(arrays[0].dtype, jnp.float32)
+    np.testing.assert_array_equal(arrays[0], [1.5, 2.5])
+    self.assertIs(arrays[1], jax_array)
+    self.assertEqual(arrays[2].dtype, jnp.int32)
+    np.testing.assert_array_equal(arrays[2], [3, 4])
+    self.assertEmpty(jax_lib.arrays_to_jax([], may_alias=may_alias))
+
+  def test_arrays_to_jax_copies_numpy_arrays(self):
+    numpy_array = np.array([1.5, 2.5], dtype=np.float32)
+    (array,) = jax_lib.arrays_to_jax([numpy_array], may_alias=False)
+    numpy_array[:] = 0.0
+    np.testing.assert_array_equal(array, [1.5, 2.5])
 
   def test_jax_graph_to_graph(self):
     # Create a JaxInMemoryGraph to convert.

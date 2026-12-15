@@ -52,6 +52,23 @@ class BatchTest(absltest.TestCase):
         [9, 9, 9],
     )
 
+  def test_feature_padding(self):
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.ones((5, 2), dtype=np.float32), 3),  # pylint: disable=protected-access
+        np.zeros((3, 2), dtype=np.float32),
+        strict=True,
+    )
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.array([b"blue", b"red"]), 2),  # pylint: disable=protected-access
+        np.array([b"", b""], dtype="S4"),
+        strict=True,
+    )
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.array([[1, 2], [3]], dtype=np.object_), 2),  # pylint: disable=protected-access
+        np.array([None, None], dtype=np.object_),
+        strict=True,
+    )
+
   def test_batch_with_padding(self):
     graphs = [
         gen_test_graph.generate_in_memory_graph(False, False),
@@ -836,6 +853,126 @@ class BatchTest(absltest.TestCase):
               skip_overflow_padding_error=False,
               split_overflow_padding_error=True,
           )
+      )
+
+  def test_graph_merger_missing_sentinel(self):
+    schema = gen_test_graph.generate_schema(False, False, variable_length=False)
+    # The padding edges of "e2" need sentinel nodes in "n1" and "n2".
+    with self.assertRaisesRegex(ValueError, "requires sentinel nodes"):
+      merge_lib.GraphMerger(
+          schema,
+          padding_lib.Padding(
+              node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=5)},
+              edge_sets={"e2": padding_lib.EdgeSetPadding(num_edges=7)},
+          ),
+      )
+
+  def test_merge_range_sub_batches(self):
+    def merge_range(begin: int, end: int) -> str:
+      # Only fits 2 samples, and the sample 4 never fits.
+      if end - begin > 2 or begin <= 4 < end:
+        raise merge_lib.InsufficientPaddingError()
+      return f"{begin}-{end}"
+
+    num_skipped = []
+    self.assertEqual(
+        list(
+            merge_lib.merge_range_sub_batches(
+                merge_range,
+                1,
+                8,
+                skip_overflow_padding_error=True,
+                split_overflow_padding_error=True,
+                on_skip_samples=num_skipped.append,
+            )
+        ),
+        [
+            ("1-2", slice(1, 2)),
+            ("2-4", slice(2, 4)),
+            ("5-6", slice(5, 6)),
+            ("6-8", slice(6, 8)),
+        ],
+    )
+    self.assertEqual(num_skipped, [1])
+
+    # Without splitting, all the samples are skipped.
+    num_skipped = []
+    self.assertEmpty(
+        list(
+            merge_lib.merge_range_sub_batches(
+                merge_range,
+                1,
+                8,
+                skip_overflow_padding_error=True,
+                split_overflow_padding_error=False,
+                on_skip_samples=num_skipped.append,
+            )
+        )
+    )
+    self.assertEqual(num_skipped, [7])
+
+    with self.assertRaises(merge_lib.InsufficientPaddingError):
+      list(
+          merge_lib.merge_range_sub_batches(
+              merge_range,
+              1,
+              8,
+              skip_overflow_padding_error=False,
+              split_overflow_padding_error=True,
+              on_skip_samples=None,
+          )
+      )
+
+  def test_merged_or_insufficient_padding_error(self):
+    self.assertEqual(
+        merge_lib.merged_or_insufficient_padding_error(("merged", None)),
+        "merged",
+    )
+    # The error messages are the ones of GraphMerger.
+    with self.assertRaisesRegex(
+        merge_lib.InsufficientPaddingError,
+        "Padding for node set 'n1' is insufficient. Required at least 7 nodes"
+        r" \(including the sentinel node\), but the padder only defines 5.",
+    ):
+      merge_lib.merged_or_insufficient_padding_error((None, (True, "n1", 7, 5)))
+    with self.assertRaisesRegex(
+        merge_lib.InsufficientPaddingError,
+        "Padding for edge set 'e1' is insufficient. Required at least 7 edges,"
+        " but the padder only defines 5.",
+    ):
+      merge_lib.merged_or_insufficient_padding_error(
+          (None, (False, "e1", 7, 5))
+      )
+
+  def test_padded_sizes(self):
+    schema = gen_test_graph.generate_schema(False, False, variable_length=False)
+    self.assertEqual(
+        merge_lib.padded_sizes(schema, None),
+        merge_lib.PaddedSizes(num_nodes={}, num_edges={}),
+    )
+    self.assertEqual(
+        merge_lib.padded_sizes(
+            schema,
+            padding_lib.Padding(
+                node_sets={
+                    "n1": padding_lib.NodeSetPadding(num_nodes=5),
+                    "n2": padding_lib.NodeSetPadding(num_nodes=6),
+                },
+                edge_sets={"e2": padding_lib.EdgeSetPadding(num_edges=7)},
+            ),
+        ),
+        merge_lib.PaddedSizes(
+            num_nodes={"n1": 5, "n2": 6}, num_edges={"e2": 7}
+        ),
+    )
+    # The padding edges need sentinel nodes.
+    with self.assertRaisesRegex(ValueError, "requires sentinel nodes"):
+      merge_lib.padded_sizes(
+          schema,
+          padding_lib.Padding(
+              node_sets={},
+              edge_sets={"e1": padding_lib.EdgeSetPadding(num_edges=7)},
+          ),
       )
 
 

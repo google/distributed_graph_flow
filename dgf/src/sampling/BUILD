@@ -149,6 +149,8 @@ nanobind_extension(
         ":in_memory_sampler_nb",
         "//dgf/src/data:schema_cc",
         "//dgf/src/data:schema_nb",
+        "//dgf/src/transform:merge_cc",
+        "//dgf/src/transform:merge_nb",
         "//dgf/src/util",
         "//dgf/src/util:concurrency",
         "//dgf/src/util:nanobind_util",

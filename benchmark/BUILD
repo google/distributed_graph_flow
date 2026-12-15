@@ -15,9 +15,6 @@ py_library(
     deps = [
         ":utils",
         "//dgf",
-        "//dgf/src/io:spanner_graph",
-        "//dgf/src/io:spanner_graph_in_memory",
-        "//dgf/src/io/gcp:bigquery_graph",
     ],
 )
 
@@ -60,6 +57,19 @@ py_library(
         # flax:core dep,
         # jax dep,
         # numpy dep,
+    ],
+)
+
+py_library(
+    name = "training_input",
+    srcs = ["training_input.py"],
+    deps = [
+        ":utils",
+        "//dgf/src/data:schema",
+        "//dgf/src/learning/ten_lines:common",
+        "//dgf/src/learning/ten_lines:dataset",
+        "//dgf/src/learning/ten_lines:node_prediction_dataset",
+        # jax dep,
     ],
 )
 
@@ -159,8 +169,36 @@ py_binary(
     ],
 )
 
+py_binary(
+    name = "training_input_main",
+    srcs = ["training_input_main.py"],
+    deps = [
+        ":training_input",
+        ":utils",
+        # absl:app dep,
+        # absl/flags dep,
+        "//dgf",
+    ],
+)
+
 # Tests
 # =====
+
+py_test(
+    name = "training_input_test",
+    srcs = ["training_input_test.py"],
+    deps = [
+        ":training_input",
+        ":utils",
+        # absl/testing:absltest dep,
+        # absl/testing:parameterized dep,
+        "//dgf",
+        "//dgf/src/learning/ten_lines:node_prediction_dataset",
+        "//dgf/src/util:gen_test_graph",
+        # jax dep,
+        # numpy dep,
+    ],
+)
 
 py_test(
     name = "in_process_io_test",

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +25,7 @@
 #include "dgf/src/data/schema.h"
 #include "dgf/src/data/tensorflow.pb.h"
 #include "dgf/src/io/tf_graph_sample.h"
+#include "dgf/src/transform/merge.h"
 #include "dgf/src/util/util.h"
 
 namespace dgf::tf_graph_sample {
@@ -104,6 +107,30 @@ std::string ShapeToString(absl::Span<const int64_t> shape) {
 void AllocateArray(Array* array) {
   array->data.reset(
       static_cast<char*>(std::malloc(std::max<size_t>(1, array->num_bytes()))));
+}
+
+// Allocates the buffer of a merged array, whose size depends on the padding.
+absl::Status AllocateMergedArray(Array* array) {
+  // A number of bytes that overflows would allocate a buffer smaller than the
+  // array.
+  size_t num_bytes = array->itemsize;
+  for (const int64_t dim : array->shape) {
+    if (dim != 0 && num_bytes > std::numeric_limits<size_t>::max() /
+                                    static_cast<size_t>(dim)) {
+      return absl::ResourceExhaustedError(
+          absl::StrCat("The merged array of shape ",
+                       ShapeToString(array->shape), " and item size ",
+                       array->itemsize, " is too large. Check the padding."));
+    }
+    num_bytes *= dim;
+  }
+  AllocateArray(array);
+  if (array->data == nullptr) {
+    return absl::ResourceExhaustedError(
+        absl::StrCat("Cannot allocate ", array->num_bytes(),
+                     " bytes for a merged graph. Check the padding."));
+  }
+  return absl::OkStatus();
 }
 
 // Number of values in a feature. `feature` is null if the feature is missing.
@@ -227,7 +254,13 @@ absl::StatusOr<int64_t> GetNumItems(std::string_view key,
         absl::StrCat("The feature \"", key,
                      "\" is missing (or empty) in the graph sample."));
   }
-  return feature->int64_list().value(0);
+  const int64_t num_items = feature->int64_list().value(0);
+  if (num_items < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The feature \"", key, "\" contains a negative size (",
+                     num_items, ")."));
+  }
+  return num_items;
 }
 
 absl::Status ParseExample(std::string_view serialized, Example* example) {
@@ -256,7 +289,19 @@ GraphSampleDecoder::GraphSampleDecoder(
       keys_(std::move(keys)),
       key_to_idx_(std::move(key_to_idx)),
       node_sets_(std::move(node_sets)),
-      edge_sets_(std::move(edge_sets)) {}
+      edge_sets_(std::move(edge_sets)) {
+  for (const auto* sets : {&node_sets_, &edge_sets_}) {
+    for (const CompiledSet& set : *sets) {
+      for (const CompiledFeature& feature : set.features) {
+        if (feature.raw || !feature.ragged_key_idxs.empty()) {
+          mergeable_ = absl::InvalidArgumentError(absl::StrCat(
+              "Graph samples with a variable-length or imported id feature (\"",
+              keys_[feature.key_idx], "\") cannot be merged."));
+        }
+      }
+    }
+  }
+}
 
 absl::StatusOr<std::unique_ptr<GraphSampleDecoder>> GraphSampleDecoder::Create(
     data::GraphSchema schema, std::string_view import_node_ids,
@@ -493,6 +538,153 @@ absl::Status GraphSampleDecoder::DecodeBatch(
     DGF_RETURN_IF_ERROR(status);
   }
   return absl::OkStatus();
+}
+
+absl::Status GraphSampleDecoder::MergeFeatures(
+    const std::vector<CompiledFeature>& compiled,
+    absl::Span<const DecodedGraph> graphs,
+    absl::FunctionRef<const std::vector<DecodedFeature>&(const DecodedGraph&)>
+        get_features,
+    const std::vector<size_t>& offsets, const size_t num_items,
+    std::vector<DecodedFeature>* output) const {
+  output->resize(compiled.size());
+  for (int feature_idx = 0; feature_idx < compiled.size(); feature_idx++) {
+    const auto& feature = compiled[feature_idx];
+    Array& merged = (*output)[feature_idx].values;
+    merged.format = feature.format;
+    merged.shape.push_back(num_items);
+    merged.shape.insert(merged.shape.end(), feature.shape.begin(),
+                        feature.shape.end());
+    // The bytes values are as long as the longest value of the graphs.
+    merged.itemsize = std::max<size_t>(1, ItemSize(feature.format));
+    for (const auto& graph : graphs) {
+      merged.itemsize = std::max(
+          merged.itemsize, get_features(graph)[feature_idx].values.itemsize);
+    }
+    DGF_RETURN_IF_ERROR(AllocateMergedArray(&merged));
+    char* data = merged.data.get();
+    const size_t row_bytes = merged.itemsize * feature.static_size;
+    for (size_t graph_idx = 0; graph_idx < graphs.size(); graph_idx++) {
+      const Array& values = get_features(graphs[graph_idx])[feature_idx].values;
+      char* dst = data + offsets[graph_idx] * row_bytes;
+      if (values.itemsize == merged.itemsize) {
+        std::memcpy(dst, values.data.get(), values.num_bytes());
+        continue;
+      }
+      // Bytes values shorter than the longest value of the merged graphs.
+      const char* src = values.data.get();
+      const size_t num_values = values.num_items();
+      for (size_t i = 0; i < num_values; i++) {
+        std::memcpy(dst, src, values.itemsize);
+        std::memset(dst + values.itemsize, 0,
+                    merged.itemsize - values.itemsize);
+        src += values.itemsize;
+        dst += merged.itemsize;
+      }
+    }
+    // The padding is 0 or b"".
+    std::memset(data + offsets.back() * row_bytes, 0,
+                (num_items - offsets.back()) * row_bytes);
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<MergedGraph> GraphSampleDecoder::Merge(
+    absl::Span<const DecodedGraph> graphs, const MergePadding& padding) const {
+  DGF_RETURN_IF_ERROR(mergeable_);
+  DGF_RETURN_IF_ERROR(transform::merge::CheckMergePadding(padding, schema_));
+
+  std::vector<std::vector<size_t>> num_nodes(node_sets_.size());
+  std::vector<std::vector<size_t>> num_edges(edge_sets_.size());
+  for (const auto& graph : graphs) {
+    for (int set_idx = 0; set_idx < node_sets_.size(); set_idx++) {
+      num_nodes[set_idx].push_back(graph.node_sets[set_idx].num_nodes);
+    }
+    for (int set_idx = 0; set_idx < edge_sets_.size(); set_idx++) {
+      const auto& edge_set = graph.edge_sets[set_idx];
+      if (edge_set.num_edges != edge_set.adjacency.shape[1]) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("The edge set \"", schema_.edgesets[set_idx].name,
+                         "\" has ", edge_set.adjacency.shape[1],
+                         " edges but a size of ", edge_set.num_edges, "."));
+      }
+      num_edges[set_idx].push_back(edge_set.num_edges);
+    }
+  }
+
+  MergedGraph merged;
+  merged.layout =
+      transform::merge::ComputeMergeLayout(num_nodes, num_edges, padding);
+  merged.overflow =
+      transform::merge::FindPaddingOverflow(merged.layout, padding);
+  if (merged.overflow.has_value()) {
+    return merged;
+  }
+  const MergeLayout& layout = merged.layout;
+
+  merged.graph.node_sets.resize(node_sets_.size());
+  for (int set_idx = 0; set_idx < node_sets_.size(); set_idx++) {
+    auto& output = merged.graph.node_sets[set_idx];
+    output.num_nodes = layout.num_nodes[set_idx];
+    DGF_RETURN_IF_ERROR(MergeFeatures(
+        node_sets_[set_idx].features, graphs,
+        [set_idx](const DecodedGraph& graph) -> const auto& {
+          return graph.node_sets[set_idx].features;
+        },
+        layout.node_offsets[set_idx], layout.num_nodes[set_idx],
+        &output.features));
+  }
+
+  merged.graph.edge_sets.resize(edge_sets_.size());
+  for (int set_idx = 0; set_idx < edge_sets_.size(); set_idx++) {
+    const auto& edge_set_schema = schema_.edgesets[set_idx];
+    const auto& source_offsets =
+        layout.node_offsets[edge_set_schema.source_nodeset];
+    const auto& target_offsets =
+        layout.node_offsets[edge_set_schema.target_nodeset];
+    const size_t total_num_edges = layout.num_edges[set_idx];
+    auto& output = merged.graph.edge_sets[set_idx];
+    output.num_edges = total_num_edges;
+
+    Array& adjacency = output.adjacency;
+    adjacency.format = Format::INTEGER_64;
+    adjacency.shape = {2, static_cast<int64_t>(total_num_edges)};
+    adjacency.itemsize = ItemSize(Format::INTEGER_64);
+    DGF_RETURN_IF_ERROR(AllocateMergedArray(&adjacency));
+    int64_t* sources = reinterpret_cast<int64_t*>(adjacency.data.get());
+    int64_t* targets = sources + total_num_edges;
+    for (size_t graph_idx = 0; graph_idx < graphs.size(); graph_idx++) {
+      const auto& edge_set = graphs[graph_idx].edge_sets[set_idx];
+      const int64_t* graph_adjacency =
+          reinterpret_cast<const int64_t*>(edge_set.adjacency.data.get());
+      const size_t n = edge_set.num_edges;
+      const size_t edge_offset = layout.edge_offsets[set_idx][graph_idx];
+      const int64_t source_offset = source_offsets[graph_idx];
+      const int64_t target_offset = target_offsets[graph_idx];
+      for (size_t i = 0; i < n; i++) {
+        sources[edge_offset + i] = graph_adjacency[i] + source_offset;
+        targets[edge_offset + i] = graph_adjacency[n + i] + target_offset;
+      }
+    }
+    if (padding.num_edges[set_idx].has_value()) {
+      // The padding edges connect the padding nodes.
+      const size_t num_real_edges = layout.edge_offsets[set_idx].back();
+      transform::merge::FillPaddingEdgeEndpoints(
+          layout, edge_set_schema.source_nodeset, sources + num_real_edges,
+          sources + total_num_edges);
+      transform::merge::FillPaddingEdgeEndpoints(
+          layout, edge_set_schema.target_nodeset, targets + num_real_edges,
+          targets + total_num_edges);
+    }
+
+    DGF_RETURN_IF_ERROR(MergeFeatures(
+        edge_sets_[set_idx].features, graphs,
+        [set_idx](const DecodedGraph& graph) -> const auto& {
+          return graph.edge_sets[set_idx].features;
+        },
+        layout.edge_offsets[set_idx], total_num_edges, &output.features));
+  }
+  return merged;
 }
 
 }  // namespace dgf::tf_graph_sample

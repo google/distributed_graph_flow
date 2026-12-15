@@ -21,6 +21,9 @@ sudo cpupower frequency-set --governor performance
 blaze run -c opt //third_party/py/dgf/benchmark:in_process_io_main -- \
     --work_dir=/usr/local/google/home/gbm/project/graphflow_2/runs/io_benchmark
 
+Add --filter="Graph sample batches" to only run the benchmarks with this text in
+their name.
+
 Last run:
 
 =================================================================================================================================
@@ -52,6 +55,11 @@ _WORK_DIR = flags.DEFINE_string(
     "Working directory with read and write access. Should be local since the"
     " benchmark tests both local and cns reading.",
     required=True,
+)
+_FILTER = flags.DEFINE_string(
+    "filter",
+    None,
+    "If set, only runs the benchmarks whose name contains this text.",
 )
 
 
@@ -110,6 +118,12 @@ def main(argv):
           tf_graph_samples_path=local_tfgnn_graph_samples,
           implementation="python",
       ).set_extra_name("from local (python implementation)"),
+      lib.ReadTFGraphSampleBatchesInMemory(
+          tf_graph_samples_path=local_tfgnn_graph_samples, merge_in_cpp=False
+      ).set_extra_name("from local (merged in python)"),
+      lib.ReadTFGraphSampleBatchesInMemory(
+          tf_graph_samples_path=local_tfgnn_graph_samples, merge_in_cpp=True
+      ).set_extra_name("from local (merged in c++)"),
       lib.WriteTFGraphSamplesInMemory(
           work_dir=work_dir,
           tf_graph_samples_path=local_tfgnn_graph_samples,
@@ -126,6 +140,13 @@ def main(argv):
           work_dir=work_dir, hgraph_path=graphai_graph_path
       ),
   ]
+
+  if _FILTER.value is not None:
+    benchmarks = [
+        benchmark
+        for benchmark in benchmarks
+        if _FILTER.value in benchmark.name()
+    ]
 
   common_kwargs = {
       "repetitions": 1,

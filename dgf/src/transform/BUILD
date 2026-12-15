@@ -1,3 +1,5 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 
@@ -220,8 +222,44 @@ py_library(
     ],
 )
 
+cc_library(
+    name = "merge_cc",
+    srcs = ["merge.cc"],
+    hdrs = ["merge.h"],
+    deps = [
+        "//dgf/src/data:schema_cc",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+nanobind_library(
+    name = "merge_nb",
+    srcs = ["merge_nb.cc"],
+    hdrs = ["merge_nb.h"],
+    linkstatic = True,
+    deps = [
+        ":merge_cc",
+        "//dgf/src/data:schema_cc",
+        "//dgf/src/util",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
 # Tests
 # =====
+
+cc_test(
+    name = "merge_cc_test",
+    srcs = ["merge_test.cc"],
+    deps = [
+        ":merge_cc",
+        "//dgf/src/data:schema_cc",
+        "//dgf/src/util:test_util_cc",
+        "@googletest//:gtest_main",
+    ],
+)
 
 py_test(
     name = "table_2_graph_test",
