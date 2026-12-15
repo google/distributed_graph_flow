@@ -188,6 +188,14 @@ py_library(
     ],
 )
 
+py_library(
+    name = "schema_util",
+    srcs = ["schema_util.py"],
+    deps = [
+        "//dgf/src/data:schema",
+    ],
+)
+
 cc_library(
     name = "test_util_cc",
     testonly = True,
@@ -400,11 +408,23 @@ py_test(
     name = "temporal_test",
     srcs = ["temporal_test.py"],
     deps = [
+        ":schema_util",
         ":temporal",
         # absl/testing:absltest dep,
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
         # numpy dep,
+    ],
+)
+
+py_test(
+    name = "schema_util_test",
+    srcs = ["schema_util_test.py"],
+    deps = [
+        ":schema_util",
+        # absl/testing:absltest dep,
+        # absl/testing:parameterized dep,
+        "//dgf/src/data:schema",
     ],
 )
 

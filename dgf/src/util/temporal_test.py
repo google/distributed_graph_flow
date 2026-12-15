@@ -17,6 +17,7 @@
 from absl.testing import absltest
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
+from dgf.src.util import schema_util
 from dgf.src.util import temporal
 import numpy as np
 
@@ -37,26 +38,14 @@ class TemporalTest(absltest.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "nodes": schema_lib.NodeSchema(
-                features={
-                    "feat1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=False,
-                    )
-                }
+                features={"feat1": schema_util.float32_numerical()}
             )
         },
         edge_sets={
             "edges": schema_lib.EdgeSchema(
                 source="nodes",
                 target="nodes",
-                features={
-                    "feat2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=False,
-                    )
-                },
+                features={"feat2": schema_util.float32_numerical()},
             )
         },
     )
@@ -69,24 +58,13 @@ class TemporalTest(absltest.TestCase):
         node_sets={
             "hardware": schema_lib.NodeSchema(
                 features={
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        group="g1",
+                    "time": schema_util.creation_time(
+                        is_timeseries=True, group="g1"
                     ),
-                    "signal": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        group="g1",
+                    "signal": schema_util.float32_numerical(
+                        is_timeseries=True, group="g1"
                     ),
-                    "non_ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=False,
-                    ),
+                    "non_ts": schema_util.float32_numerical(),
                 }
             )
         },
@@ -95,18 +73,11 @@ class TemporalTest(absltest.TestCase):
                 source="hardware",
                 target="hardware",
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        group="e1_g",
+                    "ts": schema_util.creation_time(
+                        is_timeseries=True, group="e1_g"
                     ),
-                    "weight_series": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        group="e1_g",
+                    "weight_series": schema_util.float32_numerical(
+                        is_timeseries=True, group="e1_g"
                     ),
                 },
             )
@@ -133,16 +104,9 @@ class TemporalTest(absltest.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                    ),
-                    "other_ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
+                    "time": schema_util.creation_time(is_timeseries=True),
+                    "other_ts": schema_util.float32_numerical(
+                        is_timeseries=True
                     ),
                 }
             )
@@ -238,13 +202,7 @@ class TemporalTest(absltest.TestCase):
 
   def test_timeseries_group(self):
     schemas = {
-        "time": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-            is_timeseries=True,
-            is_creation_time=True,
-            group="group",
-        ),
+        "time": schema_util.creation_time(is_timeseries=True, group="group"),
         "feature": schema_lib.FeatureSchema(
             format=schema_lib.FeatureFormat.FLOAT_32,
             is_timeseries=True,
@@ -256,12 +214,8 @@ class TemporalTest(absltest.TestCase):
 
   def test_group_creation_time_feature_name(self):
     schemas = {
-        "explicit_time": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-            is_timeseries=True,
-            is_creation_time=True,
-            group="explicit_group",
+        "explicit_time": schema_util.creation_time(
+            is_timeseries=True, group="explicit_group"
         ),
     }
 
@@ -273,25 +227,19 @@ class TemporalTest(absltest.TestCase):
     )
 
   def test_edgeset_creation_time_feature_name_heterogeneous(self):
-    node_ts = lambda: schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
-    edge_ts = lambda: schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=False,
-    )
     schema = schema_lib.GraphSchema(
         node_sets={
-            "n1": schema_lib.NodeSchema(features={"t1": node_ts()}),
-            "n2": schema_lib.NodeSchema(features={"t2": node_ts()}),
+            "n1": schema_lib.NodeSchema(
+                features={"t1": schema_util.creation_time()}
+            ),
+            "n2": schema_lib.NodeSchema(
+                features={"t2": schema_util.creation_time()}
+            ),
         },
         edge_sets={},
     )
     es = lambda f: schema_lib.EdgeSchema(
-        source="n1", target="n2", features={f: edge_ts()}
+        source="n1", target="n2", features={f: schema_util.int64_timestamp()}
     )
     self.assertEqual(
         temporal.edgeset_creation_time_feature_name(es("t1"), schema),
@@ -303,18 +251,17 @@ class TemporalTest(absltest.TestCase):
     )
 
   def test_entity_set_timestamp_features(self):
-    node_ts = lambda: schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
     schema = schema_lib.GraphSchema(
         node_sets={
-            "n1": schema_lib.NodeSchema(features={"ts_n": node_ts()}),
+            "n1": schema_lib.NodeSchema(
+                features={"ts_n": schema_util.creation_time()}
+            ),
         },
         edge_sets={
             "e1": schema_lib.EdgeSchema(
-                source="n1", target="n1", features={"ts_e": node_ts()}
+                source="n1",
+                target="n1",
+                features={"ts_e": schema_util.creation_time()},
             ),
         },
     )
@@ -591,15 +538,10 @@ class TemporalTest(absltest.TestCase):
       )
 
   def test_edgeset_has_node_creation_time(self):
-    creation_time_feature = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
     schema = schema_lib.GraphSchema(
         node_sets={
             "n_ts": schema_lib.NodeSchema(
-                features={"created_at": creation_time_feature}
+                features={"created_at": schema_util.creation_time()}
             ),
             "n_static": schema_lib.NodeSchema(features={}),
         },

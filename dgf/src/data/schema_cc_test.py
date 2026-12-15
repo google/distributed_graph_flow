@@ -16,6 +16,7 @@ from absl.testing import absltest
 from dgf.src.data import schema as schema_lib
 from dgf.src.data import schema_ext as lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 
 
 class SchemaCC(absltest.TestCase):
@@ -49,33 +50,19 @@ GraphSchema(nodesets=[
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "#creation_time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        shape=(None,),
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        group="g1",
-                    ),
-                    "f1_seq": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    "#id": schema_util.bytes_primary_id(),
+                    "#creation_time": schema_util.creation_time(),
+                    "time": schema_util.creation_time(
                         shape=(None,),
                         is_timeseries=True,
                         group="g1",
                     ),
-                    "f2_seq": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                    "f1_seq": schema_util.float32_numerical(
+                        shape=(None,),
+                        is_timeseries=True,
+                        group="g1",
+                    ),
+                    "f2_seq": schema_util.float32_embedding(
                         shape=(None, 4),
                         is_timeseries=True,
                         group="g1",
@@ -84,10 +71,7 @@ GraphSchema(nodesets=[
             ),
             "n2": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.int64_primary_id(),
                     "sensor_ts": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.FLOAT_32,
                         semantic=schema_lib.FeatureSemantic.TIMESERIES,
@@ -102,12 +86,9 @@ GraphSchema(nodesets=[
                 source="n1",
                 target="n2",
                 features={
-                    "edge_time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                    "edge_time": schema_util.creation_time(
                         shape=(None,),
                         is_timeseries=True,
-                        is_creation_time=True,
                         group="edge_g",
                     ),
                     "edge_val": schema_lib.FeatureSchema(

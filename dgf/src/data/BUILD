@@ -310,6 +310,7 @@ py_test(
         ":schema_ext",
         # absl/testing:absltest dep,
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:schema_util",
     ],
 )
 

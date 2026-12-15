@@ -22,17 +22,11 @@ from absl.testing import absltest
 from dgf.src.data import in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.ten_lines import embedding_analysis
+from dgf.src.util import schema_util
 import numpy as np
 import pandas as pd
 
 _GROUPS = np.repeat([0, 1, 2], [50, 30, 20])
-
-
-def _feature_schema(
-    feature_format: schema_lib.FeatureFormat,
-    semantic: schema_lib.FeatureSemantic,
-) -> schema_lib.FeatureSchema:
-  return schema_lib.FeatureSchema(format=feature_format, semantic=semantic)
 
 
 @dataclasses.dataclass
@@ -73,27 +67,11 @@ def _make_nodes() -> _Nodes:
   )
   schema = schema_lib.NodeSchema(
       features={
-          "#id": _feature_schema(
-              schema_lib.FeatureFormat.BYTES,
-              schema_lib.FeatureSemantic.PRIMARY_ID,
-          ),
-          "num": _feature_schema(
-              schema_lib.FeatureFormat.FLOAT_32,
-              schema_lib.FeatureSemantic.NUMERICAL,
-          ),
-          "binary": _feature_schema(
-              schema_lib.FeatureFormat.INTEGER_64,
-              schema_lib.FeatureSemantic.CATEGORICAL,
-          ),
-          "cat": _feature_schema(
-              schema_lib.FeatureFormat.BYTES,
-              schema_lib.FeatureSemantic.CATEGORICAL,
-          ),
-          "vector": schema_lib.FeatureSchema(
-              format=schema_lib.FeatureFormat.FLOAT_32,
-              semantic=schema_lib.FeatureSemantic.EMBEDDING,
-              shape=(3,),
-          ),
+          "#id": schema_util.bytes_primary_id(),
+          "num": schema_util.float32_numerical(),
+          "binary": schema_util.int64_categorical(),
+          "cat": schema_util.bytes_categorical(),
+          "vector": schema_util.float32_embedding(shape=(3,)),
       }
   )
   return _Nodes(
@@ -264,9 +242,7 @@ class EmbeddingAnalysisTest(absltest.TestCase):
   def test_unknown_semantic_in_graph_schema_is_inferred(self):
     analysis = _analyze_extra_feature(
         _GROUPS == 2,
-        _feature_schema(
-            schema_lib.FeatureFormat.BOOL, schema_lib.FeatureSemantic.UNKNOWN
-        ),
+        schema_lib.FeatureSchema(format=schema_lib.FeatureFormat.BOOL),
     )
     extra = analysis.features["extra"]
     self.assertEqual(extra.semantic, schema_lib.FeatureSemantic.CATEGORICAL)
@@ -275,10 +251,7 @@ class EmbeddingAnalysisTest(absltest.TestCase):
   def test_timestamp_is_analyzed_as_numerical(self):
     analysis = _analyze_extra_feature(
         1_600_000_000 + _GROUPS.astype(np.int64),
-        _feature_schema(
-            schema_lib.FeatureFormat.INTEGER_64,
-            schema_lib.FeatureSemantic.TIMESTAMP,
-        ),
+        schema_util.int64_timestamp(),
     )
     extra = analysis.features["extra"]
     self.assertEqual(extra.semantic, schema_lib.FeatureSemantic.NUMERICAL)
@@ -425,23 +398,15 @@ class EmbeddingAnalysisTest(absltest.TestCase):
             },
         ),
         model_nodeset_schema=schema_lib.NodeSchema(
-            features={
-                "model": _feature_schema(
-                    schema_lib.FeatureFormat.INTEGER_64,
-                    schema_lib.FeatureSemantic.CATEGORICAL,
-                )
-            }
+            features={"model": schema_util.int64_categorical()}
         ),
         graph_nodeset_schema=schema_lib.NodeSchema(
             features={
                 # The schema of the model has the priority.
-                "model": _feature_schema(
-                    schema_lib.FeatureFormat.INTEGER_64,
-                    schema_lib.FeatureSemantic.NUMERICAL,
-                ),
-                "graph": _feature_schema(
-                    schema_lib.FeatureFormat.FLOAT_32,
-                    schema_lib.FeatureSemantic.TIMESTAMP,
+                "model": schema_util.int64_numerical(),
+                "graph": schema_lib.FeatureSchema(
+                    format=schema_lib.FeatureFormat.FLOAT_32,
+                    semantic=schema_lib.FeatureSemantic.TIMESTAMP,
                 ),
             }
         ),

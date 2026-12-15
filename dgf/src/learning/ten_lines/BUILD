@@ -737,6 +737,7 @@ py_test(
         # absl/testing:absltest dep,
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
+        "//dgf/src/util:schema_util",
         # numpy dep,
         # pandas dep,
     ],
