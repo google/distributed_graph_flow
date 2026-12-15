@@ -1089,6 +1089,42 @@ class ReadMergedTfgnnGraphsTest(parameterized.TestCase):
     ]
     test_util.assert_are_equal(self, merged, expected)
 
+  def test_preprocess_serialized_examples(self):
+    seen_counts = []
+
+    def hook(batch):
+      seen_counts.append(len(batch))
+      return list(batch)
+
+    merged = list(
+        tf_graph_sample.read_merged_tfgnn_graphs(
+            self.path,
+            self.schema,
+            batch_size=16,
+            deterministic=True,
+            preprocess_serialized_examples=hook,
+        )
+    )
+    self.assertEqual(sum(seen_counts), 100)
+    merger = merge_lib.GraphMerger(self.schema)
+    expected = [
+        merger(self.read_graphs[begin : begin + 16])
+        for begin in range(0, 100, 16)
+    ]
+    test_util.assert_are_equal(self, merged, expected)
+
+  def test_preprocess_serialized_examples_removing_all_samples(self):
+    merged = list(
+        tf_graph_sample.read_merged_tfgnn_graphs(
+            self.path,
+            self.schema,
+            batch_size=16,
+            preprocess_serialized_examples=lambda batch: [],
+        )
+    )
+    # The empty batches are skipped.
+    self.assertEmpty(merged)
+
   @parameterized.parameters(1, 100, 5000)
   def test_batch_size(self, batch_size):
     merged = self._read_merged(batch_size, None)

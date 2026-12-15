@@ -472,7 +472,10 @@ class SampleGeneratorFromAnything:
           preprocess_serialized_examples=self.preprocess_serialized_examples,
       )
 
-    if not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema):
+    if (
+        self.preprocess_graph is not None
+        or not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema)
+    ):
       return self._generator_from_single_sample_iterator_fn(single_generator)
 
     def batch_generator():
@@ -486,6 +489,7 @@ class SampleGeneratorFromAnything:
           skip_overflow_padding_error=self.skip_overflow_padding_error,
           split_overflow_padding_error=self.split_overflow_padding_error,
           on_skip_samples=self._record_skipped_samples,
+          preprocess_serialized_examples=self.preprocess_serialized_examples,
       )
 
     return batch_generator, single_generator

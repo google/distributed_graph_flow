@@ -220,6 +220,71 @@ class EvaluationTest(parameterized.TestCase):
     self.assertEqual(num_batches, 11)
     self.assertEqual(num_graphs, 21)
 
+  def test_path_tf_sample_with_preprocess_hooks(self):
+    tmpdir = self.create_tempdir().full_path
+    path = os.path.join(tmpdir, "samples@1.tfrecord")
+    graph = gen_test_graph.generate_in_memory_graph()
+    schema = gen_test_graph.generate_schema()
+    tf_graph_sample.write_tfgnn_graphs(
+        (graph for _ in range(5)),
+        path,
+        schema=schema,
+        container_type="TF_RECORD",
+    )
+
+    serialized_count = 0
+
+    def preprocess_serialized(batch):
+      nonlocal serialized_count
+      serialized_count += len(batch)
+      return list(batch)
+
+    # Fused read_merged_tfgnn_graphs path (preprocess_graph is None).
+    gen_merged = dataset.SampleGeneratorFromAnything(
+        graph=path,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=None,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1"
+        ),
+        format=dataset.GraphFormat.PATH_TF_SAMPLE_TF_RECORD,
+        drop_remainder=False,
+        shuffle=False,
+        preprocess_serialized_examples=preprocess_serialized,
+    )
+    batches = list(gen_merged.batch_iterator())
+    self.assertLen(batches, 3)
+    self.assertEqual(serialized_count, 5)
+
+    # Fallback single-sample path when preprocess_graph is also set.
+    serialized_count = 0
+    graph_count = 0
+
+    def preprocess_graph(sample):
+      nonlocal graph_count
+      graph_count += 1
+      return sample
+
+    gen_fallback = dataset.SampleGeneratorFromAnything(
+        graph=path,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=None,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1"
+        ),
+        format=dataset.GraphFormat.PATH_TF_SAMPLE_TF_RECORD,
+        drop_remainder=False,
+        shuffle=False,
+        preprocess_graph=preprocess_graph,
+        preprocess_serialized_examples=preprocess_serialized,
+    )
+    batches = list(gen_fallback.batch_iterator())
+    self.assertLen(batches, 3)
+    self.assertEqual(serialized_count, 5)
+    self.assertEqual(graph_count, 5)
+
   def _static_shape_samples_generator(
       self,
       padded_num_samples: int,

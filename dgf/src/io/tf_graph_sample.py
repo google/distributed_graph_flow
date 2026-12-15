@@ -1152,6 +1152,9 @@ def read_merged_tfgnn_graphs(
     on_skip_samples: Callable[[int], None] | None = None,
     deterministic: bool = False,
     num_threads: int | None = None,
+    preprocess_serialized_examples: (
+        Callable[[Sequence[bytes]], Sequence[bytes]] | None
+    ) = None,
 ) -> Iterator[tuple[in_memory_graph.InMemoryGraph, dict[str, np.ndarray]]]:
   """Reads TF Graph Samples from disk and merges them into batches.
 
@@ -1185,6 +1188,10 @@ def read_merged_tfgnn_graphs(
     deterministic: See read_tfgnn_graphs.
     num_threads: Number of parsing and merging threads. If None, uses min(8,
       number of CPUs).
+    preprocess_serialized_examples: Optional callable applied to each batch of
+      serialized tf.train.Example bytes before C++ parsing and merging. If it
+      removes graph samples, the batch is smaller than batch_size (the batches
+      are not refilled), and it is skipped if it is empty.
 
   Yields:
     The merged graph and the node offsets of each batch, as returned by
@@ -1236,8 +1243,18 @@ def read_merged_tfgnn_graphs(
       .batch(batch_size, drop_remainder=drop_remainder)
       .prefetch(num_batches_in_flight)
   )
-  futures = (merger.submit(batch.numpy().tolist()) for batch in dataset)
+  def submit_batch(raw_batch):
+    """Starts parsing and merging a batch. Returns None if it is empty."""
+    examples = raw_batch.numpy().tolist()
+    if preprocess_serialized_examples is not None:
+      examples = preprocess_serialized_examples(examples)
+    return merger.submit(examples) if examples else None
+
+  futures = (submit_batch(batch) for batch in dataset)
   for future in util.lookahead_iterator(futures, num_batches_in_flight):
+    if future is None:
+      # preprocess_serialized_examples removed all the graph samples.
+      continue
     merged, decoded_batch = future.result()
     if decoded_batch is None:
       yield merged
