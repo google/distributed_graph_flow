@@ -222,6 +222,13 @@ class SampleGeneratorFromAnything:
       default_factory=dict
   )
   sampler_returns_node_idxs_only: bool = False
+  preprocess_graph: (
+      Callable[[in_memory_graph.InMemoryGraph], in_memory_graph.InMemoryGraph]
+      | None
+  ) = None
+  preprocess_serialized_examples: (
+      Callable[[Sequence[bytes]], Sequence[bytes]] | None
+  ) = None
 
   num_seed_nodes: int | None = dataclasses.field(init=False)
   num_skipped_samples: int = dataclasses.field(init=False, default=0)
@@ -394,12 +401,16 @@ class SampleGeneratorFromAnything:
           if self._seed_timestamps_all is not None:
             seed_timestamp = int(self._seed_timestamps_all[node_idx])
 
-          yield self.in_memory_sampler.sample(
+          sample = self.in_memory_sampler.sample(
               node_idx, seed_timestamps=seed_timestamp
           )
         else:
-          yield self.in_memory_sampler.sample(node_idx)
+          sample = self.in_memory_sampler.sample(node_idx)
+        yield sample
 
+    if self.preprocess_graph is not None:
+      # Preprocess individual samples before merging and padding.
+      return self._generator_from_single_sample_iterator_fn(single_generator)
     return batch_generator, single_generator
 
   def _merge_batch(
@@ -420,6 +431,14 @@ class SampleGeneratorFromAnything:
       self, single_generator: SingleSampleGeneratorIteratorFn
   ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
     """Wraps a single-sample iterator factory with batch merging and padding."""
+    if self.preprocess_graph is not None:
+      base_generator = single_generator
+      preprocess_fn = self.preprocess_graph
+
+      def wrapped_single_generator():
+        return (preprocess_fn(sample) for sample in base_generator())
+
+      single_generator = wrapped_single_generator
 
     def batch_generator():
       it = single_generator()
@@ -447,7 +466,10 @@ class SampleGeneratorFromAnything:
     def single_generator():
       # TODO(gbm): Use pygrain and add shuffling?
       return tf_graph_sample.read_tfgnn_graphs(
-          self.graph, self.schema, container_type=container_type
+          self.graph,
+          self.schema,
+          container_type=container_type,
+          preprocess_serialized_examples=self.preprocess_serialized_examples,
       )
 
     if not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema):

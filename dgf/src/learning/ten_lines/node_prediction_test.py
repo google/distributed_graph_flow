@@ -1522,7 +1522,9 @@ class NodePredictionBatchNormTest(absltest.TestCase):
         schema=schema,
         target_nodeset="N1",
         target_column="label",
-        experimental_preprocess_core_model_config=preprocess_core_model_config,
+        experimental=node_prediction_lib.ExperimentalTrainNodeModel(
+            preprocess_core_model_config=preprocess_core_model_config
+        ),
         verbose=0,
         **RAPID_TRAINING_KWARGS,
     )
@@ -1890,7 +1892,9 @@ class NodePredictionPredictibleModelTest(absltest.TestCase):
         verbose=3,
         num_layers=0,
         pbld=False,
-        experimental_preprocess_core_model_config=preprocess_core_model_config,
+        experimental=node_prediction_lib.ExperimentalTrainNodeModel(
+            preprocess_core_model_config=preprocess_core_model_config
+        ),
     )
 
     # Set parameter names "biases" to zero and parameters named "kernel" to 1.
@@ -2943,6 +2947,101 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
     self.assertIsNone(
         restored.core_model_config.embbed_graph.feature_embedder.pbld
     )
+
+  def test_experimental_preprocess_train_graph(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+    called_count = 0
+
+    def preprocess_train_graph(sample):
+      nonlocal called_count
+      called_count += 1
+      # Mutate graph structure (drop all edges) on individual samples before
+      # merging and padding.
+      empty_edges = {
+          name: in_memory_graph_lib.InMemoryEdgeSet(
+              adjacency=es.adjacency[:, :0],
+              features={k: v[:0] for k, v in es.features.items()},
+          )
+          for name, es in sample.edge_sets.items()
+      }
+      return in_memory_graph_lib.InMemoryGraph(
+          node_sets=sample.node_sets,
+          edge_sets=empty_edges,
+          timestamp=sample.timestamp,
+      )
+
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=2,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=1,
+        node_embedding_dim=8,
+        cache_normalized_features=True,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+        experimental=node_prediction_lib.ExperimentalTrainNodeModel(
+            preprocess_train_graph=preprocess_train_graph,
+        ),
+    )
+    self.assertIsNotNone(model)
+    self.assertGreater(called_count, 0)
+
+  def test_deprecated_experimental_preprocess_core_model_config(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=60, num_n2_nodes=20, random_seed=0
+    )
+    called = False
+
+    def hook(config):
+      nonlocal called
+      called = True
+      return config
+
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=1,
+        batch_size=4,
+        num_sampling_hops=1,
+        sampling_width=3,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+        experimental_preprocess_core_model_config=hook,
+    )
+    self.assertIsNotNone(model)
+    self.assertTrue(called)
+
+    with self.assertRaisesRegex(
+        ValueError, "experimental_preprocess_core_model_config"
+    ):
+      node_prediction_lib.train_node_model(
+          graph=graph,
+          schema=schema,
+          target_nodeset="N1",
+          target_column="label",
+          num_train_steps=1,
+          batch_size=4,
+          evaluate_final_model=False,
+          verbose=0,
+          fast_compile=True,
+          experimental_preprocess_core_model_config=hook,
+          experimental=node_prediction_lib.ExperimentalTrainNodeModel(
+              preprocess_core_model_config=hook,
+          ),
+      )
 
 if __name__ == "__main__":
   absltest.main()

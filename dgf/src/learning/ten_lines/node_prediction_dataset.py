@@ -18,7 +18,7 @@ The main utility GNNDatasetPreparator generates normalized, padded and batched
 graph samples for node prediction.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 import dataclasses
 import itertools
 from typing import Literal
@@ -183,6 +183,16 @@ class GNNDatasetPreparator:
   cache_normalized_features_device: Literal["host", "device"] = "device"
   padding_margin: float = 0.1
   target_column: str | None = None
+  preprocess_graph: (
+      Callable[
+          [in_memory_graph_lib.InMemoryGraph],
+          in_memory_graph_lib.InMemoryGraph,
+      ]
+      | None
+  ) = None
+  preprocess_serialized_examples: (
+      Callable[[Sequence[bytes]], Sequence[bytes]] | None
+  ) = None
 
   # The is_prepared data computed by the `prepare()` method.
   live: LiveData | None = dataclasses.field(init=False, default=None)
@@ -244,14 +254,17 @@ class GNNDatasetPreparator:
         temporal=self.temporal_sampling,
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
+        preprocess_graph=self.preprocess_graph,
+        preprocess_serialized_examples=self.preprocess_serialized_examples,
     )
 
-    # If the normalizer requires seed_timestamps or the schema has timeseries
-    # features, we cannot cache the normalized features because the
-    # normalization depends on the seed timestamps.
+    # If the normalizer requires seed_timestamps, the schema has timeseries
+    # features, or samples are preprocessed before normalization, we cannot
+    # cache normalized features on the full graph.
     cannot_cache_normalized_features = (
         "seed_timestamps" in other_live.normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
+        or self.preprocess_graph is not None
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -271,7 +284,7 @@ class GNNDatasetPreparator:
     if self.cache_normalized_features:
       if isinstance(self.graph, in_memory_graph_lib.InMemoryGraph):
         sample_generator.set_sampler_returns_node_idxs_only(True)
-        if self.graph is other.graph:
+        if self.graph is other.graph and other.cache_normalized_features:
           self.live.normalized_graph = other_live.normalized_graph
           self.live.normalized_jax_graph = other_live.normalized_jax_graph
         else:
@@ -320,6 +333,8 @@ class GNNDatasetPreparator:
         temporal=self.temporal_sampling,
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
+        preprocess_graph=self.preprocess_graph,
+        preprocess_serialized_examples=self.preprocess_serialized_examples,
     )
 
     target_nodeset = sample_generator.sampling_config.root.nodeset  # pyrefly: ignore[missing-attribute]
@@ -417,12 +432,13 @@ class GNNDatasetPreparator:
         config=self.auto_normalize_config,
     )
 
-    # If the normalizer requires seed_timestamps or the schema has timeseries
-    # features, we cannot cache the normalized features because the
-    # normalization depends on the seed timestamps.
+    # If the normalizer requires seed_timestamps, the schema has timeseries
+    # features, or samples are preprocessed before normalization, we cannot
+    # cache normalized features on the full graph.
     cannot_cache_normalized_features = (
         "seed_timestamps" in normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
+        or self.preprocess_graph is not None
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -792,6 +808,16 @@ def prepare_datasets(
     auto_normalize_config: normalize_lib.AutoNormalizeConfig | None = None,
     keep_raw_features: set[tuple[str, str]] | None = None,
     target_column: str | None = None,
+    preprocess_train_graph: (
+        Callable[
+            [in_memory_graph_lib.InMemoryGraph],
+            in_memory_graph_lib.InMemoryGraph,
+        ]
+        | None
+    ) = None,
+    preprocess_serialized_examples: (
+        Callable[[Sequence[bytes]], Sequence[bytes]] | None
+    ) = None,
 ) -> tuple[GNNDatasetPreparator, GNNDatasetPreparator | None]:
   """Prepares the training dataset by sampling, normalizing, and padding."""
   if (
@@ -889,12 +915,14 @@ def prepare_datasets(
       "cache_normalized_features_device": cache_normalized_features_device,
       "padding_margin": padding_margin,
       "target_column": target_column,
+      "preprocess_serialized_examples": preprocess_serialized_examples,
   }
 
   train_dataset = GNNDatasetPreparator(
       graph=graph,
       seed_node_idxs=train_seed_node_idxs,
       shuffle=True,
+      preprocess_graph=preprocess_train_graph,
       **common_kwargs,
   )
   train_dataset.prepare()
