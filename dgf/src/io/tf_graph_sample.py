@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 import enum
 import itertools
@@ -1000,17 +999,15 @@ def _parse_tfgnn_graphs_cpp(
       num_threads=num_threads,
   )
   dataset = dataset.batch(_CPP_BATCH_SIZE).prefetch(_CPP_NUM_BATCHES_IN_FLIGHT)
-  # Batches being parsed in the background, in order.
-  futures = collections.deque()
-  for batch in dataset:
-    raw_batch = batch.numpy().tolist()
-    if preprocess_serialized_examples is not None:
-      raw_batch = preprocess_serialized_examples(raw_batch)
-    futures.append(parser.submit(raw_batch))
-    if len(futures) >= _CPP_NUM_BATCHES_IN_FLIGHT:
-      yield from futures.popleft().result()
-  while futures:
-    yield from futures.popleft().result()
+  raw_batches = (batch.numpy().tolist() for batch in dataset)
+  if preprocess_serialized_examples is not None:
+    raw_batches = map(preprocess_serialized_examples, raw_batches)
+  # Batches are parsed in the background, a few batches ahead.
+  futures = map(parser.submit, raw_batches)
+  for future in util.lookahead_iterator(
+      futures, _CPP_NUM_BATCHES_IN_FLIGHT - 1
+  ):
+    yield from future.result()
 
 
 def read_tfgnn_graphs(
