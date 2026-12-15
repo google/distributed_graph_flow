@@ -52,6 +52,23 @@ class BatchTest(absltest.TestCase):
         [9, 9, 9],
     )
 
+  def test_feature_padding(self):
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.ones((5, 2), dtype=np.float32), 3),  # pylint: disable=protected-access
+        np.zeros((3, 2), dtype=np.float32),
+        strict=True,
+    )
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.array([b"blue", b"red"]), 2),  # pylint: disable=protected-access
+        np.array([b"", b""], dtype="S4"),
+        strict=True,
+    )
+    np.testing.assert_array_equal(
+        merge_lib._feature_padding(np.array([[1, 2], [3]], dtype=np.object_), 2),  # pylint: disable=protected-access
+        np.array([None, None], dtype=np.object_),
+        strict=True,
+    )
+
   def test_batch_with_padding(self):
     graphs = [
         gen_test_graph.generate_in_memory_graph(False, False),

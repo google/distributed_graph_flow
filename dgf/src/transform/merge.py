@@ -234,6 +234,14 @@ def padding_edge_endpoints(
   ).astype(dtype)
 
 
+def _feature_padding(value: np.ndarray, num_padding_items: int) -> np.ndarray:
+  """Creates the padding of a feature: None for object arrays, 0 or b"" otherwise."""
+  shape = (num_padding_items,) + value.shape[1:]
+  if value.dtype == np.object_:
+    return np.empty(shape, dtype=np.object_)
+  return np.zeros(shape, dtype=value.dtype)
+
+
 def gather_rows_numpy(src: np.ndarray, idxs: np.ndarray, dst: np.ndarray):
   """Sets dst[:len(idxs)] = src[idxs] and pads the remaining rows of dst.
 
@@ -423,20 +431,9 @@ class GraphMerger:
         ]
 
         if target_num_nodes is not None:
-          # Create a feature padding item
-          first_value = merged_values[0]
-          padding_shape = list(first_value.shape)
-          padding_shape[0] = num_sentinel_nodes
-
-          if first_value.dtype.type is np.bytes_:
-            padding_item = np.full(padding_shape, b"", dtype=first_value.dtype)
-          elif first_value.dtype == np.object_:
-            padding_item = np.empty(padding_shape, dtype=np.object_)
-          else:
-            padding_item = np.zeros(
-                shape=padding_shape, dtype=first_value.dtype
-            )
-          merged_values.append(padding_item)
+          merged_values.append(
+              _feature_padding(merged_values[0], num_sentinel_nodes)
+          )
 
         # Merge together the feature of all the graphs (+ the padding).
         merged_features[feature_name] = np.concatenate(merged_values, axis=0)
@@ -509,20 +506,7 @@ class GraphMerger:
         ]
 
         if target_num_edges is not None:
-          # Create a feature padding item
-          first_value = merged_values[0]
-          padding_shape = list(first_value.shape)
-          padding_shape[0] = num_padding
-
-          if first_value.dtype.type is np.bytes_:
-            padding_item = np.full(padding_shape, b"", dtype=first_value.dtype)
-          elif first_value.dtype == np.object_:
-            padding_item = np.empty(padding_shape, dtype=np.object_)
-          else:
-            padding_item = np.zeros(
-                shape=padding_shape, dtype=first_value.dtype
-            )
-          merged_values.append(padding_item)
+          merged_values.append(_feature_padding(merged_values[0], num_padding))
 
         # Merge together the feature of all the graphs (+ the padding).
         merged_features[feature_name] = np.concatenate(merged_values, axis=0)
