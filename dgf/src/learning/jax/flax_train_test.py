@@ -818,6 +818,39 @@ class FlaxTrainTest(parameterized.TestCase):
     self.assertEqual(result.stop_reason, flax_train.StopReason.EARLY_STOPPING)
     self.assertEqual(result.num_train_step, 3)
 
+  def test_metric_accumulator(self):
+    accumulator = flax_train.MetricAccumulator()
+    self.assertEqual(accumulator.get_and_reset(), {})
+    for value in [1.0, 2.0, 6.0]:
+      accumulator.add({"a": jnp.asarray(value), "b": jnp.asarray(2 * value)})
+    self.assertEqual(accumulator.get_and_reset(), {"a": 3.0, "b": 6.0})
+    self.assertEqual(accumulator.get_and_reset(), {})
+
+    # A single value.
+    accumulator.add({"a": jnp.asarray(5.0)})
+    self.assertEqual(accumulator.get_and_reset(), {"a": 5.0})
+
+  def test_metric_accumulator_does_not_modify_values(self):
+    accumulator = flax_train.MetricAccumulator()
+    first_values = {"a": jnp.asarray(1.0)}
+    accumulator.add(first_values)
+    accumulator.add({"a": jnp.asarray(2.0)})
+    self.assertEqual(first_values["a"], 1.0)
+    self.assertEqual(accumulator.get_and_reset(), {"a": 1.5})
+
+  def test_metric_accumulator_different_metrics(self):
+    accumulator = flax_train.MetricAccumulator()
+    accumulator.add({"a": jnp.asarray(1.0)})
+    with self.assertRaises(ValueError):
+      accumulator.add({"b": jnp.asarray(2.0)})
+
+  def test_split_rng_key(self):
+    rng_key = jax.random.PRNGKey(1)
+    next_rng_key, step_key = flax_train._split_rng_key(rng_key)  # pylint: disable=protected-access
+    expected_next_rng_key, expected_step_key = jax.random.split(rng_key, 2)
+    np.testing.assert_array_equal(next_rng_key, expected_next_rng_key)
+    np.testing.assert_array_equal(step_key, expected_step_key)
+
   def test_build_train_step_and_valid_step_with_batch_norm_and_streams(self):
     class _NormDropoutModel(nn.Module):
       batch_norm: bool = False

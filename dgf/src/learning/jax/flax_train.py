@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import math
+import operator
 import os
 import time
 from typing import Any, Protocol
@@ -251,6 +252,21 @@ def build_valid_step(
   return jax.jit(valid_step)
 
 
+@jax.jit
+def _add_metrics(
+    accumulated: dict[str, jax.Array], values: dict[str, jax.Array]
+) -> dict[str, jax.Array]:
+  """Adds two dictionaries of metrics in a single device computation."""
+  return jax.tree.map(operator.add, accumulated, values)
+
+
+@jax.jit
+def _split_rng_key(rng_key: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Splits a key into the key of the next steps and the key of this step."""
+  next_rng_key, step_key = jax.random.split(rng_key, 2)
+  return next_rng_key, step_key
+
+
 class MetricAccumulator:
   """Basic structure to accumulate jax metric values without host sync."""
 
@@ -266,15 +282,16 @@ class MetricAccumulator:
     if self.count == 0:
       self.acc = values
     else:
-      for k, v in values.items():
-        self.acc[k] = self.acc[k] + v
+      self.acc = _add_metrics(self.acc, values)
     self.count += 1
 
   def get_and_reset(self) -> dict[str, float]:
     """Returns accumulated metrics as Python floats and resets."""
     if self.count == 0:
       return {}
-    ret = {k: v.item() / self.count for k, v in self.acc.items()}
+    # Fetches all the values from the device at once.
+    values = jax.device_get(self.acc)
+    ret = {k: values[k].item() / self.count for k in self.acc}
     self._reset()
     return ret
 
@@ -811,7 +828,7 @@ def _run_training_loop(
       with util.print_timer("Compile train step", True):
         # .lower() only traces shapes/dtypes; keep state.rng_key unchanged so
         # aot_compile=True/False and resumed runs share the same RNG stream.
-        _, aot_step_key = jax.random.split(state.rng_key, 2)
+        _, aot_step_key = _split_rng_key(state.rng_key)
         train_step = train_step.lower(
             state.model_params,
             state.opt_state,
@@ -843,7 +860,7 @@ def _run_training_loop(
           stop_reason = StopReason.MAX_TRAINING_TIME
           break
 
-      rng_key, step_key = jax.random.split(state.rng_key, 2)
+      rng_key, step_key = _split_rng_key(state.rng_key)
       with jax.profiler.TraceAnnotation("gen batch"):
         if pending_first_batch is not None:
           # Reuse the batch pulled for model.init instead of dropping it.
