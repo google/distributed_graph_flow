@@ -84,6 +84,19 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
     expected_output_features = {"test_feature_INDEX": np.array([0, 2, 1, 0])}
     test_util.assert_are_equal(self, output_features, expected_output_features)
 
+    test_util.assert_are_equal(
+        self,
+        normalizer.normalize_numpy(
+            np.array([[b"green", b"red"], [b"", b"green"]])
+        ),
+        {"test_feature_INDEX": np.array([[1, 0], [2, 1]])},
+    )
+    test_util.assert_are_equal(
+        self,
+        normalizer.normalize_numpy(np.zeros((0, 2), dtype="S5")),
+        {"test_feature_INDEX": np.zeros((0, 2), dtype=np.int64)},
+    )
+
     tf_output_features = normalizer.normalize_tensorflow(
         tf.constant(input_values)
     )

@@ -582,6 +582,7 @@ py_test(
         "//dgf/src/io:tf_graph_sample",
         "//dgf/src/sampling:config",
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:test_util",
         "//dgf/src/validate:in_memory_graph",
         # numpy dep,
     ],

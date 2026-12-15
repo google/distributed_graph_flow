@@ -44,12 +44,21 @@
 #include "dgf/src/data/schema_nb.h"
 #include "dgf/src/sampling/in_memory_sampler.h"
 #include "dgf/src/sampling/in_memory_sampler_nb.h"
+#include "dgf/src/transform/merge.h"
+#include "dgf/src/transform/merge_nb.h"
 #include "dgf/src/util/concurrency.h"
 #include "dgf/src/util/nanobind_util.h"
 #include "dgf/src/util/status_caster.h"
 #include "dgf/src/util/util.h"
 
 namespace dgf::sampling::in_memory_sampler {
+
+using transform::merge::ComputeMergeLayout;
+using transform::merge::FillPaddingEdgeEndpoints;
+using transform::merge::FindPaddingOverflow;
+using transform::merge::MergeLayout;
+using transform::merge::MergePadding;
+using transform::merge::PaddingOverflow;
 
 struct Sampler;
 struct SampledBatch;
@@ -214,10 +223,6 @@ struct Sampler : SamplerIndex {
   // Wraps `raw` into a python tuple (InMemoryGraph, offsets).
   nb::tuple ExportMergedBatch(const MergeConfig& config,
                               RawMergedBatch* raw) const;
-
-  // Converts `overflow` into a python tuple (is_nodeset, set_name, required,
-  // padded).
-  nb::tuple ExportPaddingOverflow(const PaddingOverflow& overflow) const;
 
   // Creates the configuration of `SampleMerged` and `SampledBatch::Merge`.
   //
@@ -753,15 +758,6 @@ nb::tuple Sampler::ExportMergedBatch(const MergeConfig& config,
                         py_offsets);
 }
 
-nb::tuple Sampler::ExportPaddingOverflow(
-    const PaddingOverflow& overflow) const {
-  const std::string& name = overflow.is_nodeset
-                                ? nodesets_[overflow.set_idx].name
-                                : edgesets_[overflow.set_idx].name;
-  return nb::make_tuple(overflow.is_nodeset, name, overflow.required,
-                        overflow.padded);
-}
-
 absl::StatusOr<nb::tuple> Sampler::SampleMerged(
     const NodeIdxs& seed_node_idxs,
     std::optional<TimestampsArray> seed_timestamps,
@@ -802,7 +798,7 @@ absl::StatusOr<nb::tuple> Sampler::SampleMergedImpl(
   }
   return nb::make_tuple(
       nb::none(), std::make_unique<SampledBatch>(this, std::move(builders)),
-      ExportPaddingOverflow(overflow));
+      transform::merge::ExportPaddingOverflow(overflow, *schema_));
 }
 
 absl::StatusOr<nb::tuple> SampledBatch::Merge(const std::size_t begin,
@@ -820,37 +816,19 @@ absl::StatusOr<nb::tuple> SampledBatch::Merge(const std::size_t begin,
     return nb::make_tuple(sampler->ExportMergedBatch(config, &*raw),
                           nb::none());
   }
-  return nb::make_tuple(nb::none(), sampler->ExportPaddingOverflow(overflow));
+  return nb::make_tuple(nb::none(), transform::merge::ExportPaddingOverflow(
+                                        overflow, *sampler->schema_));
 }
 
 absl::StatusOr<std::unique_ptr<MergeConfig>> Sampler::CreateMergeConfig(
     const nb::dict& padding_num_nodes, const nb::dict& padding_num_edges,
     const nb::dict& features, const bool return_node_idxs) {
   auto config = std::make_unique<MergeConfig>();
-  config->padding.num_nodes.assign(nodesets_.size(), std::nullopt);
-  config->padding.num_edges.assign(edgesets_.size(), std::nullopt);
+  DGF_ASSIGN_OR_RETURN(config->padding,
+                       transform::merge::CreateMergePadding(
+                           *schema_, padding_num_nodes, padding_num_edges));
   config->features.resize(nodesets_.size());
   config->export_node_idxs.assign(nodesets_.size(), return_node_idxs);
-
-  for (const auto item : padding_num_nodes) {
-    DGF_ASSIGN_OR_RETURN(const int idx,
-                         GetItem(schema_->nodeset_name_to_idx,
-                                 nb::cast<std::string>(item.first)));
-    config->padding.num_nodes[idx] = nb::cast<std::size_t>(item.second);
-  }
-  for (const auto item : padding_num_edges) {
-    const auto name = nb::cast<std::string>(item.first);
-    DGF_ASSIGN_OR_RETURN(const int idx,
-                         GetItem(schema_->edgeset_name_to_idx, name));
-    config->padding.num_edges[idx] = nb::cast<std::size_t>(item.second);
-    const auto& edgeset = schema_->edgesets[idx];
-    if (!config->padding.num_nodes[edgeset.source_nodeset].has_value() ||
-        !config->padding.num_nodes[edgeset.target_nodeset].has_value()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Padding for edge set '", name,
-          "' requires sentinel nodes on both source and target node sets."));
-    }
-  }
 
   for (const auto item : features) {
     DGF_ASSIGN_OR_RETURN(const int ns,

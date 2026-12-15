@@ -110,6 +110,12 @@ def main(argv):
           tf_graph_samples_path=local_tfgnn_graph_samples,
           implementation="python",
       ).set_extra_name("from local (python implementation)"),
+      lib.ReadTFGraphSampleBatchesInMemory(
+          tf_graph_samples_path=local_tfgnn_graph_samples, merge_in_cpp=False
+      ).set_extra_name("from local (merged in python)"),
+      lib.ReadTFGraphSampleBatchesInMemory(
+          tf_graph_samples_path=local_tfgnn_graph_samples, merge_in_cpp=True
+      ).set_extra_name("from local (merged in c++)"),
       lib.WriteTFGraphSamplesInMemory(
           work_dir=work_dir,
           tf_graph_samples_path=local_tfgnn_graph_samples,

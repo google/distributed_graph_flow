@@ -398,68 +398,26 @@ class Sampler:
       merged, offsets = self._finalize_merged(*res)
       return [(merged, offsets, slice(0, len(seed_node_idxs)))]
 
-    results = []
-    self._merge_sub_batches(
-        batch,
-        begin=0,
-        end=len(seed_node_idxs),
-        overflow=overflow,
-        skip_overflow_padding_error=skip_overflow_padding_error,
-        split_overflow_padding_error=split_overflow_padding_error,
-        on_skip_samples=on_skip_samples,
-        results=results,
-    )
-    return results
+    def merge_range(
+        begin: int, end: int
+    ) -> tuple[in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray]]:
+      return self._finalize_merged(
+          *merge_lib.merged_or_insufficient_padding_error(
+              batch.Merge(begin, end, self._merge_config)
+          )
+      )
 
-  def _merge_sub_batches(
-      self,
-      batch: _in_memory_sampler_ext.SampledBatch,
-      begin: int,
-      end: int,
-      overflow: tuple[bool, str, int, int] | None,
-      skip_overflow_padding_error: bool,
-      split_overflow_padding_error: bool,
-      on_skip_samples: Callable[[int], None] | None,
-      results: list[
-          tuple[in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray], slice]
-      ],
-  ):
-    """Merges the samples [begin, end) of `batch` into `results`."""
-    if overflow is None:
-      res, overflow = batch.Merge(begin, end, self._merge_config)
-      if overflow is None:
-        merged, offsets = self._finalize_merged(*res)
-        results.append((merged, offsets, slice(begin, end)))
-        return
-
-    if split_overflow_padding_error and end - begin > 1:
-      mid = begin + (end - begin) // 2
-      for sub_begin, sub_end in ((begin, mid), (mid, end)):
-        self._merge_sub_batches(
-            batch,
-            begin=sub_begin,
-            end=sub_end,
-            overflow=None,
+    return [
+        (merged, offsets, sub_slice)
+        for (merged, offsets), sub_slice in merge_lib.merge_range_sub_batches(
+            merge_range,
+            0,
+            len(seed_node_idxs),
             skip_overflow_padding_error=skip_overflow_padding_error,
             split_overflow_padding_error=split_overflow_padding_error,
             on_skip_samples=on_skip_samples,
-            results=results,
         )
-      return
-    if not skip_overflow_padding_error:
-      is_node_set, set_name, required, padded = overflow
-      if is_node_set:
-        # Note: `required` includes the sentinel node.
-        message = merge_lib.insufficient_node_padding_message(
-            set_name, required - 1, padded
-        )
-      else:
-        message = merge_lib.insufficient_edge_padding_message(
-            set_name, required, padded
-        )
-      raise merge_lib.InsufficientPaddingError(message)
-    if on_skip_samples is not None:
-      on_skip_samples(end - begin)
+    ]
 
   def _finalize_merged(
       self,
@@ -502,25 +460,7 @@ class Sampler:
       )
       return
 
-    padding_num_nodes = {}
-    for node_set_name in self._schema.node_sets:
-      num_nodes = merge_lib.padded_num_nodes(self._padding, node_set_name)
-      if num_nodes is not None:
-        padding_num_nodes[node_set_name] = num_nodes
-
-    padding_num_edges = {}
-    for edge_set_name, edge_set_schema in self._schema.edge_sets.items():
-      num_edges = merge_lib.padded_num_edges(self._padding, edge_set_name)
-      if num_edges is None:
-        continue
-      if (
-          edge_set_schema.source not in padding_num_nodes
-          or edge_set_schema.target not in padding_num_nodes
-      ):
-        raise ValueError(
-            merge_lib.missing_sentinel_message(edge_set_name, edge_set_schema)
-        )
-      padding_num_edges[edge_set_name] = num_edges
+    padded_sizes = merge_lib.padded_sizes(self._schema, self._padding)
 
     features = {}
     for node_set_name, node_set_schema in self._schema.node_sets.items():
@@ -551,8 +491,8 @@ class Sampler:
         self._node_idxs_to_remove.append(node_set_name)
 
     self._merge_config = self._cc_sampler.CreateMergeConfig(
-        padding_num_nodes,
-        padding_num_edges,
+        padded_sizes.num_nodes,
+        padded_sizes.num_edges,
         features,
         self._return_node_idxs,
     )

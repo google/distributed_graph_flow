@@ -1080,10 +1080,9 @@ class NodePredictionRealLooking(parameterized.TestCase):
     )
     try:
       with unittest.mock.patch.object(
-          in_memory_sampler_lib.Sampler,
-          "_merge_sub_batches",
-          autospec=True,
-          wraps=in_memory_sampler_lib.Sampler._merge_sub_batches,
+          merge_lib,
+          "merge_range_sub_batches",
+          wraps=merge_lib.merge_range_sub_batches,
       ) as mock_merge_sub_batches:
         predictions = self.model.predict(
             graph=self.graph, seed_node_idxs=seed_node_idxs

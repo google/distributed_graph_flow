@@ -4,6 +4,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,23 +74,27 @@ std::vector<std::string> BytesValues(const Array& array) {
   return result;
 }
 
-data::GraphSchema TestSchema() {
-  std::vector<Feature> features = {
-      {.name = "f", .shape = {2}, .format = Format::FLOAT_64},
-      {.name = "i", .format = Format::INTEGER_32},
-      {.name = "b", .format = Format::BOOL},
-      {.name = "s", .format = Format::BYTES},
-      {.name = "r", .shape = {-1}, .format = Format::INTEGER_64},
-      {.name = "#id", .shape = {-1}, .format = Format::FLOAT_64},
-  };
+data::GraphSchema::FeatureSet CreateFeatureSet(std::vector<Feature> features) {
   data::GraphSchema::FeatureSet featureset;
   for (int i = 0; i < features.size(); i++) {
     featureset.feature_name_to_idx[features[i].name] = i;
   }
   featureset.features = std::move(features);
+  return featureset;
+}
 
+data::GraphSchema TestSchema() {
   data::GraphSchema schema;
-  schema.nodesets.push_back({.name = "n", .featureset = std::move(featureset)});
+  schema.nodesets.push_back(
+      {.name = "n",
+       .featureset = CreateFeatureSet({
+           {.name = "f", .shape = {2}, .format = Format::FLOAT_64},
+           {.name = "i", .format = Format::INTEGER_32},
+           {.name = "b", .format = Format::BOOL},
+           {.name = "s", .format = Format::BYTES},
+           {.name = "r", .shape = {-1}, .format = Format::INTEGER_64},
+           {.name = "#id", .shape = {-1}, .format = Format::FLOAT_64},
+       })});
   schema.edgesets.push_back(
       {.name = "e", .source_nodeset = 0, .target_nodeset = 0});
   return schema;
@@ -185,6 +190,293 @@ TEST(GraphSampleDecoderTest, DecodeBatch) {
   }
 }
 
+TEST(GraphSampleDecoderTest, Merge) {
+  // Schema without variable-length features.
+  data::GraphSchema schema = TestSchema();
+  auto& featureset = schema.nodesets[0].featureset;
+  featureset.features.resize(4);
+  featureset.feature_name_to_idx.erase("r");
+  featureset.feature_name_to_idx.erase("#id");
+  ASSERT_OK_AND_ASSIGN(const auto decoder, GraphSampleDecoder::Create(schema));
+
+  Example example_2;
+  AddInt64s(&example_2, "nodes/n.#size", {1});
+  AddFloats(&example_2, "nodes/n.f", {5, 6});
+  AddInt64s(&example_2, "nodes/n.i", {7});
+  AddInt64s(&example_2, "nodes/n.b", {1});
+  AddBytes(&example_2, "nodes/n.s", {"efghi"});
+  AddInt64s(&example_2, "edges/e.#size", {2});
+  AddInt64s(&example_2, "edges/e.#source", {0, 0});
+  AddInt64s(&example_2, "edges/e.#target", {0, 0});
+  std::vector<DecodedGraph> graphs(2);
+  ASSERT_OK(decoder->Decode(TestExample().SerializeAsString(), &graphs[0]));
+  ASSERT_OK(decoder->Decode(example_2.SerializeAsString(), &graphs[1]));
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        const MergedGraph merged,
+        decoder->Merge(graphs, {/*num_nodes=*/{5}, /*num_edges=*/{5}}));
+    EXPECT_FALSE(merged.overflow.has_value());
+    EXPECT_THAT(merged.layout.node_offsets[0], ElementsAre(0, 2, 3));
+    const auto& node_set = merged.graph.node_sets[0];
+    EXPECT_EQ(node_set.num_nodes, 5);
+    EXPECT_THAT(node_set.features[0].values.shape, ElementsAre(5, 2));
+    EXPECT_THAT(Values<double>(node_set.features[0].values),
+                ElementsAre(1, 2, 3, 4, 5, 6, 0, 0, 0, 0));
+    EXPECT_THAT(Values<int32_t>(node_set.features[1].values),
+                ElementsAre(5, 6, 7, 0, 0));
+    EXPECT_THAT(Values<bool>(node_set.features[2].values),
+                ElementsAre(false, true, true, false, false));
+    EXPECT_THAT(
+        BytesValues(node_set.features[3].values),
+        ElementsAre(std::string("a\0\0\0\0", 5), std::string("bcd\0\0", 5),
+                    "efghi", std::string(5, '\0'), std::string(5, '\0')));
+    const auto& edge_set = merged.graph.edge_sets[0];
+    EXPECT_EQ(edge_set.num_edges, 5);
+    EXPECT_THAT(edge_set.adjacency.shape, ElementsAre(2, 5));
+    // The two padding edges connect the two padding nodes.
+    EXPECT_THAT(Values<int64_t>(edge_set.adjacency),
+                ElementsAre(0, 2, 2, 4, 3, 1, 2, 2, 4, 3));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        const MergedGraph merged,
+        decoder->Merge(graphs, {/*num_nodes=*/{std::nullopt},
+                                /*num_edges=*/{std::nullopt}}));
+    EXPECT_EQ(merged.graph.node_sets[0].num_nodes, 3);
+    EXPECT_THAT(Values<int32_t>(merged.graph.node_sets[0].features[1].values),
+                ElementsAre(5, 6, 7));
+    EXPECT_THAT(Values<int64_t>(merged.graph.edge_sets[0].adjacency),
+                ElementsAre(0, 2, 2, 1, 2, 2));
+  }
+
+  {
+    // The 3 nodes and the sentinel node do not fit in the padding.
+    ASSERT_OK_AND_ASSIGN(
+        const MergedGraph merged,
+        decoder->Merge(graphs, {/*num_nodes=*/{3}, /*num_edges=*/{5}}));
+    ASSERT_TRUE(merged.overflow.has_value());
+    EXPECT_TRUE(merged.overflow->is_nodeset);
+    EXPECT_EQ(merged.overflow->set_idx, 0);
+    EXPECT_EQ(merged.overflow->required, 4);
+    EXPECT_EQ(merged.overflow->padded, 3);
+  }
+}
+
+// Schema with nodesets "a" (feature "s": pairs of bytes) and "b", and edgeset
+// "e" from "a" to "b" (feature "w").
+data::GraphSchema TwoNodeSetsSchema() {
+  data::GraphSchema schema;
+  schema.nodesets.push_back(
+      {.name = "a",
+       .featureset = CreateFeatureSet(
+           {{.name = "s", .shape = {2}, .format = Format::BYTES}})});
+  schema.nodesets.push_back({.name = "b"});
+  schema.edgesets.push_back({.name = "e",
+                             .source_nodeset = 0,
+                             .target_nodeset = 1,
+                             .featureset = CreateFeatureSet(
+                                 {{.name = "w", .format = Format::FLOAT_32}})});
+  return schema;
+}
+
+// Decodes two graphs of TwoNodeSetsSchema, with (1, 2) nodes in "a", (2, 1)
+// nodes in "b" and (2, 1) edges.
+std::vector<DecodedGraph> DecodeTwoNodeSetsGraphs(
+    const GraphSampleDecoder& decoder) {
+  Example example_1;
+  AddInt64s(&example_1, "nodes/a.#size", {1});
+  AddBytes(&example_1, "nodes/a.s", {"x", "yz"});
+  AddInt64s(&example_1, "nodes/b.#size", {2});
+  AddInt64s(&example_1, "edges/e.#size", {2});
+  AddInt64s(&example_1, "edges/e.#source", {0, 0});
+  AddInt64s(&example_1, "edges/e.#target", {0, 1});
+  AddFloats(&example_1, "edges/e.w", {1, 2});
+  Example example_2;
+  AddInt64s(&example_2, "nodes/a.#size", {2});
+  AddBytes(&example_2, "nodes/a.s", {"abc", "", "d", "e"});
+  AddInt64s(&example_2, "nodes/b.#size", {1});
+  AddInt64s(&example_2, "edges/e.#size", {1});
+  AddInt64s(&example_2, "edges/e.#source", {1});
+  AddInt64s(&example_2, "edges/e.#target", {0});
+  AddFloats(&example_2, "edges/e.w", {3});
+  std::vector<DecodedGraph> graphs(2);
+  EXPECT_OK(decoder.Decode(example_1.SerializeAsString(), &graphs[0]));
+  EXPECT_OK(decoder.Decode(example_2.SerializeAsString(), &graphs[1]));
+  return graphs;
+}
+
+TEST(GraphSampleDecoderTest, MergeTwoNodeSetsAndEdgeFeatures) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  const std::vector<DecodedGraph> graphs = DecodeTwoNodeSetsGraphs(*decoder);
+  ASSERT_OK_AND_ASSIGN(
+      const MergedGraph merged,
+      decoder->Merge(graphs, {/*num_nodes=*/{5, 4}, /*num_edges=*/{6}}));
+  ASSERT_FALSE(merged.overflow.has_value());
+  EXPECT_THAT(merged.layout.node_offsets[0], ElementsAre(0, 1, 3));
+  EXPECT_THAT(merged.layout.node_offsets[1], ElementsAre(0, 2, 3));
+
+  const auto& s = merged.graph.node_sets[0].features[0].values;
+  EXPECT_THAT(s.shape, ElementsAre(5, 2));
+  EXPECT_EQ(s.itemsize, 3);
+  const std::string empty(3, '\0');
+  EXPECT_THAT(BytesValues(s),
+              ElementsAre(std::string("x\0\0", 3), std::string("yz\0", 3),
+                          "abc", empty, std::string("d\0\0", 3),
+                          std::string("e\0\0", 3), empty, empty, empty, empty));
+  EXPECT_EQ(merged.graph.node_sets[1].num_nodes, 4);
+
+  const auto& edge_set = merged.graph.edge_sets[0];
+  EXPECT_EQ(edge_set.num_edges, 6);
+  // The sources are offset by the nodes of "a" and the targets by the nodes of
+  // "b". The padding edges connect the two padding nodes of "a" to the single
+  // padding node of "b".
+  EXPECT_THAT(Values<int64_t>(edge_set.adjacency),
+              ElementsAre(0, 0, 2, 4, 3, 4, 0, 1, 2, 3, 3, 3));
+  EXPECT_THAT(Values<float>(edge_set.features[0].values),
+              ElementsAre(1, 2, 3, 0, 0, 0));
+}
+
+TEST(GraphSampleDecoderTest, MergeEdgeOverflow) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  const std::vector<DecodedGraph> graphs = DecodeTwoNodeSetsGraphs(*decoder);
+  ASSERT_OK_AND_ASSIGN(
+      const MergedGraph merged,
+      decoder->Merge(graphs, {/*num_nodes=*/{5, 4}, /*num_edges=*/{2}}));
+  ASSERT_TRUE(merged.overflow.has_value());
+  EXPECT_FALSE(merged.overflow->is_nodeset);
+  EXPECT_EQ(merged.overflow->set_idx, 0);
+  EXPECT_EQ(merged.overflow->required, 3);
+  EXPECT_EQ(merged.overflow->padded, 2);
+}
+
+TEST(GraphSampleDecoderTest, MergePaddedNodesAndUnpaddedEdges) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  const std::vector<DecodedGraph> graphs = DecodeTwoNodeSetsGraphs(*decoder);
+  ASSERT_OK_AND_ASSIGN(const MergedGraph merged,
+                       decoder->Merge(graphs, {/*num_nodes=*/{5, std::nullopt},
+                                               /*num_edges=*/{std::nullopt}}));
+  ASSERT_FALSE(merged.overflow.has_value());
+  EXPECT_EQ(merged.graph.node_sets[0].num_nodes, 5);
+  EXPECT_EQ(merged.graph.node_sets[1].num_nodes, 3);
+  EXPECT_THAT(Values<int64_t>(merged.graph.edge_sets[0].adjacency),
+              ElementsAre(0, 0, 2, 0, 1, 2));
+}
+
+TEST(GraphSampleDecoderTest, MergeNoGraphs) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  {
+    ASSERT_OK_AND_ASSIGN(
+        const MergedGraph merged,
+        decoder->Merge({}, {/*num_nodes=*/{2, 1}, /*num_edges=*/{3}}));
+    ASSERT_FALSE(merged.overflow.has_value());
+    EXPECT_THAT(merged.layout.node_offsets[0], ElementsAre(0));
+    const auto& s = merged.graph.node_sets[0].features[0].values;
+    EXPECT_THAT(s.shape, ElementsAre(2, 2));
+    EXPECT_THAT(BytesValues(s),
+                ElementsAre(std::string(1, '\0'), std::string(1, '\0'),
+                            std::string(1, '\0'), std::string(1, '\0')));
+    EXPECT_THAT(Values<int64_t>(merged.graph.edge_sets[0].adjacency),
+                ElementsAre(1, 0, 1, 0, 0, 0));
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        const MergedGraph merged,
+        decoder->Merge({}, {/*num_nodes=*/{std::nullopt, std::nullopt},
+                            /*num_edges=*/{std::nullopt}}));
+    EXPECT_EQ(merged.graph.node_sets[0].num_nodes, 0);
+    EXPECT_THAT(merged.graph.edge_sets[0].adjacency.shape, ElementsAre(2, 0));
+  }
+}
+
+TEST(GraphSampleDecoderTest, MergeInvalidPadding) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  const std::vector<DecodedGraph> graphs = DecodeTwoNodeSetsGraphs(*decoder);
+  EXPECT_THAT(decoder->Merge(graphs, {}).status().message(),
+              HasSubstr("The padding defines 0 node sets and 0 edge sets"));
+  EXPECT_THAT(decoder
+                  ->Merge(graphs, {/*num_nodes=*/{5, std::nullopt},
+                                   /*num_edges=*/{6}})
+                  .status()
+                  .message(),
+              HasSubstr("requires sentinel nodes"));
+}
+
+TEST(GraphSampleDecoderTest, MergeTooLargePadding) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  const std::vector<DecodedGraph> graphs = DecodeTwoNodeSetsGraphs(*decoder);
+  // The number of bytes of the adjacency (2 * 2^62 * 8) overflows.
+  EXPECT_THAT(decoder
+                  ->Merge(graphs, {/*num_nodes=*/{5, 4},
+                                   /*num_edges=*/{int64_t{1} << 62}})
+                  .status()
+                  .message(),
+              HasSubstr("The merged array of shape [2, 4611686018427387904] "
+                        "and item size 8 is too large"));
+}
+
+TEST(GraphSampleDecoderTest, MergeInconsistentNumberOfEdges) {
+  ASSERT_OK_AND_ASSIGN(const auto decoder,
+                       GraphSampleDecoder::Create(TwoNodeSetsSchema()));
+  Example example;
+  AddInt64s(&example, "nodes/a.#size", {0});
+  AddInt64s(&example, "nodes/b.#size", {0});
+  AddInt64s(&example, "edges/e.#size", {0});
+  AddInt64s(&example, "edges/e.#source", {0});
+  AddInt64s(&example, "edges/e.#target", {0});
+  std::vector<DecodedGraph> graphs(1);
+  ASSERT_OK(decoder->Decode(example.SerializeAsString(), &graphs[0]));
+  EXPECT_THAT(decoder
+                  ->Merge(graphs, {/*num_nodes=*/{std::nullopt, std::nullopt},
+                                   /*num_edges=*/{std::nullopt}})
+                  .status()
+                  .message(),
+              HasSubstr("has 1 edges but a size of 0"));
+}
+
+TEST(GraphSampleDecoderTest, MergeUnsupportedFeatures) {
+  const MergePadding no_padding = {/*num_nodes=*/{std::nullopt},
+                                   /*num_edges=*/{std::nullopt}};
+  {
+    // Variable-length feature.
+    data::GraphSchema schema = TestSchema();
+    schema.nodesets[0].featureset = CreateFeatureSet(
+        {{.name = "r", .shape = {-1}, .format = Format::INTEGER_64}});
+    ASSERT_OK_AND_ASSIGN(const auto decoder,
+                         GraphSampleDecoder::Create(schema));
+    EXPECT_THAT(decoder->CheckMergeable().message(),
+                HasSubstr("\"nodes/n.r\") cannot be merged"));
+    EXPECT_THAT(decoder->Merge({}, no_padding).status().message(),
+                HasSubstr("cannot be merged"));
+  }
+  {
+    // Imported ids.
+    data::GraphSchema schema = TestSchema();
+    schema.nodesets[0].featureset =
+        CreateFeatureSet({{.name = "#id", .format = Format::BYTES}});
+    ASSERT_OK_AND_ASSIGN(
+        const auto decoder,
+        GraphSampleDecoder::Create(schema, /*import_node_ids=*/"#id"));
+    EXPECT_THAT(decoder->CheckMergeable().message(),
+                HasSubstr("\"nodes/n.#id\") cannot be merged"));
+  }
+  {
+    data::GraphSchema schema = TestSchema();
+    schema.nodesets[0].featureset =
+        CreateFeatureSet({{.name = "i", .format = Format::INTEGER_32}});
+    ASSERT_OK_AND_ASSIGN(const auto decoder,
+                         GraphSampleDecoder::Create(schema));
+    EXPECT_OK(decoder->CheckMergeable());
+  }
+}
+
 TEST(GraphSampleDecoderTest, InvalidExample) {
   ASSERT_OK_AND_ASSIGN(const auto decoder, CreateTestDecoder());
   const struct {
@@ -200,6 +492,10 @@ TEST(GraphSampleDecoderTest, InvalidExample) {
        },
        "missing"},
       {[](Example* e) { AddInt64s(e, "edges/e.#target", {1, 2}); }, "differ"},
+      {[](Example* e) {
+         GetFeature(e, "nodes/n.#size").mutable_int64_list()->set_value(0, -1);
+       },
+       "negative size (-1)"},
   };
   for (const auto& [mutate, error] : kCases) {
     Example example = TestExample();

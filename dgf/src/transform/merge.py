@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+import dataclasses
+from typing import TypeVar
 
 from dgf.src.data import in_memory_graph
 from dgf.src.data import padding as padding_lib
@@ -27,6 +29,8 @@ from dgf.src.util import temporal as temporal_util
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
 import numpy as np
 import numpy.typing as npt
+
+T = TypeVar("T")
 
 
 class InsufficientPaddingError(ValueError):
@@ -98,6 +102,112 @@ def missing_sentinel_message(
       f" '{edge_set_schema.target}', but one or both node sets are not"
       " padded with sentinel nodes."
   )
+
+
+def merged_or_insufficient_padding_error(
+    result: tuple[T | None, tuple[bool, str, int, int] | None],
+) -> T:
+  """Gets the output of a C++ merge, or raises an InsufficientPaddingError.
+
+  Args:
+    result: (merged, None), or (None, overflow) if the graphs do not fit in the
+      padding. The overflow is: whether the set is a node set (or an edge set),
+      the name of the set, the required number of nodes (including the sentinel
+      node) or edges, and the padded number of nodes or edges.
+
+  Returns:
+    The merged value.
+  """
+  merged, overflow = result
+  if overflow is None:
+    assert merged is not None
+    return merged
+  is_node_set, set_name, required, padded = overflow
+  if is_node_set:
+    raise InsufficientPaddingError(
+        insufficient_node_padding_message(set_name, required - 1, padded)
+    )
+  raise InsufficientPaddingError(
+      insufficient_edge_padding_message(set_name, required, padded)
+  )
+
+
+def merge_range_sub_batches(
+    merge_range: Callable[[int, int], T],
+    begin: int,
+    end: int,
+    *,
+    skip_overflow_padding_error: bool,
+    split_overflow_padding_error: bool,
+    on_skip_samples: Callable[[int], None] | None,
+) -> Iterator[tuple[T, slice]]:
+  """Merges the samples [begin, end) into sub-batches that fit in the padding.
+
+  Args:
+    merge_range: Merges the samples of a range given as (begin, end), and fails
+      with an InsufficientPaddingError if they do not fit in the padding.
+    begin: Index of the first sample to merge.
+    end: Index after the last sample to merge.
+    skip_overflow_padding_error: See GraphMerger.merge_sub_batches.
+    split_overflow_padding_error: See GraphMerger.merge_sub_batches.
+    on_skip_samples: See GraphMerger.merge_sub_batches.
+
+  Yields:
+    The output of merge_range for each sub-batch, and the slice of its samples.
+  """
+  try:
+    merged = merge_range(begin, end)
+  except InsufficientPaddingError:
+    if split_overflow_padding_error and end - begin > 1:
+      mid = begin + (end - begin) // 2
+      for sub_begin, sub_end in ((begin, mid), (mid, end)):
+        yield from merge_range_sub_batches(
+            merge_range,
+            sub_begin,
+            sub_end,
+            skip_overflow_padding_error=skip_overflow_padding_error,
+            split_overflow_padding_error=split_overflow_padding_error,
+            on_skip_samples=on_skip_samples,
+        )
+      return
+    if not skip_overflow_padding_error:
+      raise
+    if on_skip_samples is not None:
+      on_skip_samples(end - begin)
+    return
+  yield merged, slice(begin, end)
+
+
+@dataclasses.dataclass(frozen=True)
+class PaddedSizes:
+  """Padded number of nodes / edges of the padded node / edge sets."""
+
+  num_nodes: dict[str, int]
+  num_edges: dict[str, int]
+
+
+def padded_sizes(
+    schema: schema_lib.GraphSchema, padding: padding_lib.Padding | None
+) -> PaddedSizes:
+  """Computes the padded sizes of the node / edge sets padded by a padding."""
+  num_nodes = {}
+  for node_set_name in schema.node_sets:
+    node_set_num_nodes = padded_num_nodes(padding, node_set_name)
+    if node_set_num_nodes is not None:
+      num_nodes[node_set_name] = node_set_num_nodes
+
+  num_edges = {}
+  for edge_set_name, edge_set_schema in schema.edge_sets.items():
+    edge_set_num_edges = padded_num_edges(padding, edge_set_name)
+    if edge_set_num_edges is None:
+      continue
+    if (
+        edge_set_schema.source not in num_nodes
+        or edge_set_schema.target not in num_nodes
+    ):
+      raise ValueError(missing_sentinel_message(edge_set_name, edge_set_schema))
+    num_edges[edge_set_name] = edge_set_num_edges
+  return PaddedSizes(num_nodes=num_nodes, num_edges=num_edges)
 
 
 def padding_edge_endpoints(
@@ -463,37 +573,17 @@ class GraphMerger:
       Tuples `(merged_graph, merge_offsets, sub_slice)` where `sub_slice` is a
       `slice` indexing the corresponding elements in the original batch.
     """
-    try:
-      merged_graph, merge_offsets = self(graph_samples)
-    except InsufficientPaddingError:
-      if split_overflow_padding_error and len(graph_samples) > 1:
-        mid = len(graph_samples) // 2
-        yield from self.merge_sub_batches(
-            graph_samples[:mid],
-            skip_overflow_padding_error=skip_overflow_padding_error,
-            split_overflow_padding_error=split_overflow_padding_error,
-            start_idx=start_idx,
-            on_skip_samples=on_skip_samples,
-        )
-        yield from self.merge_sub_batches(
-            graph_samples[mid:],
-            skip_overflow_padding_error=skip_overflow_padding_error,
-            split_overflow_padding_error=split_overflow_padding_error,
-            start_idx=start_idx + mid,
-            on_skip_samples=on_skip_samples,
-        )
-        return
-      if not skip_overflow_padding_error:
-        raise
-      if on_skip_samples is not None:
-        on_skip_samples(len(graph_samples))
-      return
-
-    yield (
-        merged_graph,
-        merge_offsets,
-        slice(start_idx, start_idx + len(graph_samples)),
-    )
+    for (merged_graph, merge_offsets), sub_slice in merge_range_sub_batches(
+        lambda begin, end: self(
+            graph_samples[begin - start_idx : end - start_idx]
+        ),
+        start_idx,
+        start_idx + len(graph_samples),
+        skip_overflow_padding_error=skip_overflow_padding_error,
+        split_overflow_padding_error=split_overflow_padding_error,
+        on_skip_samples=on_skip_samples,
+    ):
+      yield merged_graph, merge_offsets, sub_slice
 
 
 def create_padding_item(value, num_padding_items):

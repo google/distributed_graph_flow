@@ -148,16 +148,21 @@ class DictionaryIndexNormalizer(AbstractFeatureNormalizer):
     }
 
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
-    # TODO(gbm): Would sorting the key + np.searchsorted be much faster?
-    def _lookup(v):
-      return self.dictionary_map.get(
-          v.decode("utf-8", "surrogateescape"),
-          self.out_of_vocab_value,
-      )
-
-    vectorized_lookup = np.vectorize(_lookup, otypes=[np.int64])
+    # Looks up each unique value once: A batch contains few of them.
+    unique_values, inverse = np.unique(value, return_inverse=True)
+    unique_idxs = np.fromiter(
+        (
+            self.dictionary_map.get(
+                unique_value.decode("utf-8", "surrogateescape"),
+                self.out_of_vocab_value,
+            )
+            for unique_value in unique_values
+        ),
+        dtype=np.int64,
+        count=len(unique_values),
+    )
     # TODO(gbm): Parametrize to int32.
-    return {self.output_feature_name: vectorized_lookup(value)}
+    return {self.output_feature_name: unique_idxs[inverse].reshape(value.shape)}
 
   def tensorflow_resources(self) -> list[tf.Tensor]:
     if self.tf_table is None:

@@ -27,6 +27,8 @@
 #include "dgf/src/data/schema_nb.h"
 #include "dgf/src/io/tf_graph_sample.h"
 #include "dgf/src/io/tf_graph_sample_parser.h"
+#include "dgf/src/transform/merge.h"
+#include "dgf/src/transform/merge_nb.h"
 #include "dgf/src/util/concurrency.h"
 #include "dgf/src/util/nanobind_util.h"
 #include "dgf/src/util/status_caster.h"
@@ -279,31 +281,56 @@ struct ParserCore {
     }
     return graph_cls(py_node_sets, py_edge_sets);
   }
+
+  // Converts merged graphs into ((InMemoryGraph, node offsets), None), or into
+  // (None, overflow) if the graphs do not fit in the padding. The overflow is
+  // described in transform::merge::ExportPaddingOverflow.
+  nb::tuple MergedGraphToPython(tgs::MergedGraph& merged) const {
+    if (merged.overflow.has_value()) {
+      return nb::make_tuple(nb::none(),
+                            transform::merge::ExportPaddingOverflow(
+                                *merged.overflow, decoder->schema()));
+    }
+    nb::dict node_offsets;
+    for (const PySet& py_set : node_sets) {
+      node_offsets[py_set.name] = CCVectorToNumpyArray<int64_t, size_t>(
+          merged.layout.node_offsets[py_set.idx]);
+    }
+    return nb::make_tuple(
+        nb::make_tuple(GraphToPython(merged.graph), node_offsets), nb::none());
+  }
 };
+
+// Serialized graph samples given as a sequence of Python bytes.
+struct SerializedSamples {
+  // Tuple of the bytes viewed by "views". Keeps them alive.
+  nb::object items;
+  std::vector<std::string_view> views;
+};
+
+// Gets views on the items of a sequence of Python bytes. The views remain valid
+// if the sequence is modified.
+absl::StatusOr<SerializedSamples> PinSerializedSamples(
+    const nb::handle& sequence) {
+  SerializedSamples samples;
+  samples.items = nb::steal(PySequence_Tuple(sequence.ptr()));
+  if (!samples.items.is_valid()) {
+    throw nb::python_error();
+  }
+  DGF_ASSIGN_OR_RETURN(samples.views,
+                       SequenceOfBytesToStringViews(samples.items));
+  return samples;
+}
 
 // Result of an asynchronous parsing.
 class ParseFuture {
  public:
-  ParseFuture(std::shared_ptr<const ParserCore> core, nb::object serialized)
+  // Starts the parsing in the background.
+  ParseFuture(std::shared_ptr<const ParserCore> core, SerializedSamples samples)
       : core_(std::move(core)),
-        serialized_(std::move(serialized)),
-        state_(std::make_shared<State>()) {}
-
-  ~ParseFuture() {
-    if (!state_->done.HasBeenNotified()) {
-      // The jobs are reading the bytes in "serialized_".
-      nb::gil_scoped_release release;
-      state_->done.WaitForNotification();
-    }
-  }
-
-  absl::Status Start() {
-    auto inputs = SequenceOfBytesToStringViews(serialized_);
-    if (!inputs.ok()) {
-      state_->done.Notify();
-      return inputs.status();
-    }
-    state_->inputs = *std::move(inputs);
+        items_(std::move(samples.items)),
+        state_(std::make_shared<State>()) {
+    state_->inputs = std::move(samples.views);
     state_->outputs.resize(state_->inputs.size());
     util::concurrency::ThreadPool* thread_pool = core_->thread_pool.get();
     nb::gil_scoped_release release;
@@ -323,7 +350,14 @@ class ParseFuture {
           }
         },
         [state = state_]() { state->done.Notify(); });
-    return absl::OkStatus();
+  }
+
+  ~ParseFuture() {
+    if (!state_->done.HasBeenNotified()) {
+      // The jobs are reading the bytes in "items_".
+      nb::gil_scoped_release release;
+      state_->done.WaitForNotification();
+    }
   }
 
   bool Done() const { return state_->done.HasBeenNotified(); }
@@ -333,11 +367,12 @@ class ParseFuture {
     if (consumed_) {
       return absl::FailedPreconditionError("The result was already consumed");
     }
+    consumed_ = true;
     {
       nb::gil_scoped_release release;
       state_->done.WaitForNotification();
     }
-    consumed_ = true;
+    items_ = nb::none();
     {
       absl::MutexLock lock(state_->mutex);
       if (!state_->status.ok()) {
@@ -349,7 +384,6 @@ class ParseFuture {
       graphs.append(core_->GraphToPython(graph));
     }
     state_->outputs.clear();
-    serialized_ = nb::none();
     return graphs;
   }
 
@@ -363,9 +397,150 @@ class ParseFuture {
   };
 
   std::shared_ptr<const ParserCore> core_;
-  nb::object serialized_;
+  nb::object items_;
   std::shared_ptr<State> state_;
   bool consumed_ = false;
+};
+
+// Decoded graph samples that do not fit together in the padding.
+class DecodedBatch {
+ public:
+  DecodedBatch(std::shared_ptr<const ParserCore> core,
+               std::shared_ptr<const tgs::MergePadding> padding,
+               std::vector<tgs::DecodedGraph> graphs)
+      : core_(std::move(core)),
+        padding_(std::move(padding)),
+        graphs_(std::move(graphs)) {}
+
+  DecodedBatch(const DecodedBatch&) = delete;
+  DecodedBatch& operator=(const DecodedBatch&) = delete;
+
+  size_t NumSamples() const { return graphs_.size(); }
+
+  // Merges the samples [begin, end). See ParserCore::MergedGraphToPython for
+  // the returned value.
+  absl::StatusOr<nb::tuple> Merge(size_t begin, size_t end) {
+    if (begin > end || end > graphs_.size()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid sample range [", begin, ", ", end,
+                       ") for a batch of ", graphs_.size(), " samples"));
+    }
+    absl::StatusOr<tgs::MergedGraph> merged = tgs::MergedGraph();
+    {
+      nb::gil_scoped_release release;
+      merged = core_->decoder->Merge(
+          absl::MakeConstSpan(graphs_).subspan(begin, end - begin), *padding_);
+    }
+    DGF_RETURN_IF_ERROR(merged.status());
+    return core_->MergedGraphToPython(*merged);
+  }
+
+ private:
+  std::shared_ptr<const ParserCore> core_;
+  std::shared_ptr<const tgs::MergePadding> padding_;
+  std::vector<tgs::DecodedGraph> graphs_;
+};
+
+// Result of an asynchronous parsing and merging.
+class MergedParseFuture {
+ public:
+  // Starts the parsing and the merging in the background.
+  MergedParseFuture(std::shared_ptr<const ParserCore> core,
+                    SerializedSamples samples,
+                    std::shared_ptr<const tgs::MergePadding> padding)
+      : core_(std::move(core)),
+        items_(std::move(samples.items)),
+        padding_(std::move(padding)),
+        state_(std::make_shared<State>()) {
+    state_->inputs = std::move(samples.views);
+    nb::gil_scoped_release release;
+    // The job should not own any Python object.
+    core_->thread_pool->Schedule([state = state_, decoder = core_->decoder,
+                                  padding = padding_]() {
+      state->graphs.resize(state->inputs.size());
+      const absl::Status status =
+          decoder->DecodeBatch(state->inputs, absl::MakeSpan(state->graphs));
+      if (status.ok()) {
+        state->merged = decoder->Merge(state->graphs, *padding);
+      } else {
+        state->merged = status;
+      }
+      if (!state->merged.ok() || !state->merged->overflow.has_value()) {
+        // The decoded graphs are only used to merge sub-batches.
+        state->graphs.clear();
+      }
+      state->done.Notify();
+    });
+  }
+
+  ~MergedParseFuture() {
+    if (!state_->done.HasBeenNotified()) {
+      // The job is reading the bytes in "items_".
+      nb::gil_scoped_release release;
+      state_->done.WaitForNotification();
+    }
+  }
+
+  // Waits for the merging to be done, and returns ((InMemoryGraph, node
+  // offsets), None), or (None, DecodedBatch) if the samples do not fit in the
+  // padding.
+  absl::StatusOr<nb::tuple> Result() {
+    if (consumed_) {
+      return absl::FailedPreconditionError("The result was already consumed");
+    }
+    consumed_ = true;
+    {
+      nb::gil_scoped_release release;
+      state_->done.WaitForNotification();
+    }
+    items_ = nb::none();
+    DGF_RETURN_IF_ERROR(state_->merged.status());
+    if (state_->merged->overflow.has_value()) {
+      return nb::make_tuple(nb::none(),
+                            std::make_unique<DecodedBatch>(
+                                core_, padding_, std::move(state_->graphs)));
+    }
+    return nb::make_tuple(core_->MergedGraphToPython(*state_->merged)[0],
+                          nb::none());
+  }
+
+ private:
+  struct State {
+    std::vector<std::string_view> inputs;
+    std::vector<tgs::DecodedGraph> graphs;
+    absl::StatusOr<tgs::MergedGraph> merged = tgs::MergedGraph();
+    absl::Notification done;
+  };
+
+  std::shared_ptr<const ParserCore> core_;
+  nb::object items_;
+  std::shared_ptr<const tgs::MergePadding> padding_;
+  std::shared_ptr<State> state_;
+  bool consumed_ = false;
+};
+
+// Parses serialized TF-GNN graph samples and merges them into padded
+// InMemoryGraphs.
+class GraphSampleMerger {
+ public:
+  GraphSampleMerger(std::shared_ptr<const ParserCore> core,
+                    tgs::MergePadding padding)
+      : core_(std::move(core)),
+        padding_(
+            std::make_shared<const tgs::MergePadding>(std::move(padding))) {}
+
+  // Starts parsing and merging a sequence of serialized graph samples in the
+  // background.
+  absl::StatusOr<std::unique_ptr<MergedParseFuture>> Submit(
+      nb::object serialized) {
+    DGF_ASSIGN_OR_RETURN(auto samples, PinSerializedSamples(serialized));
+    return std::make_unique<MergedParseFuture>(core_, std::move(samples),
+                                               padding_);
+  }
+
+ private:
+  std::shared_ptr<const ParserCore> core_;
+  std::shared_ptr<const tgs::MergePadding> padding_;
 };
 
 // Parses serialized TF-GNN graph samples into InMemoryGraphs.
@@ -409,15 +584,25 @@ class GraphSampleParser {
 
   // Starts parsing a sequence of serialized graph samples in the background.
   absl::StatusOr<std::unique_ptr<ParseFuture>> Submit(nb::object serialized) {
-    auto future = std::make_unique<ParseFuture>(core_, std::move(serialized));
-    DGF_RETURN_IF_ERROR(future->Start());
-    return future;
+    DGF_ASSIGN_OR_RETURN(auto samples, PinSerializedSamples(serialized));
+    return std::make_unique<ParseFuture>(core_, std::move(samples));
   }
 
   // Parses a sequence of serialized graph samples.
   absl::StatusOr<nb::list> Parse(nb::object serialized) {
     DGF_ASSIGN_OR_RETURN(auto future, Submit(std::move(serialized)));
     return future->Result();
+  }
+
+  // Creates a merger of graph samples. num_nodes and num_edges map the name of
+  // each padded node / edge set to its padded number of nodes / edges.
+  absl::StatusOr<std::unique_ptr<GraphSampleMerger>> CreateMerger(
+      const nb::dict& num_nodes, const nb::dict& num_edges) {
+    DGF_RETURN_IF_ERROR(core_->decoder->CheckMergeable());
+    DGF_ASSIGN_OR_RETURN(auto padding,
+                         transform::merge::CreateMergePadding(
+                             core_->decoder->schema(), num_nodes, num_edges));
+    return std::make_unique<GraphSampleMerger>(core_, std::move(padding));
   }
 
  private:
@@ -450,6 +635,30 @@ NB_MODULE(tf_graph_sample_ext, m) {
            "Waits for the parsing to be done, and returns the list of "
            "InMemoryGraphs. Can only be called once.");
 
+  nb::class_<DecodedBatch>(m, "DecodedBatch")
+      .def("__len__", &DecodedBatch::NumSamples,
+           "Gets the number of samples of the batch.")
+      .def("merge", ValueOrThrowWrapper(&DecodedBatch::Merge), nb::arg("begin"),
+           nb::arg("end"),
+           "Merges the samples [begin, end) of the batch. Returns ((merged "
+           "InMemoryGraph, node offsets), None), or (None, overflow) if the "
+           "samples do not fit in the padding. The overflow is (is node set, "
+           "set name, required number of nodes or edges, padded number of "
+           "nodes or edges).");
+
+  nb::class_<MergedParseFuture>(m, "MergedParseFuture")
+      .def("result", ValueOrThrowWrapper(&MergedParseFuture::Result),
+           "Waits for the merging to be done, and returns ((merged "
+           "InMemoryGraph, node offsets), None), or (None, DecodedBatch) if "
+           "the samples do not fit in the padding. Can only be called once.");
+
+  nb::class_<GraphSampleMerger>(m, "GraphSampleMerger")
+      .def("submit", ValueOrThrowWrapper(&GraphSampleMerger::Submit),
+           nb::arg("serialized"),
+           "Starts the parsing of a sequence of serialized graph samples and "
+           "their merging into a single padded graph in a background thread, "
+           "and returns a future.");
+
   nb::class_<GraphSampleParser>(m, "GraphSampleParser")
       .def_static("create", ValueOrThrowWrapper(GraphSampleParser::Create),
                   nb::arg("schema"), nb::arg("import_node_ids").none(),
@@ -464,7 +673,12 @@ NB_MODULE(tf_graph_sample_ext, m) {
       .def("parse", ValueOrThrowWrapper(&GraphSampleParser::Parse),
            nb::arg("serialized"),
            "Parses a sequence of serialized graph samples into a list of "
-           "InMemoryGraphs.");
+           "InMemoryGraphs.")
+      .def("create_merger",
+           ValueOrThrowWrapper(&GraphSampleParser::CreateMerger),
+           nb::arg("num_nodes"), nb::arg("num_edges"),
+           "Creates a GraphSampleMerger from the padded number of nodes / "
+           "edges of the padded node / edge sets.");
 }
 
 }  // namespace

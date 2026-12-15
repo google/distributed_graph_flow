@@ -15,6 +15,7 @@
 """Benchmarking of IO operations on in memory graphs."""
 
 import dataclasses
+import itertools
 import os
 import pickle
 from typing import override
@@ -217,6 +218,75 @@ class ReadTFGraphSamplesInMemory(benchmark_utils.Benchmark):
   def details(self) -> str:
     return (
         f"num_samples={self.num_samples} implementation={self.implementation}"
+    )
+
+
+class ReadTFGraphSampleBatchesInMemory(benchmark_utils.Benchmark):
+  """Read TF Graph samples merged into batches in memory."""
+
+  def __init__(
+      self,
+      tf_graph_samples_path: str,
+      merge_in_cpp: bool,
+      batch_size: int = 256,
+      max_batches: int = 200,
+  ):
+    """Initializes the benchmark.
+
+    Args:
+      tf_graph_samples_path: Path to the directory of TF Graph samples.
+      merge_in_cpp: If true, the samples are parsed and merged in C++. If false,
+        the samples are parsed in C++ and merged in Python.
+      batch_size: Number of samples in a batch.
+      max_batches: Maximum number of batches to read.
+    """
+    self._tf_graph_samples_path = tf_graph_samples_path
+    self._merge_in_cpp = merge_in_cpp
+    self._batch_size = batch_size
+    self._max_batches = max_batches
+    self._num_batches = -1
+    self._schema = None
+
+  @override
+  def setup(self):
+    self._schema = dgf.io.read_schema(
+        os.path.join(self._tf_graph_samples_path, "schema.json")
+    )
+
+  @override
+  def impl_name(self) -> str:
+    return "Read TF-GNN Graph sample batches"
+
+  @override
+  def run(self):
+    assert self._schema is not None
+    path = os.path.join(self._tf_graph_samples_path, "data@*.tfrecord.gz")
+    if self._merge_in_cpp:
+      batches = dgf.io.read_merged_tfgnn_graphs(
+          path, self._schema, self._batch_size, drop_remainder=True
+      )
+    else:
+      merger = dgf.transform.GraphMerger(self._schema)
+      batches = (
+          merger(list(batch))
+          for batch in itertools.batched(
+              dgf.io.read_tfgnn_graphs(path, self._schema), self._batch_size
+          )
+          if len(batch) == self._batch_size
+      )
+    self._num_batches = sum(
+        1 for _ in itertools.islice(batches, self._max_batches)
+    )
+
+  @override
+  def num_units(self) -> int:
+    return self._num_batches * self._batch_size
+
+  @override
+  def details(self) -> str:
+    return (
+        f"num_batches={self._num_batches} batch_size={self._batch_size}"
+        f" merge_in_cpp={self._merge_in_cpp}"
     )
 
 

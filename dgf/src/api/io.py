@@ -25,6 +25,7 @@ from dgf.src.io.dataset_loader_traffic import fetch_traffic_graph
 from dgf.src.io.hgraph_in_memory import read_graphai_hgraph
 
 from dgf.src.io.tf_graph_sample import read_tfgnn_graphs
+from dgf.src.io.tf_graph_sample import read_merged_tfgnn_graphs
 from dgf.src.io.tf_graph_sample import write_tfgnn_graphs
 
 

@@ -92,6 +92,15 @@ class InProcessIOTest(absltest.TestCase):
           repetitions=1,
           warmup_repetitions=0,
       )
+      for merge_in_cpp in [False, True]:
+        benchmark = in_process_io.ReadTFGraphSampleBatchesInMemory(
+            tf_graph_samples_path=tf_graph_samples_path,
+            merge_in_cpp=merge_in_cpp,
+            batch_size=2,
+        )
+        benchmarker.run(benchmark, repetitions=1, warmup_repetitions=0)
+        # The third sample does not fill a batch.
+        self.assertEqual(benchmark.num_units(), 2)
       benchmarker.run(
           in_process_io.WriteTFGraphSamplesInMemory(
               work_dir=work_dir, tf_graph_samples_path=tf_graph_samples_path
