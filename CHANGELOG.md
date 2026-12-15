@@ -10,6 +10,14 @@
 - Embed numerical features with learned periodic embeddings (PBLD) by default in
   `train_node_model`, `train_link_model`, and `train_node_embedding_model`.
   Disable with `pbld=False`.
+- Speed up the training on TF Graph Samples: The samples of a batch are parsed
+  and merged in C++, and the batches are normalized and sent to the device with
+  less overhead. Add `dgf.io.read_merged_tfgnn_graphs` to read TF Graph Samples
+  as merged batches.
+- Compute the `embedding_rank_ratio` and `target_rank_ratio` metrics of
+  `train_node_embedding_model` without SVD, which makes the training faster.
+  The effective rank is now the participation ratio of the eigenvalues of the
+  covariance matrix: The values differ from the previous entropy-based ones.
 
 ## 0.3.0
 
