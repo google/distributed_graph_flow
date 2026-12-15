@@ -855,6 +855,18 @@ class BatchTest(absltest.TestCase):
           )
       )
 
+  def test_graph_merger_missing_sentinel(self):
+    schema = gen_test_graph.generate_schema(False, False, variable_length=False)
+    # The padding edges of "e2" need sentinel nodes in "n1" and "n2".
+    with self.assertRaisesRegex(ValueError, "requires sentinel nodes"):
+      merge_lib.GraphMerger(
+          schema,
+          padding_lib.Padding(
+              node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=5)},
+              edge_sets={"e2": padding_lib.EdgeSetPadding(num_edges=7)},
+          ),
+      )
+
   def test_merge_range_sub_batches(self):
     def merge_range(begin: int, end: int) -> str:
       # Only fits 2 samples, and the sample 4 never fits.

@@ -301,6 +301,7 @@ class GraphMerger:
     self.sentinel_offset = sentinel_offset
 
     validate_padding(schema, padding)
+    self._padded_sizes = padded_sizes(schema, padding)
 
     self._has_timeseries_padding = timeseries_padding.has_timeseries_padding(
         padding
@@ -364,7 +365,6 @@ class GraphMerger:
       ]
 
     schema = self._padded_schema
-    padding = self.padding
     sentinel_offset = self.sentinel_offset
 
     # TODO(gbm): Failure / warning / crop if the padding is not enought.
@@ -402,7 +402,7 @@ class GraphMerger:
       num_real_nodes = node_offsets[-1]
       num_sentinel_nodes = 0
 
-      target_num_nodes = padded_num_nodes(padding, node_set_name)
+      target_num_nodes = self._padded_sizes.num_nodes.get(node_set_name)
 
       # Pad the nodeset with sentinel nodes if a padding configuration is
       # provided.
@@ -461,7 +461,7 @@ class GraphMerger:
       num_real_edges = edge_offsets[-1]
       num_padding = 0
 
-      target_num_edges = padded_num_edges(padding, edge_set_name)
+      target_num_edges = self._padded_sizes.num_edges.get(edge_set_name)
 
       # Pad the edgeset with sentinel edges if a padding configuration is
       # provided.
@@ -476,13 +476,6 @@ class GraphMerger:
           )
 
         # Add padding edges pointing to sentinel nodes.
-        if (
-            edge_set_schema.source not in node_set_sentinel_info
-            or edge_set_schema.target not in node_set_sentinel_info
-        ):
-          raise ValueError(
-              missing_sentinel_message(edge_set_name, edge_set_schema)
-          )
         adj_dtype = graphs[0].edge_sets[edge_set_name].adjacency.dtype
         padding_block = np.stack([
             padding_edge_endpoints(
