@@ -176,8 +176,8 @@ class SampleGeneratorFromAnything:
       batch_size.
     shuffle: Whether to shuffle the seed nodes before sampling.
     format: The format of the input graph.
-    padding: The padding strategy to use for the output graph samples. To change
-      the padding after initialization, use "set_padding".
+    padding: The padding strategy to use for the output graph samples. Can be
+      changed after initialization.
     skip_overflow_padding_error: If padding is set, the merging stage can fail
       if the "padding" is not large enough. If skip_overflow_padding_error=True,
       such batch is skipped. If skip_overflow_padding_error=False, an error is
