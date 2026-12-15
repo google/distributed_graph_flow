@@ -15,9 +15,6 @@ py_library(
     deps = [
         ":utils",
         "//dgf",
-        "//dgf/src/io:spanner_graph",
-        "//dgf/src/io:spanner_graph_in_memory",
-        "//dgf/src/io/gcp:bigquery_graph",
     ],
 )
 
