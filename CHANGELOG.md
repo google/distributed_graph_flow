@@ -7,6 +7,9 @@
 - Read several Graph Snapshots datasets with the same schema as a single one
   with the `multi` argument of `dgf.io.read_graph_snapshots`, e.g. to train a
   model on the snapshots of several graphs.
+- Embed numerical features with learned periodic embeddings (PBLD) by default in
+  `train_node_model`, `train_link_model`, and `train_node_embedding_model`.
+  Disable with `pbld=False`.
 
 ## 0.3.0
 

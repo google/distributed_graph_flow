@@ -636,6 +636,10 @@ class Metadata:
 class HParam:
   """Internal hyper-parameter of the model.
 
+  Note: The default of a new field must reproduce the models trained before the
+  field existed, since a model saved without the field is loaded with this
+  default. It can differ from the default of the training functions.
+
   Attributes:
     num_sampling_hops: The number of hops to sample neighbors for each node.
     sampling_width: The number of neighbors to sample at each hop.
@@ -667,6 +671,8 @@ class HParam:
     padding_margin: Relative margin added to observed maximum node and edge
       counts when estimating static graph padding. The margin is estimated from
       the training data and decreases with batch size.
+    pbld: Whether to embed scalar numerical features with learned periodic
+      embeddings (PBLD: Periodic-Bias-Linear-DenseNet).
   """
 
   num_sampling_hops: int = 1
@@ -690,6 +696,8 @@ class HParam:
       None
   )
   padding_margin: float = 0.1
+  # Models saved before this field existed have no PBLD.
+  pbld: bool = False
 
 
 def save_model(model: Model, path: str) -> None:

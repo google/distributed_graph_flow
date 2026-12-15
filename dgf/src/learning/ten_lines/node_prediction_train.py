@@ -194,6 +194,7 @@ def create_core_model_config(
         dropout_rate=hparams.dropout,
         num_blocks=1,
     )
+  pbld = preprocess.PBLDConfig() if hparams.pbld else None
   return CoreModelConfig(
       embbed_graph=preprocess.EmbedGraphConfig(
           feature_embedder=preprocess.EmbedFeatureSetConfig(
@@ -202,6 +203,7 @@ def create_core_model_config(
                   max_timeseries_len=max_timeseries_len,
               ),
               normalize_embeddings=normalize_embeddings,
+              pbld=pbld,
           ),
           include_node_degrees=include_node_degrees,
       ),
@@ -291,6 +293,7 @@ def train_node_model(
     message_aggregation: hetero_gnn.MessageAggregation | str | None = None,
     jumping_knowledge: bool = True,
     include_node_degrees: bool | None = None,
+    pbld: bool = True,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -405,6 +408,9 @@ def train_node_model(
     include_node_degrees: Whether to append per-relation log1p node degree
       features in EmbedGraph. If None, enabled automatically for multi-nodeset
       graphs with edges when num_sampling_hops > 0.
+    pbld: Whether to enable learned periodic embeddings (PBLD:
+      Periodic-Bias-Linear-DenseNet) for scalar numerical features in each node
+      set.
     experimental_preprocess_core_model_config: Advanced option. An optional
       callable to modify the `CoreModelConfig` before it is used to build the
       core model.
@@ -646,6 +652,7 @@ def train_node_model(
             early_stopping
         ),
         padding_margin=padding_margin,
+        pbld=pbld,
     )
 
     task = NodePredictionTask(

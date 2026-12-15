@@ -1209,6 +1209,7 @@ class LinkPredictionPredictibleModelTest(absltest.TestCase):
         verbose=3,
         num_negative_nodes=2,
         num_layers=0,
+        pbld=False,
         experimental_preprocess_core_model_config=preprocess_core_model_config,
     )
 
@@ -3156,6 +3157,47 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
     self.assertEqual(eval_a.mrr, eval_b.mrr)
     self.assertEqual(eval_a.auc, eval_b.auc)
 
+  def test_pbld_default_and_disabled(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=100, num_nodes_b=100, num_categorical_values=4
+    )
+
+    def train(**kwargs):
+      return link_prediction_train.train_link_model(
+          graph=graph,
+          schema=schema,
+          target_edgeset="A_to_B",
+          num_train_steps=2,
+          valid_every_n_steps=2,
+          batch_size=4,
+          num_negative_nodes=2,
+          sampling_width=3,
+          num_sampling_hops=1,
+          num_layers=1,
+          node_embedding_dim=8,
+          fast_compile=True,
+          verbose=0,
+          **kwargs,
+      )
+
+    pbld_model = train()
+    no_pbld_model = train(pbld=False)
+    self.assertTrue(pbld_model.data().hparams.pbld)
+    self.assertIsNotNone(
+        pbld_model.data().core_model_config.encoder_config.embbed_graph.feature_embedder.pbld
+    )
+    self.assertFalse(no_pbld_model.data().hparams.pbld)
+    self.assertIsNone(
+        no_pbld_model.data().core_model_config.encoder_config.embbed_graph.feature_embedder.pbld
+    )
+    self.assertIn(
+        "pbld",
+        str(jax.tree_util.tree_structure(pbld_model.data().model_params)),
+    )
+    self.assertNotIn(
+        "pbld",
+        str(jax.tree_util.tree_structure(no_pbld_model.data().model_params)),
+    )
 
 if __name__ == "__main__":
   absltest.main()
