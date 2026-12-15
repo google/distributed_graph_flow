@@ -25,9 +25,12 @@ from dgf.src.io import jax as jax_io_lib
 from dgf.src.io import tf_graph_sample
 from dgf.src.learning.ten_lines import node_prediction_dataset
 from dgf.src.sampling import config as sampling_config_lib
+from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
+import jax
 import numpy as np
 
 
@@ -93,6 +96,61 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
       num_graphs += len(merge_offset["n1"]) - 1
     self.assertEqual(num_batches, 1)
     self.assertEqual(num_graphs, 2)
+
+  def test_generate_jax_with_cached_features(self):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset()
+    # All the neighbors are sampled, so that the samples are deterministic.
+    sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="N1", num_hops=2, hop_width=10000, reverse=True
+        ),
+        schema,
+    )
+
+    def generate_batches(cache_features: bool, cache_device: str) -> tuple[
+        list[tuple[in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray]]],
+        schema_lib.GraphSchema,
+    ]:
+      preparator = node_prediction_dataset.GNNDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          sampling_plan=sampling_plan,
+          batch_size=8,
+          drop_remainder=True,
+          shuffle=False,
+          cache_normalized_features=cache_features,
+          cache_normalized_features_device=cache_device,  # pyrefly: ignore[bad-argument-type]
+      )
+      preparator.prepare()
+      self.assertEqual(preparator.cache_normalized_features, cache_features)
+      batches = [
+          (
+              jax_io_lib.jax_graph_to_graph(jax_graph),
+              {name: np.asarray(value) for name, value in offsets.items()},
+          )
+          for jax_graph, offsets in preparator.generate_jax()
+      ]
+      return batches, preparator.get_live().normalizer.output_schema()
+
+    host_batches, normalized_schema = generate_batches(True, "host")
+    device_batches, _ = generate_batches(True, "device")
+    test_util.assert_are_equal(self, host_batches, device_batches)
+
+    # The cached features give the same batches as normalizing each batch,
+    # except for the features of the padding nodes.
+    expected_batches, _ = generate_batches(False, "host")
+    self.assertLen(expected_batches, 12)
+    for (batch, offsets), (expected_batch, expected_offsets) in zip(
+        host_batches, expected_batches, strict=True
+    ):
+      test_util.assert_are_equal(self, offsets, expected_offsets)
+      test_util.assert_are_equal(
+          self,
+          merge_lib.remove_padding_sentinels(batch, normalized_schema, offsets),
+          merge_lib.remove_padding_sentinels(
+              expected_batch, normalized_schema, expected_offsets
+          ),
+      )
 
   def test_in_memory_temporal_graph(self):
     graph, schema = gen_test_graph.generate_temporal_in_memory_graph(False)
@@ -722,6 +780,93 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
     # Padding statistics still account for all 67 sampled n1 nodes (67 + 64
     # margin = 131, rounded up to multiple of 128 -> 256, vs 128 if seed-only).
     self.assertEqual(live.padding.node_sets["n1"].num_nodes, 256)
+
+
+class AttachFeaturesTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(("Host", False), ("Device", True))
+  def test_attach_features_from_jax_graph_and_cast_to_jax(self, graph_in_jax):
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                features={
+                    "f1": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+                    "f2": np.array([5, 6], dtype=np.int32),
+                },
+                num_nodes=2,
+            ),
+            "n2": in_memory_graph_lib.InMemoryNodeSet(
+                features={"f3": np.array([7.0, 8.0, 9.0], dtype=np.float32)},
+                num_nodes=3,
+            ),
+        },
+        edge_sets={},
+    )
+    sample = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                features={"#idx": np.array([1, 0, 1])}, num_nodes=3
+            ),
+            "n2": in_memory_graph_lib.InMemoryNodeSet(
+                features={"#idx": np.array([2])}, num_nodes=1
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 2], [0, 0]]), features={}
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[1], [2]]), features={}
+            ),
+        },
+    )
+    offsets = {"n1": np.array([0, 2, 3]), "n2": np.array([0, 1, 1])}
+
+    jax_sample, jax_offsets = (
+        node_prediction_dataset.attach_features_from_jax_graph_and_cast_to_jax(
+            jax_io_lib.graph_to_jax_graph(graph) if graph_in_jax else graph,
+            sample,
+            offsets,
+        )
+    )
+
+    test_util.assert_are_equal(
+        self,
+        jax_io_lib.jax_graph_to_graph(jax_sample),
+        in_memory_graph_lib.InMemoryGraph(
+            node_sets={
+                "n1": in_memory_graph_lib.InMemoryNodeSet(
+                    features={
+                        "f1": np.array(
+                            [[3.0, 4.0], [1.0, 2.0], [3.0, 4.0]],
+                            dtype=np.float32,
+                        ),
+                        "f2": np.array([6, 5, 6], dtype=np.int32),
+                    },
+                    num_nodes=3,
+                ),
+                "n2": in_memory_graph_lib.InMemoryNodeSet(
+                    features={"f3": np.array([9.0], dtype=np.float32)},
+                    num_nodes=1,
+                ),
+            },
+            edge_sets={
+                "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                    adjacency=np.array([[0, 2], [0, 0]], dtype=np.int32),
+                    features={},
+                ),
+                "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                    adjacency=np.array([[1], [2]], dtype=np.int32),
+                    features={},
+                ),
+            },
+        ),
+    )
+    self.assertEqual(list(jax_offsets), ["n1", "n2"])
+    np.testing.assert_array_equal(jax_offsets["n1"], [0, 2, 3])
+    np.testing.assert_array_equal(jax_offsets["n2"], [0, 1, 1])
+    for array in jax.tree.leaves((jax_sample, jax_offsets)):
+      self.assertIsInstance(array, jax.Array)
 
 
 class RepeatToBatchSizeTest(absltest.TestCase):

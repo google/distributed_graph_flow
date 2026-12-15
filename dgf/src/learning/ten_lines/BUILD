@@ -687,9 +687,12 @@ py_test(
         "//dgf/src/io:jax",
         "//dgf/src/io:tf_graph_sample",
         "//dgf/src/sampling:config",
+        "//dgf/src/transform:merge",
         "//dgf/src/transform:normalize",
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:test_util",
         "//dgf/src/validate:in_memory_graph",
+        # jax dep,
         # numpy dep,
     ],
 )

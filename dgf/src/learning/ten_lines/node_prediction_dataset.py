@@ -19,6 +19,7 @@ graph samples for node prediction.
 """
 
 from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Mapping
 import dataclasses
 import itertools
 from typing import Literal
@@ -531,20 +532,12 @@ class GNNDatasetPreparator:
     )
 
     for sample, merge_offsets in live.sample_generator.batch_iterator():
-
       if self.cache_normalized_features:
-        if live.normalized_jax_graph:
-          # The normalized features are already in jax format.
-          jax_normalized_sample = (
-              attach_features_from_jax_graph_and_cast_to_jax(
-                  live.normalized_jax_graph, sample
-              )
-          )
-        else:
-          # The normalized features in numpy format, and should be casted.
-          jax_normalized_sample = attach_features_from_jax_graph_and_cast_to_jax(
-              live.normalized_graph, sample  # pyrefly: ignore[bad-argument-type]
-          )
+        normalized_graph = live.normalized_jax_graph or live.normalized_graph
+        assert normalized_graph is not None
+        yield attach_features_from_jax_graph_and_cast_to_jax(
+            normalized_graph, sample, merge_offsets
+        )
       else:
         normalized_sample = _normalize_batch_sample(
             sample=sample,
@@ -555,14 +548,9 @@ class GNNDatasetPreparator:
             timestamp_feature=timestamp_feature,
         )
         # The arrays of the batch are not modified after this point.
-        jax_normalized_sample = jax_lib.graph_to_jax_graph(
-            normalized_sample, may_alias=True
+        yield jax_lib.graph_and_arrays_to_jax(
+            normalized_sample, merge_offsets, may_alias=True
         )
-
-      jax_merge_offsets = jax_lib.arrays_to_jax(
-          list(merge_offsets.values()), may_alias=True
-      )
-      yield jax_normalized_sample, dict(zip(merge_offsets, jax_merge_offsets))
 
 
 def _get_target_nodeset_and_timestamp_feature(
@@ -630,39 +618,88 @@ def attach_features_from_jax_graph_and_cast_to_jax(
         in_memory_graph_lib.InMemoryGraph | jax_in_memory_graph.JaxInMemoryGraph
     ),
     sample: in_memory_graph_lib.InMemoryGraph,
-) -> jax_in_memory_graph.JaxInMemoryGraph:
-  """Similar but more efficient than attach_features_from_numpy_graph + optional graph_to_jax_graph."""
+    arrays: Mapping[str, np.ndarray],
+) -> tuple[jax_in_memory_graph.JaxInMemoryGraph, dict[str, jax.Array]]:
+  """Attaches the features of graph to sample, and converts the result to JAX.
 
-  jax_node_sets = {}
-  for node_set_name, node_set in sample.node_sets.items():
-    node_idxs = node_set.features["#idx"]
-    features = graph.node_sets[node_set_name].features
+  Similar but more efficient than attach_features_from_numpy_graph followed by
+  graph_to_jax_graph: The node indices, the adjacencies and the extra arrays are
+  sent to the device in a single transfer, and the features of a JAX graph are
+  gathered on the device.
 
-    if isinstance(graph, jax_in_memory_graph.JaxInMemoryGraph):
-      node_idxs = jax.numpy.asarray(node_idxs)
-      gathered_features = jax_common_lib.jit_gather_features(
-          features, node_idxs
-      )
-    else:
-      gathered_features = {
-          feature_name: jax.numpy.asarray(feature_value[node_idxs])
-          for feature_name, feature_value in features.items()
-      }
+  Args:
+    graph: The graph containing the features.
+    sample: A sample of graph, with the indices of its nodes in graph.
+    arrays: Extra arrays to convert to JAX e.g. the node offsets of sample.
 
-    jax_node_sets[node_set_name] = jax_in_memory_graph.JaxInMemoryNodeSet(
-        features=gathered_features,
-        num_nodes=node_set.num_nodes,
+  Returns:
+    The sample with its features, and the extra arrays, in JAX.
+  """
+  if not isinstance(graph, jax_in_memory_graph.JaxInMemoryGraph):
+    # The features are gathered on the host.
+    gathered_sample = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            node_set_name: in_memory_graph_lib.InMemoryNodeSet(
+                features={
+                    feature_name: feature_value[node_set.features["#idx"]]
+                    for feature_name, feature_value in graph.node_sets[
+                        node_set_name
+                    ].features.items()
+                },
+                num_nodes=node_set.num_nodes,
+            )
+            for node_set_name, node_set in sample.node_sets.items()
+        },
+        edge_sets={
+            edge_set_name: in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=edge_set.adjacency, features={}
+            )
+            for edge_set_name, edge_set in sample.edge_sets.items()
+        },
+    )
+    return jax_lib.graph_and_arrays_to_jax(
+        gathered_sample, arrays, may_alias=False
     )
 
-  jax_edge_sets = {}
-  for edge_set_name, edge_set in sample.edge_sets.items():
-    jax_adjacency = jax.numpy.asarray(edge_set.adjacency)
-    jax_edge_sets[edge_set_name] = jax_in_memory_graph.JaxInMemoryEdgeSet(
-        adjacency=jax_adjacency
-    )
-
-  return jax_in_memory_graph.JaxInMemoryGraph(
-      node_sets=jax_node_sets, edge_sets=jax_edge_sets
+  num_node_sets = len(sample.node_sets)
+  num_edge_sets = len(sample.edge_sets)
+  jax_arrays = jax_lib.arrays_to_jax(
+      [
+          *(
+              node_set.features["#idx"]
+              for node_set in sample.node_sets.values()
+          ),
+          *(edge_set.adjacency for edge_set in sample.edge_sets.values()),
+          *arrays.values(),
+      ],
+      may_alias=False,
+  )
+  features = jax_common_lib.jit_gather_node_set_features(
+      {
+          node_set_name: graph.node_sets[node_set_name].features
+          for node_set_name in sample.node_sets
+      },
+      dict(zip(sample.node_sets, jax_arrays[:num_node_sets])),
+  )
+  jax_sample = jax_in_memory_graph.JaxInMemoryGraph(
+      node_sets={
+          node_set_name: jax_in_memory_graph.JaxInMemoryNodeSet(
+              features=features[node_set_name], num_nodes=node_set.num_nodes
+          )
+          for node_set_name, node_set in sample.node_sets.items()
+      },
+      edge_sets={
+          edge_set_name: jax_in_memory_graph.JaxInMemoryEdgeSet(
+              adjacency=adjacency
+          )
+          for edge_set_name, adjacency in zip(
+              sample.edge_sets,
+              jax_arrays[num_node_sets : num_node_sets + num_edge_sets],
+          )
+      },
+  )
+  return jax_sample, dict(
+      zip(arrays, jax_arrays[num_node_sets + num_edge_sets :])
   )
 
 

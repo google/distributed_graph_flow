@@ -134,6 +134,27 @@ def jit_gather_features(
   return {k: v[node_idxs] for k, v in features.items()}
 
 
+@jax.jit
+def jit_gather_node_set_features(
+    features: dict[str, dict[str, jax.Array]], node_idxs: dict[str, jax.Array]
+) -> dict[str, dict[str, jax.Array]]:
+  """Gathers the features of several node sets in a single device computation.
+
+  Args:
+    features: The feature arrays of each node set.
+    node_idxs: The node indices to gather in each node set.
+
+  Returns:
+    The gathered feature arrays of each node set of node_idxs.
+  """
+  return {
+      node_set_name: jit_gather_features(
+          features[node_set_name], node_set_node_idxs
+      )
+      for node_set_name, node_set_node_idxs in node_idxs.items()
+  }
+
+
 class ArchitectureProvider(abc.ABC):
   """Abstract class that provides neural net architecture information."""
 

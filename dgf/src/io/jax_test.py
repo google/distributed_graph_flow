@@ -148,6 +148,25 @@ class JaxTest(parameterized.TestCase):
     self.assertEmpty(jax_graph.node_sets["n"].features)
 
   @parameterized.parameters(False, True)
+  def test_graph_and_arrays_to_jax(self, may_alias):
+    in_memory_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False
+    )
+    del in_memory_graph.node_sets["n1"].features["f1"]
+    arrays = {"b": np.array([1, 2]), "a": np.array([3.5], dtype=np.float64)}
+    jax_graph, jax_arrays = jax_lib.graph_and_arrays_to_jax(
+        in_memory_graph, arrays, may_alias=may_alias
+    )
+    test_util.assert_are_equal(
+        self, jax_graph, jax_lib.graph_to_jax_graph(in_memory_graph)
+    )
+    self.assertEqual(list(jax_arrays), ["b", "a"])
+    self.assertEqual(jax_arrays["b"].dtype, jnp.int32)
+    np.testing.assert_array_equal(jax_arrays["b"], [1, 2])
+    self.assertEqual(jax_arrays["a"].dtype, jnp.float32)
+    np.testing.assert_array_equal(jax_arrays["a"], [3.5])
+
+  @parameterized.parameters(False, True)
   def test_arrays_to_jax(self, may_alias):
     jax_array = jnp.array([1, 2])
     arrays = jax_lib.arrays_to_jax(

@@ -14,7 +14,7 @@
 
 """Conversion to JAX related graph objects."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
@@ -47,6 +47,47 @@ def arrays_to_jax(arrays: Sequence[Any], may_alias: bool) -> list[jax.Array]:
   ])
 
 
+def _graph_arrays(
+    src: (
+        in_memory_graph_lib.InMemoryGraph
+        | tf_in_memory_graph_lib.TFInMemoryGraph
+    ),
+) -> list[Any]:
+  """Lists the arrays of a graph: Node features, then edge adjacencies and features."""
+  arrays = []
+  for node_set in src.node_sets.values():
+    arrays.extend(node_set.features.values())
+  for edge_set in src.edge_sets.values():
+    arrays.append(edge_set.adjacency)
+    arrays.extend(edge_set.features.values())
+  return arrays
+
+
+def _graph_from_arrays(
+    src: (
+        in_memory_graph_lib.InMemoryGraph
+        | tf_in_memory_graph_lib.TFInMemoryGraph
+    ),
+    arrays: Iterator[Any],
+) -> jax_in_memory_graph_lib.JaxInMemoryGraph:
+  """Builds a graph like src from arrays, consumed in the order of _graph_arrays."""
+  node_sets = {}
+  for node_set_name, node_set in src.node_sets.items():
+    node_sets[node_set_name] = jax_in_memory_graph_lib.JaxInMemoryNodeSet(
+        features=dict(zip(node_set.features, arrays)),
+        num_nodes=node_set.num_nodes,
+    )
+  edge_sets = {}
+  for edge_set_name, edge_set in src.edge_sets.items():
+    edge_sets[edge_set_name] = jax_in_memory_graph_lib.JaxInMemoryEdgeSet(
+        adjacency=next(arrays),
+        features=dict(zip(edge_set.features, arrays)),
+    )
+  return jax_in_memory_graph_lib.JaxInMemoryGraph(
+      node_sets=node_sets, edge_sets=edge_sets
+  )
+
+
 def graph_to_jax_graph(
     src: (
         in_memory_graph_lib.InMemoryGraph
@@ -70,33 +111,35 @@ def graph_to_jax_graph(
   """
   # TODO(gbm): Add control for the device placement of features and adjacencies.
 
-  arrays = []
-  for node_set in src.node_sets.values():
-    arrays.extend(node_set.features.values())
-  for edge_set in src.edge_sets.values():
-    arrays.append(edge_set.adjacency)
-    arrays.extend(edge_set.features.values())
+  arrays = _graph_arrays(src)
   if cast_arrays:
     arrays = arrays_to_jax(arrays, may_alias)
+  return _graph_from_arrays(src, iter(arrays))
 
-  # The arrays are consumed in the order they were listed.
-  next_arrays = iter(arrays)
-  jax_node_sets = {}
-  for node_set_name, node_set in src.node_sets.items():
-    jax_node_sets[node_set_name] = jax_in_memory_graph_lib.JaxInMemoryNodeSet(
-        features=dict(zip(node_set.features, next_arrays)),
-        num_nodes=node_set.num_nodes,
-    )
-  jax_edge_sets = {}
-  for edge_set_name, edge_set in src.edge_sets.items():
-    jax_edge_sets[edge_set_name] = jax_in_memory_graph_lib.JaxInMemoryEdgeSet(
-        adjacency=next(next_arrays),
-        features=dict(zip(edge_set.features, next_arrays)),
-    )
 
-  return jax_in_memory_graph_lib.JaxInMemoryGraph(
-      node_sets=jax_node_sets, edge_sets=jax_edge_sets
+def graph_and_arrays_to_jax(
+    src: in_memory_graph_lib.InMemoryGraph,
+    arrays: Mapping[str, Any],
+    may_alias: bool,
+) -> tuple[jax_in_memory_graph_lib.JaxInMemoryGraph, dict[str, jax.Array]]:
+  """Converts a graph and a dictionary of arrays to JAX in a single transfer.
+
+  Faster than calling graph_to_jax_graph and arrays_to_jax, e.g. to convert a
+  batch and its node offsets.
+
+  Args:
+    src: The source graph to convert.
+    arrays: The arrays to convert.
+    may_alias: See arrays_to_jax.
+
+  Returns:
+    The JAX in-memory graph and the JAX arrays.
+  """
+  jax_arrays = iter(
+      arrays_to_jax([*_graph_arrays(src), *arrays.values()], may_alias)
   )
+  jax_graph = _graph_from_arrays(src, jax_arrays)
+  return jax_graph, dict(zip(arrays, jax_arrays))
 
 
 def jax_graph_to_graph(
