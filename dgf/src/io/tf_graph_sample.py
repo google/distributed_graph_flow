@@ -988,6 +988,9 @@ def _parse_tfgnn_graphs_cpp(
     import_node_ids: str | None,
     import_edge_ids: str | None,
     num_threads: int,
+    preprocess_serialized_examples: (
+        Callable[[Sequence[bytes]], Sequence[bytes]] | None
+    ) = None,
 ) -> Iterator[in_memory_graph.InMemoryGraph]:
   """Parses serialized TF GNN Graph Samples with the C++ parser."""
   parser = create_tfgnn_graph_parser(
@@ -1000,7 +1003,10 @@ def _parse_tfgnn_graphs_cpp(
   # Batches being parsed in the background, in order.
   futures = collections.deque()
   for batch in dataset:
-    futures.append(parser.submit(batch.numpy().tolist()))
+    raw_batch = batch.numpy().tolist()
+    if preprocess_serialized_examples is not None:
+      raw_batch = preprocess_serialized_examples(raw_batch)
+    futures.append(parser.submit(raw_batch))
     if len(futures) >= _CPP_NUM_BATCHES_IN_FLIGHT:
       yield from futures.popleft().result()
   while futures:
@@ -1020,6 +1026,9 @@ def read_tfgnn_graphs(
     implementation: ReadImplementation | str = ReadImplementation.AUTO,
     deterministic: bool = False,
     num_threads: int | None = None,
+    preprocess_serialized_examples: (
+        Callable[[Sequence[bytes]], Sequence[bytes]] | None
+    ) = None,
 ) -> Generator[in_memory_graph.InMemoryGraph, None, None]:
   """Reads a set of in-memory graphs from disk stored as TF Examples.
 
@@ -1066,6 +1075,8 @@ def read_tfgnn_graphs(
       when the files are read from a remote file system with a variable latency.
     num_threads: Number of threads used by the C++ parser. If None, uses min(8,
       number of CPUs). Ignored by the Python implementation.
+    preprocess_serialized_examples: Optional callable applied to each batch of
+      serialized tf.train.Example bytes before parsing.
 
   Yields:
     The `InMemoryGraph`s.
@@ -1085,6 +1096,25 @@ def read_tfgnn_graphs(
   )
 
   if implementation == ReadImplementation.PYTHON:
+    if preprocess_serialized_examples is not None:
+
+      def _preprocess_batch(batch_tensor):
+        return tf.constant(
+            list(preprocess_serialized_examples(batch_tensor.numpy().tolist())),
+            dtype=tf.string,
+        )
+
+      dataset = (
+          dataset.batch(_CPP_BATCH_SIZE)
+          .map(
+              lambda b: tf.ensure_shape(
+                  tf.py_function(_preprocess_batch, [b], tf.string), [None]
+              ),
+              num_parallel_calls=tf.data.AUTOTUNE,
+              deterministic=deterministic,
+          )
+          .unbatch()
+      )
     yield from _parse_tfgnn_graphs_python(
         dataset, schema, import_node_ids, import_edge_ids, deterministic
     )
@@ -1095,6 +1125,7 @@ def read_tfgnn_graphs(
         import_node_ids,
         import_edge_ids,
         _cpp_num_threads(num_threads),
+        preprocess_serialized_examples=preprocess_serialized_examples,
     )
   else:
     raise ValueError(f"Unsupported implementation: {implementation}")

@@ -17,7 +17,8 @@
 Takes a training dataset and return a model (node_prediction_model).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import dataclasses
 import itertools
 import os
 import textwrap
@@ -65,6 +66,33 @@ NodePredictionModel = node_prediction_model.NodePredictionModel
 ModelData = node_prediction_model.ModelData
 TrainingStats = node_prediction_model.TrainingStats
 CoreModelConfig = node_prediction_core_model.CoreModelConfig
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ExperimentalTrainNodeModel:
+  """Experimental hooks for train_node_model.
+
+  Attributes:
+    preprocess_core_model_config: Optional callable to modify the core model
+      config before model instantiation.
+    preprocess_train_graph: Optional callable applied to each training graph
+      sample before merging and normalization (for example, data augmentation).
+    preprocess_serialized_examples: Optional callable applied to each batch of
+      serialized tf.train.Example bytes before parsing (for PATH_TF_SAMPLE_*
+      formats).
+  """
+
+  preprocess_core_model_config: (
+      Callable[[CoreModelConfig], CoreModelConfig] | None
+  ) = None
+  preprocess_train_graph: (
+      Callable[[in_memory_graph.InMemoryGraph], in_memory_graph.InMemoryGraph]
+      | None
+  ) = None
+  preprocess_serialized_examples: (
+      Callable[[Sequence[bytes]], Sequence[bytes]] | None
+  ) = None
+
 
 # Range of the automatic batch size. See common.select_batch_size.
 _AUTO_BATCH_SIZE_RANGE = (64, 128)
@@ -294,6 +322,7 @@ def train_node_model(
     jumping_knowledge: bool = True,
     include_node_degrees: bool | None = None,
     pbld: bool = True,
+    experimental: ExperimentalTrainNodeModel | None = None,
     experimental_preprocess_core_model_config: (
         Callable[[CoreModelConfig], CoreModelConfig] | None
     ) = None,
@@ -411,9 +440,10 @@ def train_node_model(
     pbld: Whether to enable learned periodic embeddings (PBLD:
       Periodic-Bias-Linear-DenseNet) for scalar numerical features in each node
       set.
-    experimental_preprocess_core_model_config: Advanced option. An optional
-      callable to modify the `CoreModelConfig` before it is used to build the
-      core model.
+    experimental: Optional experimental hooks for customizing training. See
+      ExperimentalTrainNodeModel.
+    experimental_preprocess_core_model_config: Deprecated. Use
+      experimental.preprocess_core_model_config instead.
     cache_normalized_features: If True, pre-compute the normalized features
       during the preparation stage instead of computing them on the fly in the
       generator. This option can speed up data generation/training but increases
@@ -485,6 +515,22 @@ def train_node_model(
   with log.capture_logs() as captured_logs:
 
     common.check_random_seed(random_seed)
+
+    if (
+        experimental_preprocess_core_model_config is not None
+        and experimental is not None
+        and experimental.preprocess_core_model_config is not None
+    ):
+      raise ValueError(
+          "Cannot set both experimental_preprocess_core_model_config and"
+          " experimental.preprocess_core_model_config."
+      )
+    preprocess_core_model_config = (
+        experimental.preprocess_core_model_config
+        if experimental is not None
+        and experimental.preprocess_core_model_config is not None
+        else experimental_preprocess_core_model_config
+    )
 
     if fast_compile:
       common.enable_fast_compile()
@@ -692,6 +738,16 @@ def train_node_model(
             padding_margin=hparams.padding_margin,
             target_column=task.target_column,
             text_embedder=text_embedder,
+            preprocess_train_graph=(
+                experimental.preprocess_train_graph
+                if experimental is not None
+                else None
+            ),
+            preprocess_serialized_examples=(
+                experimental.preprocess_serialized_examples
+                if experimental is not None
+                else None
+            ),
         )
     normalized_schema = train_dataset.generated_schema()
 
@@ -816,10 +872,8 @@ def train_node_model(
         jumping_knowledge=jumping_knowledge,
         include_node_degrees=effective_include_node_degrees,
     )
-    if experimental_preprocess_core_model_config is not None:
-      core_model_config = experimental_preprocess_core_model_config(
-          core_model_config
-      )
+    if preprocess_core_model_config is not None:
+      core_model_config = preprocess_core_model_config(core_model_config)
 
     if verbose >= 2:
       log.info(
