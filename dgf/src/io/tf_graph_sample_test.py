@@ -912,6 +912,40 @@ class ReadTfgnnGraphsImplementationTest(parameterized.TestCase):
     del futures
     parser.submit([serialized] * 100)
 
+  @parameterized.parameters("python", "cpp")
+  def test_preprocess_serialized_examples(self, implementation):
+    schema = gen_test_graph.generate_schema(variable_length=False)
+    graph = gen_test_graph.generate_in_memory_graph(variable_length=False)
+    serialized = tf_graph_sample.graph_to_tfgnn_graph(
+        graph, schema
+    ).SerializeToString()
+
+    path = os.path.join(self.create_tempdir().full_path, "samples.tfrecord.gz")
+    with tf.io.TFRecordWriter(
+        path, options=tf.io.TFRecordOptions(compression_type="GZIP")
+    ) as writer:
+      writer.write(b"raw_0")
+      writer.write(b"raw_1")
+
+    seen: list[bytes] = []
+
+    def preprocess(batch):
+      seen.extend(batch)
+      return [serialized for _ in batch]
+
+    graphs = list(
+        tf_graph_sample.read_tfgnn_graphs(
+            path,
+            schema,
+            implementation=implementation,
+            preprocess_serialized_examples=preprocess,
+        )
+    )
+    self.assertEqual(seen, [b"raw_0", b"raw_1"])
+    self.assertLen(graphs, 2)
+    for parsed in graphs:
+      test_util.assert_are_equal(self, parsed, graph)
+
 
 def _static_shape_schema() -> schema_lib.GraphSchema:
   """Creates a schema with all the feature formats and many static shapes."""
