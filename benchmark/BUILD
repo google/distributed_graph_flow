@@ -194,6 +194,7 @@ py_test(
         ":training_input",
         ":utils",
         # absl/testing:absltest dep,
+        # absl/testing:parameterized dep,
         "//dgf",
         "//dgf/src/learning/ten_lines:node_prediction_dataset",
         "//dgf/src/util:gen_test_graph",

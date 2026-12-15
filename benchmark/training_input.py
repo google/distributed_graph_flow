@@ -31,8 +31,10 @@ class Stage(enum.Enum):
   """Last stage of the generation of a batch.
 
   Attributes:
-    MERGE: Reads the graph samples and merges them into padded batches.
-    NORMALIZE: MERGE, then normalizes the features.
+    MERGE: Generates the graph samples (read from disk or sampled from a graph)
+      and merges them into padded batches.
+    NORMALIZE: MERGE, then normalizes the features. Not available if the
+      normalized features of the graph are cached on the device.
     TO_JAX: NORMALIZE, then converts the batches to JAX.
   """
 
@@ -42,25 +44,29 @@ class Stage(enum.Enum):
 
 
 def prepare_dataset(
-    samples_path: str,
+    graph: common.Graph,
     schema: schema_lib.GraphSchema,
     target_nodeset: str,
     batch_size: int,
+    cache_normalized_features: bool,
 ) -> node_prediction_dataset.GNNDatasetPreparator:
-  """Prepares the training dataset of a node model on TF Graph samples.
+  """Prepares the training dataset of a node model.
 
   Args:
-    samples_path: Sharded path to the TF Graph samples.
-    schema: Schema of the samples.
+    graph: The training graph e.g. an in-memory graph, or a sharded path to TF
+      Graph samples.
+    schema: Schema of the graph.
     target_nodeset: Node set of the seed nodes of the samples.
     batch_size: Number of samples in a batch.
+    cache_normalized_features: Whether to normalize the features of an in-memory
+      graph once, and to keep them on the device. See train_node_model.
 
   Returns:
     The training dataset, as prepared by the node trainers.
   """
   hparams = common.HParam()
   train_dataset, _ = node_prediction_dataset.prepare_datasets(
-      graph=samples_path,
+      graph=graph,
       valid_graph=None,
       schema=schema,
       target_nodeset=target_nodeset,
@@ -78,13 +84,23 @@ def prepare_dataset(
       edgeset_timestamp_features={},
       num_valid_steps=None,
       cache_valid_dataset=False,
-      cache_normalized_features=False,
-      cache_normalized_features_device="host",
+      cache_normalized_features=cache_normalized_features,
+      cache_normalized_features_device="device",
       sampling_plan=None,
       padding_margin=hparams.padding_margin,
       text_embedder="nnlm-en-dim128",
   )
   return train_dataset
+
+
+def available_stages(
+    dataset: node_prediction_dataset.GNNDatasetPreparator,
+) -> list[Stage]:
+  """Lists the stages of the generation of the batches of a dataset."""
+  if dataset.cache_normalized_features:
+    # The features are gathered on the device from the normalized graph.
+    return [Stage.MERGE, Stage.TO_JAX]
+  return [Stage.MERGE, Stage.NORMALIZE, Stage.TO_JAX]
 
 
 def generate_batches(

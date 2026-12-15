@@ -15,6 +15,7 @@
 import os
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import dgf
 from dgf.benchmark import training_input
 from dgf.benchmark import utils as benchmark_utils
@@ -24,7 +25,7 @@ import jax
 import numpy as np
 
 
-class TrainingInputTest(absltest.TestCase):
+class TrainingInputTest(parameterized.TestCase):
 
   def _prepare_dataset(self) -> node_prediction_dataset.GNNDatasetPreparator:
     """Prepares the training dataset of 40 samples, in batches of 4."""
@@ -37,7 +38,11 @@ class TrainingInputTest(absltest.TestCase):
         (graph for _ in range(40)), samples_path, schema=schema
     )
     return training_input.prepare_dataset(
-        samples_path, schema, target_nodeset="n1", batch_size=4
+        samples_path,
+        schema,
+        target_nodeset="n1",
+        batch_size=4,
+        cache_normalized_features=False,
     )
 
   def test_base(self):
@@ -87,6 +92,36 @@ class TrainingInputTest(absltest.TestCase):
         training_input.generate_batches(dataset, training_input.Stage.TO_JAX)
     )
     self.assertNotIn("f3", graph.node_sets["n2"].features)
+    for array in jax.tree.leaves((graph, offsets)):
+      self.assertIsInstance(array, jax.Array)
+
+  @parameterized.parameters(False, True)
+  def test_in_memory_graph(self, cache_normalized_features):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset()
+    dataset = training_input.prepare_dataset(
+        graph,
+        schema,
+        target_nodeset="N1",
+        batch_size=4,
+        cache_normalized_features=cache_normalized_features,
+    )
+    stages = training_input.available_stages(dataset)
+    self.assertEqual(
+        training_input.Stage.NORMALIZE in stages, not cache_normalized_features
+    )
+
+    benchmarker = benchmark_utils.Benchmarker()
+    for stage in stages:
+      benchmark = training_input.GenerateTrainingBatches(
+          dataset, stage, num_batches=3, num_warmup_batches=1
+      )
+      benchmarker.run(benchmark, repetitions=1, warmup_repetitions=0)
+      self.assertEqual(benchmark.num_units(), 3)
+
+    graph, offsets = next(
+        training_input.generate_batches(dataset, training_input.Stage.TO_JAX)
+    )
+    self.assertLen(offsets["N1"], 5)
     for array in jax.tree.leaves((graph, offsets)):
       self.assertIsInstance(array, jax.Array)
 
