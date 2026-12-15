@@ -554,10 +554,15 @@ class GNNDatasetPreparator:
             target_nodeset=target_nodeset,
             timestamp_feature=timestamp_feature,
         )
-        jax_normalized_sample = jax_lib.graph_to_jax_graph(normalized_sample)
+        # The arrays of the batch are not modified after this point.
+        jax_normalized_sample = jax_lib.graph_to_jax_graph(
+            normalized_sample, may_alias=True
+        )
 
-      jax_merge_offsets = {k: jnp.asarray(v) for k, v in merge_offsets.items()}
-      yield jax_normalized_sample, jax_merge_offsets
+      jax_merge_offsets = jax_lib.arrays_to_jax(
+          list(merge_offsets.values()), may_alias=True
+      )
+      yield jax_normalized_sample, dict(zip(merge_offsets, jax_merge_offsets))
 
 
 def _get_target_nodeset_and_timestamp_feature(
