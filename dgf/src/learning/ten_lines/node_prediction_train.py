@@ -77,6 +77,10 @@ class ExperimentalTrainNodeModel:
       config before model instantiation.
     preprocess_train_graph: Optional callable applied to each training graph
       sample before merging and normalization (for example, data augmentation).
+    preprocess_train_merged_graph: Optional callable applied to each merged
+      training graph batch (receiving the merged graph and node merge offsets)
+      before normalization. Unlike preprocess_train_graph, this keeps the fast
+      fused C++ read-and-merge path enabled.
     preprocess_serialized_examples: Optional callable applied to each batch of
       serialized tf.train.Example bytes before parsing (for PATH_TF_SAMPLE_*
       formats).
@@ -87,6 +91,13 @@ class ExperimentalTrainNodeModel:
   ) = None
   preprocess_train_graph: (
       Callable[[in_memory_graph.InMemoryGraph], in_memory_graph.InMemoryGraph]
+      | None
+  ) = None
+  preprocess_train_merged_graph: (
+      Callable[
+          [in_memory_graph.InMemoryGraph, dict[str, np.ndarray]],
+          in_memory_graph.InMemoryGraph,
+      ]
       | None
   ) = None
   preprocess_serialized_examples: (
@@ -740,6 +751,11 @@ def train_node_model(
             text_embedder=text_embedder,
             preprocess_train_graph=(
                 experimental.preprocess_train_graph
+                if experimental is not None
+                else None
+            ),
+            preprocess_train_merged_graph=(
+                experimental.preprocess_train_merged_graph
                 if experimental is not None
                 else None
             ),

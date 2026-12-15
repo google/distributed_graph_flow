@@ -226,6 +226,13 @@ class SampleGeneratorFromAnything:
       Callable[[in_memory_graph.InMemoryGraph], in_memory_graph.InMemoryGraph]
       | None
   ) = None
+  preprocess_merged_graph: (
+      Callable[
+          [in_memory_graph.InMemoryGraph, dict[str, np.ndarray]],
+          in_memory_graph.InMemoryGraph,
+      ]
+      | None
+  ) = None
   preprocess_serialized_examples: (
       Callable[[Sequence[bytes]], Sequence[bytes]] | None
   ) = None
@@ -472,7 +479,10 @@ class SampleGeneratorFromAnything:
           preprocess_serialized_examples=self.preprocess_serialized_examples,
       )
 
-    if not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema):
+    if (
+        self.preprocess_graph is not None
+        or not tf_graph_sample.can_read_merged_tfgnn_graphs(self.schema)
+    ):
       return self._generator_from_single_sample_iterator_fn(single_generator)
 
     def batch_generator():
@@ -486,11 +496,12 @@ class SampleGeneratorFromAnything:
           skip_overflow_padding_error=self.skip_overflow_padding_error,
           split_overflow_padding_error=self.split_overflow_padding_error,
           on_skip_samples=self._record_skipped_samples,
+          preprocess_serialized_examples=self.preprocess_serialized_examples,
       )
 
     return batch_generator, single_generator
 
-  def iterator_builder(
+  def _build_raw_iterators(
       self,
   ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
     if self.temporal and self.format != GraphFormat.IN_MEMORY_GRAPH:
@@ -548,3 +559,20 @@ class SampleGeneratorFromAnything:
 
     else:
       raise ValueError(f"Unsupported format: {self.format}")
+
+  def iterator_builder(
+      self,
+  ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
+    batch_iterator, single_iterator = self._build_raw_iterators()
+    if self.preprocess_merged_graph is not None:
+      base_batch_iterator = batch_iterator
+      preprocess_fn = self.preprocess_merged_graph
+
+      def wrapped_batch_iterator():
+        return (
+            (preprocess_fn(merged_graph, merge_offsets), merge_offsets)
+            for merged_graph, merge_offsets in base_batch_iterator()
+        )
+
+      batch_iterator = wrapped_batch_iterator
+    return batch_iterator, single_iterator
