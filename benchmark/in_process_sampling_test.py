@@ -37,6 +37,7 @@ class InProcessIOTest(absltest.TestCase):
           gf_graph_path=graph_path,
           seed_nodeset="n1",
           list_num_hops=[3],
+          max_runtime_seconds=0.05,
       )
 
 

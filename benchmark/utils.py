@@ -169,8 +169,9 @@ class Benchmarker:
   ```
   """
 
-  def __init__(self):
+  def __init__(self, max_runtime_seconds: float | None = None):
     self._results: list[BenchmarkResult | None] = []
+    self._max_runtime_seconds = max_runtime_seconds
 
   def run(
       self,
@@ -187,6 +188,8 @@ class Benchmarker:
         before measurement.
     """
 
+    if self._max_runtime_seconds is not None:
+      benchmark.max_runtime_seconds = self._max_runtime_seconds
     print(f"Run {benchmark.name()}")
     print("\tsetup")
     begin_setup_time = time.perf_counter()

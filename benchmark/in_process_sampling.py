@@ -305,6 +305,7 @@ def in_process_sampling(
     seed_nodeset: str,
     list_num_hops: list[int],
     benchmark_output_formats: bool = True,
+    max_runtime_seconds: float | None = None,
 ):
   """Benchmarks the IO of in-memory graphs."""
 
@@ -318,7 +319,9 @@ def in_process_sampling(
   else:
     graph, schema = load_fn()
 
-  benchmarker = benchmark_utils.Benchmarker()
+  benchmarker = benchmark_utils.Benchmarker(
+      max_runtime_seconds=max_runtime_seconds
+  )
 
   # Dynamically select the first edgeset in the schema to mask, if available.
   edgeset_names = list(schema.edge_sets.keys())

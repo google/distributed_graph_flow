@@ -624,7 +624,7 @@ py_test(
     timeout = "long",
     srcs = ["link_prediction_test.py"],
     data = ["//test_data"],
-    shard_count = 4,
+    shard_count = 8,
     deps = [
         ":common",
         ":evaluation",
