@@ -1720,13 +1720,14 @@ class AutoNormalizeConfig:
       `DEFAULT_MAX_ONE_HOT_CATEGORIES`). Pass `None` to disable.
     numerical_soft_quantile: If True, numerical features (INTEGER or FLOAT) will
       be normalized using `SoftQuantileNormalizer`.
-    keep_raw_features: A set of `(nodeset_name, feature_name)` tuples that
-      should bypass all normalization and be included in the output graph as-is.
-      This is useful for preserving features like unique identifiers or labels
-      not intended for model input.
+    keep_raw_features: A set of (node set or edge set name, feature name)
+      tuples that should bypass all normalization and be included in the output
+      graph as-is. This is useful for preserving features like unique
+      identifiers or labels not intended for model input.
     ignore_features_without_stats: Whether to ignore features that are not in
-      `keep_raw_features` and do not have associated statistics. If `False`
-      (default), an error is raised. If `True`, such features are skipped.
+      keep_raw_features and do not have associated statistics. If False
+      (default), an error is raised. If True, such features are skipped. Edge
+      features without statistics are always skipped.
     consume_primary_keys: If True, features marked as PRIMARY_ID will be
       normalized. If false, primary key features are skipped.
     primary_keys_num_hash_buckets: Number of hash buckets to use when
@@ -1794,12 +1795,13 @@ class AutoNormalizeConfig:
 
 
 def _check_numerical_missing_values(
-    nodeset_name: str,
+    set_kind: Literal["node set", "edge set"],
+    set_name: str,
     feature_name: str,
     feature_stats: statistics_lib.FeatureStatistics,
     policy: NumericalMissingValuePolicy,
 ) -> None:
-  """Applies `policy` to the NaN/±inf counts of a numerical float feature."""
+  """Applies policy to the NaN/±inf counts of a numerical float feature."""
   if policy == NumericalMissingValuePolicy.ERROR:
     num_missing = (
         feature_stats.num_nan
@@ -1808,7 +1810,7 @@ def _check_numerical_missing_values(
     )
     if num_missing:
       raise ValueError(
-          f"Feature '{feature_name}' in node set '{nodeset_name}' has"
+          f"Feature '{feature_name}' in {set_kind} '{set_name}' has"
           f" {feature_stats.num_nan} NaN, {feature_stats.num_posinf} +inf and"
           f" {feature_stats.num_neginf} -inf values in its statistics, which"
           " conflicts with numerical_missing_value_policy='error'. Please"
@@ -1816,6 +1818,281 @@ def _check_numerical_missing_values(
       )
   else:
     raise ValueError(f"Unsupported numerical missing value policy: {policy!r}")
+
+
+def _create_feature_normalizers(
+    set_kind: Literal["node set", "edge set"],
+    set_name: str,
+    features: schema_lib.FeatureSetSchema,
+    set_stats: statistics_lib.FeatureSetStatistics,
+    config: AutoNormalizeConfig,
+) -> list[AbstractFeatureNormalizer]:
+  """Creates the normalizers of the features of a node set or an edge set.
+
+  Args:
+    set_kind: Either "node set" or "edge set". Used in the messages.
+    set_name: Name of the node set or edge set.
+    features: Schema of the features of the set.
+    set_stats: Statistics of the features of the set.
+    config: Configuration for the automatic normalization process.
+
+  Returns:
+    The normalizers of the features of the set.
+  """
+  normalizers = []
+  for feature_name, feature_schema in features.items():
+    # Only checks the statistics for NaN/±inf here; the normalizers are
+    # created below. This runs first so that raw (kept) features, e.g. a
+    # regression label, are checked too.
+    if (
+        feature_schema.semantic == schema_lib.FeatureSemantic.NUMERICAL
+        and feature_schema.format.is_float()
+        and feature_name in set_stats.features
+    ):
+      _check_numerical_missing_values(
+          set_kind,
+          set_name,
+          feature_name,
+          set_stats.features[feature_name],
+          config.numerical_missing_value_policy,
+      )
+    keep_mask = feature_schema.semantic == schema_lib.FeatureSemantic.MASK
+    if keep_mask and set_kind == "edge set":
+      # Only preserve an edge mask when edge features were observed in stats.
+      if feature_schema.group is not None:
+        keep_mask = any(
+            other_schema.group == feature_schema.group
+            and other_name in set_stats.features
+            for other_name, other_schema in features.items()
+        )
+      else:
+        keep_mask = bool(set_stats.features)
+    if (set_name, feature_name) in config.keep_raw_features or keep_mask:
+      # Simply pass the values, no questions asked.
+      normalizers.append(
+          IdentityNormalizer(
+              input_feature=feature_name,
+              input_schema=feature_schema,
+          )
+      )
+      continue
+
+    if feature_name not in set_stats.features:
+      if config.ignore_features_without_stats:
+        continue
+      raise ValueError(
+          f"Feature '{feature_name}' not found in statistics for {set_kind}"
+          f" '{set_name}'. Make sure the stats are computed, or add"
+          " this feature name to the keep_raw_features argument."
+      )
+
+    feature_stats = set_stats.features[feature_name]
+    feature_has_normalized = False
+
+    if feature_schema.semantic == schema_lib.FeatureSemantic.UNKNOWN:
+      log.warning(
+          f"Feature '{feature_name}' in {set_kind} '{set_name}'"
+          " has an UNKNOWN semantic and will not be normalized."
+      )
+
+    if feature_schema.semantic == schema_lib.FeatureSemantic.PRIMARY_ID:
+      if config.consume_primary_keys:
+        if feature_schema.format == schema_lib.FeatureFormat.BYTES:
+          normalizers.append(
+              HashStringNormalizer.create(
+                  feature_name,
+                  feature_schema,
+                  config.primary_keys_num_hash_buckets,
+              )
+          )
+          feature_has_normalized = True
+        else:
+          log.warning(
+              "No normalizer compatible with primary key %s", feature_schema
+          )
+
+    # Categorical bytes dictionary
+    if (
+        config.categorical_bytes_to_index
+        and feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL
+        and feature_schema.format == schema_lib.FeatureFormat.BYTES
+    ):
+      dictionary_normalizer = DictionaryIndexNormalizer.create(
+          feature_name, feature_schema, feature_stats
+      )
+      if config.categorical_one_hot:
+        # DictionaryIndexNormalizer drops the timeseries flag and group
+        # from its index schema; restore them from the original feature so
+        # the one-hot output keeps its (implicit) sequence group.
+        index_schema = dataclasses.replace(
+            dictionary_normalizer.output_schema()[
+                dictionary_normalizer.output_feature_name
+            ],
+            is_timeseries=feature_schema.is_timeseries,
+            group=_output_timeseries_group(feature_name, feature_schema),
+        )
+        num_categories = len(dictionary_normalizer.dictionary_map)
+        # Without any observed value, DictionaryIndexNormalizer uses a
+        # placeholder dictionary whose out-of-vocabulary index (0) collides
+        # with the placeholder entry. Move it outside [0, num_categories)
+        # (together with the placeholder entry itself) so that every value
+        # one-hot encodes as zeros, as documented for unseen values.
+        if dictionary_normalizer.out_of_vocab_value < num_categories:
+          dictionary_normalizer = dataclasses.replace(
+              dictionary_normalizer,
+              dictionary_map=dict.fromkeys(
+                  dictionary_normalizer.dictionary_map, num_categories
+              ),
+              out_of_vocab_value=num_categories,
+          )
+        one_hot_normalizer = OneHotNormalizer.create(
+            dictionary_normalizer.output_feature_name,
+            index_schema,
+            num_categories=num_categories,
+            drop_if_binary=config.categorical_one_hot_drop_if_binary,
+            max_one_hot_categories=config.max_one_hot_categories,
+        )
+        normalizers.append(
+            SequentialNormalizer.create(
+                [dictionary_normalizer, one_hot_normalizer]
+            )
+        )
+      else:
+        normalizers.append(dictionary_normalizer)
+      feature_has_normalized = True
+
+    # Text bytes embedding
+    if (
+        config.text_normalize
+        and feature_schema.semantic == schema_lib.FeatureSemantic.TEXT
+        and feature_schema.format == schema_lib.FeatureFormat.BYTES
+    ):
+      normalizers.append(
+          TextEmbeddingNormalizer.create(
+              feature_name,
+              feature_schema,
+              embedder=config.text_embedder,
+          )
+      )
+      feature_has_normalized = True
+
+    # Categorical integer or boolean
+    if (
+        feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL
+        and (
+            feature_schema.format.is_integer()
+            or feature_schema.format == schema_lib.FeatureFormat.BOOL
+        )
+    ):
+      if config.categorical_one_hot:
+        normalizers.append(
+            OneHotNormalizer.create(
+                feature_name,
+                feature_schema,
+                feature_stats,
+                drop_if_binary=config.categorical_one_hot_drop_if_binary,
+                max_one_hot_categories=config.max_one_hot_categories,
+            )
+        )
+      elif feature_schema.format == schema_lib.FeatureFormat.BOOL:
+        normalizers.append(
+            BoolNormalizer.create(feature_name, feature_schema)
+        )
+      else:
+        feature_schema = copy.deepcopy(feature_schema)
+        if feature_schema.num_categorical_values is None:
+          feature_schema.num_categorical_values = (
+              round(feature_stats.maximum) + 1
+          )
+        normalizers.append(
+            IdentityNormalizer(feature_name, input_schema=feature_schema)
+        )
+      feature_has_normalized = True
+
+    # Numerical
+    if (
+        config.numerical_soft_quantile
+        and feature_schema.semantic == schema_lib.FeatureSemantic.NUMERICAL
+    ):
+      normalizers.append(
+          SoftQuantileNormalizer.create(
+              feature_name,
+              feature_schema,
+              feature_stats,
+              mask_non_finite=(
+                  config.numerical_missing_value_policy
+                  != NumericalMissingValuePolicy.ERROR
+              ),
+          )
+      )
+      feature_has_normalized = True
+
+    # Timedelta
+    if (
+        config.timedelta_normalize
+        and feature_schema.semantic == schema_lib.FeatureSemantic.TIMEDELTA
+    ):
+      normalizers.append(
+          SinusoidTimedeltaNormalizer.create(
+              feature_name,
+              feature_schema,
+              embedding_dim=config.timedelta_embedding_dim,
+          )
+      )
+      feature_has_normalized = True
+
+    # Timestamp
+    if (
+        config.timestamp_normalize
+        and feature_schema.semantic == schema_lib.FeatureSemantic.TIMESTAMP
+    ):
+      if not feature_schema.is_static_shape():
+        log.warning(
+            f"Feature '{feature_name}' in {set_kind} '{set_name}' is a"
+            " TIMESTAMP with dynamic shape and cannot be normalized with"
+            " sinusoidal timestamp embeddings. Please run padding first."
+        )
+      elif not config.has_seed_timestamps:
+        log.warning(
+            f"Feature '{feature_name}' in {set_kind} '{set_name}' is a "
+            "TIMESTAMP but cannot be autonormalized because no seed "
+            "timestamps are available."
+        )
+      else:
+        normalizers.append(
+            _create_timestamp_normalizer(
+                feature_name,
+                feature_schema,
+                embedding_dim=config.timedelta_embedding_dim,
+            )
+        )
+        feature_has_normalized = True
+
+    # Calendar
+    if (
+        config.calendar_normalize
+        and feature_schema.semantic == schema_lib.FeatureSemantic.TIMESTAMP
+    ):
+      normalizers.append(
+          CalendarNormalizer.create(
+              feature_name, feature_schema, config.calendar_features
+          )
+      )
+      feature_has_normalized = True
+
+    # Embedding
+    if feature_schema.semantic == schema_lib.FeatureSemantic.EMBEDDING:
+      normalizers.append(
+          IdentityNormalizer(feature_name, input_schema=feature_schema)
+      )
+      feature_has_normalized = True
+
+    if not feature_has_normalized:
+      log.warning(
+          f"No normalizer created for {set_kind} '{set_name}',"
+          f" feature '{feature_name}'."
+      )
+  return normalizers
 
 
 def auto_normalize(
@@ -1874,279 +2151,60 @@ def auto_normalize(
         or not isinstance(entry[1], str)
     ):
       raise ValueError(
-          f"Invalid entry in `keep_raw_features`: {entry!r}. Expected a"
+          f"Invalid entry in keep_raw_features: {entry!r}. Expected a"
           " (nodeset_or_edgeset_name, feature_name) tuple of strings."
       )
     set_name, feature_name = entry
-    set_schema = schema.node_sets.get(set_name) or schema.edge_sets.get(
-        set_name
-    )
-    if set_schema is None:
+    matching_sets = [
+        set_schema
+        for set_schema in (
+            schema.node_sets.get(set_name),
+            schema.edge_sets.get(set_name),
+        )
+        if set_schema is not None
+    ]
+    if not matching_sets:
       raise ValueError(
-          f"Set '{set_name}' from `keep_raw_features` not found in graph node"
+          f"Set '{set_name}' from keep_raw_features not found in graph node"
           " sets or edge sets."
       )
-    if feature_name not in set_schema.features:
+    if not any(feature_name in set_schema.features for set_schema in matching_sets):
       raise ValueError(
-          f"Feature '{feature_name}' from `keep_raw_features` not found in set"
+          f"Feature '{feature_name}' from keep_raw_features not found in set"
           f" '{set_name}'."
       )
 
+  nodesets = {}
+  for nodeset_name, nodeset_schema in schema.node_sets.items():
+    nodesets[nodeset_name] = NodeSetNormalizerConfig(
+        _create_feature_normalizers(
+            "node set",
+            nodeset_name,
+            nodeset_schema.features,
+            stats.node_sets[nodeset_name],
+            config,
+        )
+    )
+
+  # The statistics only cover the edge features present in the samples: an
+  # edge feature without statistics is not returned by the sampler.
+  edge_config = dataclasses.replace(config, ignore_features_without_stats=True)
   edgesets = {}
   for edgeset_name, edgeset_schema in schema.edge_sets.items():
-    # TODO(gbm): Normalize edgeset feature values.
     edgesets[edgeset_name] = EdgeSetNormalizerConfig(
         source=edgeset_schema.source,
         target=edgeset_schema.target,
-        normalizers=[],
+        normalizers=_create_feature_normalizers(
+            "edge set",
+            edgeset_name,
+            edgeset_schema.features,
+            stats.edge_sets.get(
+                edgeset_name, statistics_lib.FeatureSetStatistics(features={})
+            ),
+            edge_config,
+        ),
     )
 
-  # Normalizers for node set features.
-  nodesets = {}
-  for nodeset_name, nodeset_schema in schema.node_sets.items():
-    nodeset_normalizers = []
-    nodeset_stats = stats.node_sets[nodeset_name]
-    for feature_name, feature_schema in nodeset_schema.features.items():
-      # Only checks the statistics for NaN/±inf here; the normalizers are
-      # created below. This runs first so that raw (kept) features, e.g. a
-      # regression label, are checked too.
-      if (
-          feature_schema.semantic == schema_lib.FeatureSemantic.NUMERICAL
-          and feature_schema.format.is_float()
-          and feature_name in nodeset_stats.features
-      ):
-        _check_numerical_missing_values(
-            nodeset_name,
-            feature_name,
-            nodeset_stats.features[feature_name],
-            config.numerical_missing_value_policy,
-        )
-      if (
-          (nodeset_name, feature_name) in config.keep_raw_features
-          # Mask features should be preserved.
-          or feature_schema.semantic == schema_lib.FeatureSemantic.MASK
-      ):
-        # Simply pass the values, no questions asked.
-        nodeset_normalizers.append(
-            IdentityNormalizer(
-                input_feature=feature_name,
-                input_schema=feature_schema,
-            )
-        )
-        continue
-
-      if feature_name not in nodeset_stats.features:
-        if config.ignore_features_without_stats:
-          continue
-        raise ValueError(
-            f"Feature '{feature_name}' not found in statistics for node set"
-            f" '{nodeset_name}'. Make sure the stats are computed, or add"
-            " this feature name to the `keep_raw_features` argument."
-        )
-
-      feature_stats = nodeset_stats.features[feature_name]
-      feature_has_normalized = False
-
-      if feature_schema.semantic == schema_lib.FeatureSemantic.UNKNOWN:
-        log.warning(
-            f"Feature '{feature_name}' in node set '{nodeset_name}'"
-            " has an UNKNOWN semantic and will not be normalized."
-        )
-
-      if feature_schema.semantic == schema_lib.FeatureSemantic.PRIMARY_ID:
-        if config.consume_primary_keys:
-          if feature_schema.format == schema_lib.FeatureFormat.BYTES:
-            nodeset_normalizers.append(
-                HashStringNormalizer.create(
-                    feature_name,
-                    feature_schema,
-                    config.primary_keys_num_hash_buckets,
-                )
-            )
-            feature_has_normalized = True
-          else:
-            log.warning(
-                "No normalizer compatible with primary key %s", feature_schema
-            )
-
-      # Categorical bytes dictionary
-      if (
-          config.categorical_bytes_to_index
-          and feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL
-          and feature_schema.format == schema_lib.FeatureFormat.BYTES
-      ):
-        dict_norm = DictionaryIndexNormalizer.create(
-            feature_name, feature_schema, feature_stats
-        )
-        if config.categorical_one_hot:
-          # `DictionaryIndexNormalizer` drops the timeseries flag and group
-          # from its index schema; restore them from the original feature so
-          # the one-hot output keeps its (implicit) sequence group.
-          idx_schema = dataclasses.replace(
-              dict_norm.output_schema()[dict_norm.output_feature_name],
-              is_timeseries=feature_schema.is_timeseries,
-              group=_output_timeseries_group(feature_name, feature_schema),
-          )
-          num_categories = len(dict_norm.dictionary_map)
-          # Without any observed value, `DictionaryIndexNormalizer` uses a
-          # placeholder dictionary whose out-of-vocabulary index (0) collides
-          # with the placeholder entry. Move it outside `[0, num_categories)`
-          # (together with the placeholder entry itself) so that every value
-          # one-hot encodes as zeros, as documented for unseen values.
-          if dict_norm.out_of_vocab_value < num_categories:
-            dict_norm = dataclasses.replace(
-                dict_norm,
-                dictionary_map=dict.fromkeys(
-                    dict_norm.dictionary_map, num_categories
-                ),
-                out_of_vocab_value=num_categories,
-            )
-          one_hot_norm = OneHotNormalizer.create(
-              dict_norm.output_feature_name,
-              idx_schema,
-              num_categories=num_categories,
-              drop_if_binary=config.categorical_one_hot_drop_if_binary,
-              max_one_hot_categories=config.max_one_hot_categories,
-          )
-          nodeset_normalizers.append(
-              SequentialNormalizer.create([dict_norm, one_hot_norm])
-          )
-        else:
-          nodeset_normalizers.append(dict_norm)
-        feature_has_normalized = True
-
-      # Text bytes embedding
-      if (
-          config.text_normalize
-          and feature_schema.semantic == schema_lib.FeatureSemantic.TEXT
-          and feature_schema.format == schema_lib.FeatureFormat.BYTES
-      ):
-        nodeset_normalizers.append(
-            TextEmbeddingNormalizer.create(
-                feature_name,
-                feature_schema,
-                embedder=config.text_embedder,
-            )
-        )
-        feature_has_normalized = True
-
-      # Categorical integer or boolean
-      if (
-          feature_schema.semantic == schema_lib.FeatureSemantic.CATEGORICAL
-          and (
-              feature_schema.format.is_integer()
-              or feature_schema.format == schema_lib.FeatureFormat.BOOL
-          )
-      ):
-        if config.categorical_one_hot:
-          nodeset_normalizers.append(
-              OneHotNormalizer.create(
-                  feature_name,
-                  feature_schema,
-                  feature_stats,
-                  drop_if_binary=config.categorical_one_hot_drop_if_binary,
-                  max_one_hot_categories=config.max_one_hot_categories,
-              )
-          )
-        elif feature_schema.format == schema_lib.FeatureFormat.BOOL:
-          nodeset_normalizers.append(
-              BoolNormalizer.create(feature_name, feature_schema)
-          )
-        else:
-          feature_schema = copy.deepcopy(feature_schema)
-          if feature_schema.num_categorical_values is None:
-            feature_schema.num_categorical_values = (
-                round(feature_stats.maximum) + 1
-            )
-          nodeset_normalizers.append(
-              IdentityNormalizer(feature_name, input_schema=feature_schema)
-          )
-        feature_has_normalized = True
-
-      # Numerical
-      if (
-          config.numerical_soft_quantile
-          and feature_schema.semantic == schema_lib.FeatureSemantic.NUMERICAL
-      ):
-        nodeset_normalizers.append(
-            SoftQuantileNormalizer.create(
-                feature_name,
-                feature_schema,
-                feature_stats,
-                mask_non_finite=(
-                    config.numerical_missing_value_policy
-                    != NumericalMissingValuePolicy.ERROR
-                ),
-            )
-        )
-        feature_has_normalized = True
-
-      # Timedelta
-      if (
-          config.timedelta_normalize
-          and feature_schema.semantic == schema_lib.FeatureSemantic.TIMEDELTA
-      ):
-        nodeset_normalizers.append(
-            SinusoidTimedeltaNormalizer.create(
-                feature_name,
-                feature_schema,
-                embedding_dim=config.timedelta_embedding_dim,
-            )
-        )
-        feature_has_normalized = True
-
-      # Timestamp
-      if (
-          config.timestamp_normalize
-          and feature_schema.semantic == schema_lib.FeatureSemantic.TIMESTAMP
-      ):
-        if not feature_schema.is_static_shape():
-          log.warning(
-              f"Feature '{feature_name}' in node set '{nodeset_name}' is a"
-              " TIMESTAMP with dynamic shape and cannot be normalized with"
-              " sinusoidal timestamp embeddings. Please run padding first."
-          )
-        elif not config.has_seed_timestamps:
-          log.warning(
-              f"Feature '{feature_name}' in node set '{nodeset_name}' is a "
-              "TIMESTAMP but cannot be autonormalized because no seed "
-              "timestamps are available."
-          )
-        else:
-          nodeset_normalizers.append(
-              _create_timestamp_normalizer(
-                  feature_name,
-                  feature_schema,
-                  embedding_dim=config.timedelta_embedding_dim,
-              )
-          )
-          feature_has_normalized = True
-
-      # Calendar
-      if (
-          config.calendar_normalize
-          and feature_schema.semantic == schema_lib.FeatureSemantic.TIMESTAMP
-      ):
-        nodeset_normalizers.append(
-            CalendarNormalizer.create(
-                feature_name, feature_schema, config.calendar_features
-            )
-        )
-        feature_has_normalized = True
-
-      # Embedding
-      if feature_schema.semantic == schema_lib.FeatureSemantic.EMBEDDING:
-        nodeset_normalizers.append(
-            IdentityNormalizer(feature_name, input_schema=feature_schema)
-        )
-        feature_has_normalized = True
-
-      if not feature_has_normalized:
-        log.warning(
-            f"No normalizer created for node set '{nodeset_name}',"
-            f" feature '{feature_name}'."
-        )
-    nodesets[nodeset_name] = NodeSetNormalizerConfig(nodeset_normalizers)
   return GraphNormalizer(
       config=GraphNormalizerConfig(nodesets=nodesets, edgesets=edgesets),
   )
@@ -2408,6 +2466,9 @@ class GraphNormalizer:
       for normalizer, accepted_kwargs in zip(
           edgeset.normalizers, self._edgeset_kwargs[edgeset_name]
       ):
+        if normalizer.input_feature not in input_edgeset.features:
+          # The graph was created without this edge feature.
+          continue
         input_feature_value = input_edgeset.features[normalizer.input_feature]
         if type(normalizer) is SoftQuantileNormalizer:
           soft_quantile_items.append((
@@ -2528,6 +2589,9 @@ class GraphNormalizer:
       for normalizer, accepted_kwargs in zip(
           edgeset.normalizers, self._edgeset_kwargs[edgeset_name]
       ):
+        if normalizer.input_feature not in input_edgeset.features:
+          # The graph was created without this edge feature.
+          continue
         input_feature_value = input_edgeset.features[normalizer.input_feature]
         output_features.update(
             _filter_and_call(
@@ -2616,6 +2680,9 @@ class GraphNormalizer:
       for normalizer, accepted_kwargs in zip(
           edgeset.normalizers, self._edgeset_kwargs[edgeset_name]
       ):
+        if normalizer.input_feature not in input_edgeset.features:
+          # The graph was created without this edge feature.
+          continue
         input_feature_value = input_edgeset.features[normalizer.input_feature]
         output_features.update({
             k: asarray(v)
