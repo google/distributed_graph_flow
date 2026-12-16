@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import os
 import struct
 import tempfile
+import time
 from typing import Any
 
 from absl.testing import absltest
@@ -1124,6 +1126,31 @@ class ReadMergedTfgnnGraphsTest(parameterized.TestCase):
     )
     # The empty batches are skipped.
     self.assertEmpty(merged)
+
+  def test_preprocess_serialized_examples_keeps_batch_order(self):
+    num_calls = itertools.count()
+
+    def hook(batch):
+      # Every other batch is slow: The batches are not preprocessed in order.
+      if next(num_calls) % 2 == 0:
+        time.sleep(0.05)
+      return list(batch)
+
+    merged = list(
+        tf_graph_sample.read_merged_tfgnn_graphs(
+            self.path,
+            self.schema,
+            batch_size=16,
+            deterministic=True,
+            preprocess_serialized_examples=hook,
+        )
+    )
+    merger = merge_lib.GraphMerger(self.schema)
+    expected = [
+        merger(self.read_graphs[begin : begin + 16])
+        for begin in range(0, 100, 16)
+    ]
+    test_util.assert_are_equal(self, merged, expected)
 
   @parameterized.parameters(1, 100, 5000)
   def test_batch_size(self, batch_size):

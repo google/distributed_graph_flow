@@ -79,7 +79,8 @@ class ExperimentalTrainNodeModel:
       sample before merging and normalization (for example, data augmentation).
     preprocess_serialized_examples: Optional callable applied to each batch of
       serialized tf.train.Example bytes before parsing (for PATH_TF_SAMPLE_*
-      formats).
+      formats). It can be called from several threads at the same time, so it
+      should be thread-safe.
   """
 
   preprocess_core_model_config: (

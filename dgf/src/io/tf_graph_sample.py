@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+import concurrent.futures
 import enum
 import itertools
 import os
@@ -1189,9 +1190,11 @@ def read_merged_tfgnn_graphs(
     num_threads: Number of parsing and merging threads. If None, uses min(8,
       number of CPUs).
     preprocess_serialized_examples: Optional callable applied to each batch of
-      serialized tf.train.Example bytes before C++ parsing and merging. If it
-      removes graph samples, the batch is smaller than batch_size (the batches
-      are not refilled), and it is skipped if it is empty.
+      serialized tf.train.Example bytes before C++ parsing and merging. It is
+      called from background threads, possibly on several batches at the same
+      time, so it should be thread-safe. If it removes graph samples, the
+      batch is smaller than batch_size (the batches are not refilled), and it
+      is skipped if it is empty.
 
   Yields:
     The merged graph and the node offsets of each batch, as returned by
@@ -1250,16 +1253,37 @@ def read_merged_tfgnn_graphs(
       examples = preprocess_serialized_examples(examples)
     return merger.submit(examples) if examples else None
 
-  futures = (submit_batch(batch) for batch in dataset)
-  for future in util.lookahead_iterator(futures, num_batches_in_flight):
-    if future is None:
-      # preprocess_serialized_examples removed all the graph samples.
-      continue
-    merged, decoded_batch = future.result()
-    if decoded_batch is None:
-      yield merged
-    else:
-      yield from merge_sub_batches(decoded_batch)
+  def merged_batches(futures):
+    for future in futures:
+      if future is None:
+        # preprocess_serialized_examples removed all the graph samples.
+        continue
+      merged, decoded_batch = future.result()
+      if decoded_batch is None:
+        yield merged
+      else:
+        yield from merge_sub_batches(decoded_batch)
+
+  if preprocess_serialized_examples is None:
+    futures = (submit_batch(batch) for batch in dataset)
+    yield from merged_batches(
+        util.lookahead_iterator(futures, num_batches_in_flight)
+    )
+    return
+
+  # The preprocessing runs in two background threads, to overlap with the
+  # parsing and with the consumer of the batches. The batches are yielded in the
+  # order of the dataset, whatever the order in which the threads finish: The
+  # output is the same as with a preprocessing in the calling thread.
+  executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+  try:
+    submitted = (executor.submit(submit_batch, batch) for batch in dataset)
+    yield from merged_batches(
+        future.result()
+        for future in util.lookahead_iterator(submitted, num_batches_in_flight)
+    )
+  finally:
+    executor.shutdown(wait=True, cancel_futures=True)
 
 
 def graph_to_serialized_tfgnn_graph(
