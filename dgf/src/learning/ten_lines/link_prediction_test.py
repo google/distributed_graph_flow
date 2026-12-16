@@ -2189,7 +2189,7 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
                 target="B",
                 features={
                     "ts": schema_util.creation_time(),
-                    "raw_id": schema_util.bytes_text(),
+                    "raw_id": schema_util.bytes_primary_id(),
                 },
             )
         },
@@ -2257,7 +2257,7 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
     np.testing.assert_allclose(cached_probs, uncached_probs, atol=1e-5)
     np.testing.assert_allclose(cached_src_emb, uncached_src_emb, atol=1e-5)
 
-    # Caching must be disabled if a temporal model has normalized edge features.
+    # Pre-normalized temporal inference supports normalized edge features too.
     edge_norm_config = copy.deepcopy(model.data().source_normalizer_config)
     edge_norm_config.edgesets["A_to_B"].normalizers.append(
         normalize_lib.IdentityNormalizer(
@@ -2271,7 +2271,7 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
             source_normalizer_config=edge_norm_config,
         )
     )
-    self.assertFalse(
+    self.assertTrue(
         edge_feat_model._should_cache_normalized_features(
             graph, num_examples=40, padded_nodes_per_batch=10
         )
@@ -2983,7 +2983,7 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         graph.edge_sets["e"].adjacency[:, [0, 2, 4, 6]],
     )
 
-    # _shares_node_features detects shared vs copied buffers.
+    # _shares_features detects shared vs copied buffers.
     feat_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
@@ -3018,10 +3018,10 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         edge_sets={},
     )
     self.assertTrue(
-        link_prediction_dataset._shares_node_features(g1, g2_shared, feat_schema)
+        link_prediction_dataset._shares_features(g1, g2_shared, feat_schema)
     )
     self.assertFalse(
-        link_prediction_dataset._shares_node_features(g1, g3_copied, feat_schema)
+        link_prediction_dataset._shares_features(g1, g3_copied, feat_schema)
     )
 
     # Temporal split without creation timestamps must raise instead of falling
@@ -3105,6 +3105,10 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
     self.assertIn(
         "SharedBackbone", model.data().core_model_config.architecture()
     )
+    self.assertNotIn(
+        "pre_conv_edge_",
+        str(jax.tree_util.tree_structure(model.data().model_params)),
+    )
     eval_a = model.evaluate(graph, num_eval_steps=6, random_seed=99, verbose=0)
     eval_b = model.evaluate(graph, num_eval_steps=6, random_seed=99, verbose=0)
     self.assertEqual(eval_a.mrr, eval_b.mrr)
@@ -3151,6 +3155,211 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         "pbld",
         str(jax.tree_util.tree_structure(no_pbld_model.data().model_params)),
     )
+
+  def test_temporal_edge_features_train_and_predict(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=30, num_nodes_b=30, num_categorical_values=4
+    )
+    edgeset = graph.edge_sets["A_to_B"]
+    num_edges = edgeset.num_edges()
+    rng = np.random.default_rng(11)
+    edge_weights = rng.normal(size=(num_edges,)).astype(np.float32)
+    edge_timestamps = np.linspace(100, 300, num_edges, dtype=np.int64)
+    graph = dataclasses.replace(
+        graph,
+        edge_sets={
+            "A_to_B": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=edgeset.adjacency,
+                features={"w": edge_weights, "ts": edge_timestamps},
+            )
+        },
+    )
+    schema = dataclasses.replace(
+        schema,
+        edge_sets={
+            "A_to_B": schema_lib.EdgeSchema(
+                source="A",
+                target="B",
+                features={
+                    "w": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                },
+            )
+        },
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        time_aware=True,
+        num_train_steps=2,
+        valid_every_n_steps=2,
+        num_valid_steps=1,
+        batch_size=4,
+        num_negative_nodes=2,
+        sampling_width=30,
+        num_sampling_hops=1,
+        num_layers=1,
+        node_embedding_dim=8,
+        fast_compile=True,
+        verbose=0,
+    )
+    self.assertIn(
+        "pre_conv_edge_A_to_B",
+        str(jax.tree_util.tree_structure(model.data().model_params)),
+    )
+    sources = [0, 1, 2, 3]
+    targets = [1, 2, 3, 4]
+    query_timestamps = np.array([250, 260, 270, 280], dtype=np.int64)
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=True
+    ):
+      cached_probs = model.predict(
+          graph, sources, targets, edge_timestamps=query_timestamps, verbose=0
+      )
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=False
+    ):
+      uncached_probs = model.predict(
+          graph, sources, targets, edge_timestamps=query_timestamps, verbose=0
+      )
+    np.testing.assert_allclose(cached_probs, uncached_probs, atol=1e-5)
+
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=True
+    ):
+      cached_embs = model.predict_embedding(
+          graph,
+          sources,
+          encoder="source",
+          node_timestamps=query_timestamps,
+          verbose=0,
+      )
+    with unittest.mock.patch.object(
+        model, "_should_cache_normalized_features", return_value=False
+    ):
+      uncached_embs = model.predict_embedding(
+          graph,
+          sources,
+          encoder="source",
+          node_timestamps=query_timestamps,
+          verbose=0,
+      )
+    np.testing.assert_allclose(cached_embs, uncached_embs, atol=1e-5)
+
+  def test_cached_edge_features_train_and_predict(self):
+    graph, schema = gen_toy_graph(
+        num_nodes_a=30, num_nodes_b=30, num_categorical_values=4
+    )
+    edgeset = graph.edge_sets["A_to_B"]
+    rng = np.random.default_rng(12)
+    edge_weights = rng.normal(size=(edgeset.num_edges(),)).astype(np.float32)
+    graph = dataclasses.replace(
+        graph,
+        edge_sets={
+            "A_to_B": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=edgeset.adjacency,
+                features={"w": edge_weights},
+            )
+        },
+    )
+    schema = dataclasses.replace(
+        schema,
+        edge_sets={
+            "A_to_B": schema_lib.EdgeSchema(
+                source="A",
+                target="B",
+                features={"w": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+    model = link_prediction_train.train_link_model(
+        graph=graph,
+        schema=schema,
+        target_edgeset="A_to_B",
+        cache_normalized_features=True,
+        num_train_steps=2,
+        valid_every_n_steps=2,
+        num_valid_steps=1,
+        batch_size=4,
+        num_negative_nodes=2,
+        sampling_width=30,
+        num_sampling_hops=1,
+        num_layers=1,
+        node_embedding_dim=8,
+        fast_compile=True,
+        verbose=0,
+    )
+    self.assertIn(
+        "pre_conv_edge_A_to_B",
+        str(jax.tree_util.tree_structure(model.data().model_params)),
+    )
+    preds = model.predict(graph, [0, 1, 2, 3], [1, 2, 3, 4], verbose=0)
+    self.assertEqual(preds.shape, (4,))
+    eval_res = model.evaluate(graph, num_eval_steps=4, random_seed=0, verbose=0)
+    assert eval_res.mrr is not None
+    assert eval_res.auc is not None
+    self.assertTrue(np.isfinite(eval_res.mrr))
+    self.assertTrue(np.isfinite(eval_res.auc))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      model.save(tmpdir)
+      restored_model = link_prediction_train.common.load_model(tmpdir)
+    assert isinstance(restored_model, link_prediction_train.LinkPredictionModel)
+    restored_preds = restored_model.predict(
+        graph, [0, 1, 2, 3], [1, 2, 3, 4], verbose=0
+    )
+    np.testing.assert_allclose(restored_preds, preds, atol=1e-5)
+
+    source_sampler = in_memory_sampler_lib.create_sampler(
+        plan=model.data().source_sampling_plan,
+        graph=graph,
+        schema=schema,
+        batch_size=1,
+    )
+    source_sample = source_sampler.sample(0)
+    tf_source_fn = model.to_tensorflow_function(
+        encoder="source", input_format="tf_graph"
+    )
+    tf_source_sample = tf_io.graph_to_tf_graph(source_sample, schema=schema)
+    tf_embedding = tf_source_fn(
+        graph=tf_source_sample, seed_node_idxs=tf.constant([0])
+    )
+    expected_embedding = model.predict_embedding(
+        source_sample, [0], encoder="source"
+    )
+    np.testing.assert_allclose(
+        tf_embedding.numpy(), expected_embedding, atol=1e-5
+    )
+
+    target_sampler = in_memory_sampler_lib.create_sampler(
+        plan=model.data().target_sampling_plan,
+        graph=graph,
+        schema=schema,
+        batch_size=1,
+    )
+    target_sample = target_sampler.sample(1)
+    tf_both_fn = model.to_tensorflow_function(
+        encoder="both", input_format="tf_graph_dict"
+    )
+    source_dict = tf_io.tf_graph_to_tf_graph_dict(tf_source_sample)
+    target_dict = tf_io.tf_graph_to_tf_graph_dict(
+        tf_io.graph_to_tf_graph(target_sample, schema=schema)
+    )
+    both_kwargs = {
+        **{f"source_{k}": v for k, v in source_dict.items()},
+        **{f"target_{k}": v for k, v in target_dict.items()},
+        "source_seed_node_idxs": tf.constant([0]),
+        "target_seed_node_idxs": tf.constant([0]),
+    }
+    tf_both_pred = tf_both_fn(**both_kwargs)
+    expected_target_emb = model.predict_embedding(
+        target_sample, [0], encoder="target"
+    )
+    expected_prob = jax.nn.sigmoid(
+        np.sum(expected_embedding * expected_target_emb, axis=-1)
+    )
+    np.testing.assert_allclose(tf_both_pred.numpy(), expected_prob, atol=1e-5)
 
 if __name__ == "__main__":
   absltest.main()

@@ -234,10 +234,16 @@ struct Sampler : SamplerIndex {
   //     argument). The source values are C-contiguous arrays (one row per
   //     node) gathered in c++. If None, the feature is exported as None (to be
   //     gathered in python).
-  //   return_node_idxs: Whether to export the "#idx" feature.
+  //   return_node_idxs: Whether to export the "#idx" node feature.
+  //   edge_features: Dict edgeset name -> list of edge features to export,
+  //     with the same tuple format as features.
+  //   edgesets_to_export_idxs: Names of edge sets whose "#idx" edge feature
+  //     should be exported.
   absl::StatusOr<std::unique_ptr<MergeConfig>> CreateMergeConfig(
       const nb::dict& padding_num_nodes, const nb::dict& padding_num_edges,
-      const nb::dict& features, bool return_node_idxs);
+      const nb::dict& features, bool return_node_idxs,
+      const nb::dict& edge_features = nb::dict(),
+      const std::vector<std::string>& edgesets_to_export_idxs = {});
 
   // Extracts the graph subset around the provided seed nodes. If set,
   // `random_seed` seeds the random generator of the sample instead of the
@@ -272,8 +278,9 @@ struct Sampler : SamplerIndex {
   absl::StatusOr<int> EdgesetNameToEdgesetIdx(std::string& name);
 
   // Index the edgeset data.
-  absl::Status IndexEdgeSets(const nb::object& py_graph,
-                             nb::dict edgeset_timestamp_features);
+  absl::Status IndexEdgeSets(
+      const nb::object& py_graph, nb::dict edgeset_timestamp_features,
+      const std::vector<std::string>& edgesets_with_edge_idxs);
 };
 
 // Pre-computed configuration of `Sampler::SampleMerged` and
@@ -300,6 +307,13 @@ struct MergeConfig {
   std::vector<std::vector<Feature>> features;
   // Whether to export the "#idx" feature, indexed by nodeset idx.
   std::vector<bool> export_node_idxs;
+  // Edge features to export, indexed by edgeset idx.
+  std::vector<std::vector<Feature>> edge_features;
+  // Whether to export the "#idx" edge feature, indexed by edgeset idx.
+  std::vector<bool> export_edge_idxs;
+  // Whether edge indices need to be copied during merge, indexed by edgeset
+  // idx. True if the edge set exports "#idx" or gathers any edge feature.
+  std::vector<bool> need_edge_idxs;
 
   MergeConfig() = default;
   MergeConfig(const MergeConfig&) = delete;
@@ -312,7 +326,9 @@ struct RawMergedBatch {
   MergeLayout layout;
   std::vector<std::unique_ptr<InputIdx[]>> node_bufs;
   std::vector<std::unique_ptr<int64_t[]>> edge_bufs;
+  std::vector<std::unique_ptr<InputIdx[]>> edge_idx_bufs;
   std::vector<std::vector<std::unique_ptr<uint8_t[]>>> feature_bufs;
+  std::vector<std::vector<std::unique_ptr<uint8_t[]>>> edge_feature_bufs;
 };
 
 // Samples kept in c++ memory when a batch overflows the padding, to be split
@@ -399,8 +415,16 @@ absl::StatusOr<nb::object> Sampler::ExportToInMemoryGraph(
     const auto& sampled_edgeset = builder.edgesets[edgeset_idx];
 
     auto py_adjacency = EdgesToNumpyArray(sampled_edgeset.edges);
-    py_edgesets[string_to_py_str(edgeset.name)] =
-        module_index_.edgeset_cls(std::move(py_adjacency));
+    if (edgeset.has_edge_idxs) {
+      nb::dict py_features;
+      py_features[module_index_.key_idx_feature] =
+          NodeIdxsToNumpyArray(sampled_edgeset.edge_idxs);
+      py_edgesets[string_to_py_str(edgeset.name)] =
+          module_index_.edgeset_cls(std::move(py_adjacency), py_features);
+    } else {
+      py_edgesets[string_to_py_str(edgeset.name)] =
+          module_index_.edgeset_cls(std::move(py_adjacency));
+    }
   }
   return module_index_.graph_cls(py_nodesets, py_edgesets);
 }
@@ -606,43 +630,69 @@ absl::StatusOr<std::optional<RawMergedBatch>> Sampler::MergeBuildersNoGil(
         std::max<std::size_t>(1, raw.layout.num_nodes[ns]));
   }
   raw.edge_bufs.resize(num_edgesets);
+  raw.edge_idx_bufs.resize(num_edgesets);
   for (std::size_t es = 0; es < num_edgesets; es++) {
     raw.edge_bufs[es] = std::make_unique_for_overwrite<int64_t[]>(
         std::max<std::size_t>(1, 2 * raw.layout.num_edges[es]));
-  }
-  raw.feature_bufs.resize(num_nodesets);
-  std::size_t total_feature_rows = 0;
-  for (std::size_t ns = 0; ns < num_nodesets; ns++) {
-    raw.feature_bufs[ns].reserve(config.features[ns].size());
-    for (const auto& feature : config.features[ns]) {
-      if (!feature.gather_in_cc) {
-        raw.feature_bufs[ns].push_back(nullptr);
-        continue;
-      }
-      raw.feature_bufs[ns].push_back(
-          std::make_unique_for_overwrite<uint8_t[]>(std::max<std::size_t>(
-              1, raw.layout.num_nodes[ns] * feature.row_bytes)));
-      total_feature_rows += raw.layout.num_nodes[ns];
+    if (config.need_edge_idxs[es]) {
+      raw.edge_idx_bufs[es] = std::make_unique_for_overwrite<InputIdx[]>(
+          std::max<std::size_t>(1, raw.layout.num_edges[es]));
     }
   }
+  std::size_t total_feature_rows = 0;
+  auto allocate_feature_buffers =
+      [&](const std::vector<std::vector<MergeConfig::Feature>>& feature_sets,
+          const std::vector<std::size_t>& set_counts,
+          std::vector<std::vector<std::unique_ptr<uint8_t[]>>>* bufs) {
+        bufs->resize(feature_sets.size());
+        for (std::size_t idx = 0; idx < feature_sets.size(); idx++) {
+          (*bufs)[idx].reserve(feature_sets[idx].size());
+          for (const auto& feature : feature_sets[idx]) {
+            if (!feature.gather_in_cc) {
+              (*bufs)[idx].push_back(nullptr);
+              continue;
+            }
+            (*bufs)[idx].push_back(
+                std::make_unique_for_overwrite<uint8_t[]>(std::max<std::size_t>(
+                    1, set_counts[idx] * feature.row_bytes)));
+            total_feature_rows += set_counts[idx];
+          }
+        }
+      };
+  allocate_feature_buffers(config.features, raw.layout.num_nodes,
+                           &raw.feature_bufs);
+  allocate_feature_buffers(config.edge_features, raw.layout.num_edges,
+                           &raw.edge_feature_bufs);
 
   // Feature gathering tasks (~4 tasks per thread).
   const std::size_t rows_per_task = std::max<std::size_t>(
       kMinRowsPerGatherTask,
       total_feature_rows / (4 * std::max(1, thread_pool.num_threads())) + 1);
   std::vector<GatherRowsTask> gather_tasks;
-  for (std::size_t ns = 0; ns < num_nodesets; ns++) {
-    for (std::size_t f = 0; f < config.features[ns].size(); f++) {
-      const auto& feature = config.features[ns][f];
-      if (!feature.gather_in_cc) continue;
-      AppendGatherRowsTasks(
-          feature.src_data, feature.src_num_rows, raw.node_bufs[ns].get(),
-          raw.layout.node_offsets[ns].back(),
-          reinterpret_cast<char*>(raw.feature_bufs[ns][f].get()),
-          raw.layout.num_nodes[ns], feature.row_bytes, rows_per_task,
-          &gather_tasks);
-    }
-  }
+  auto schedule_gather_tasks =
+      [&](const std::vector<std::vector<MergeConfig::Feature>>& feature_sets,
+          const std::vector<std::unique_ptr<InputIdx[]>>& idx_bufs,
+          const std::vector<std::vector<std::size_t>>& offsets,
+          const std::vector<std::size_t>& padded_counts,
+          std::vector<std::vector<std::unique_ptr<uint8_t[]>>>* bufs) {
+        for (std::size_t idx = 0; idx < feature_sets.size(); idx++) {
+          for (std::size_t f = 0; f < feature_sets[idx].size(); f++) {
+            const auto& feature = feature_sets[idx][f];
+            if (!feature.gather_in_cc) continue;
+            AppendGatherRowsTasks(
+                feature.src_data, feature.src_num_rows, idx_bufs[idx].get(),
+                offsets[idx].back(),
+                reinterpret_cast<char*>((*bufs)[idx][f].get()),
+                padded_counts[idx], feature.row_bytes, rows_per_task,
+                &gather_tasks);
+          }
+        }
+      };
+  schedule_gather_tasks(config.features, raw.node_bufs, raw.layout.node_offsets,
+                        raw.layout.num_nodes, &raw.feature_bufs);
+  schedule_gather_tasks(config.edge_features, raw.edge_idx_bufs,
+                        raw.layout.edge_offsets, raw.layout.num_edges,
+                        &raw.edge_feature_bufs);
 
   // Copy the graph structure. Each sample writes in its own slice.
   util::concurrency::ConcurrentForLoop(
@@ -663,12 +713,17 @@ absl::StatusOr<std::optional<RawMergedBatch>> Sampler::MergeBuildersNoGil(
                 raw.layout.node_offsets[edgeset.source_nodeset][i];
             const std::size_t trg_offset =
                 raw.layout.node_offsets[edgeset.target_nodeset][i];
-            int64_t* dst_src =
-                raw.edge_bufs[es].get() + raw.layout.edge_offsets[es][i];
+            const std::size_t edge_offset = raw.layout.edge_offsets[es][i];
+            int64_t* dst_src = raw.edge_bufs[es].get() + edge_offset;
             int64_t* dst_trg = dst_src + raw.layout.num_edges[es];
             for (const auto& [src, trg] : b.edgesets[es].edges) {
               *(dst_src++) = static_cast<int64_t>(src + src_offset);
               *(dst_trg++) = static_cast<int64_t>(trg + trg_offset);
+            }
+            if (config.need_edge_idxs[es]) {
+              const auto& edge_idxs = b.edgesets[es].edge_idxs;
+              std::copy(edge_idxs.begin(), edge_idxs.end(),
+                        raw.edge_idx_bufs[es].get() + edge_offset);
             }
           }
         }
@@ -691,9 +746,13 @@ absl::StatusOr<std::optional<RawMergedBatch>> Sampler::MergeBuildersNoGil(
     FillPaddingEdgeEndpoints(raw.layout, edgeset.target_nodeset,
                              dst_trg + num_real,
                              dst_trg + raw.layout.num_edges[es]);
+    if (config.need_edge_idxs[es]) {
+      std::fill(raw.edge_idx_bufs[es].get() + num_real,
+                raw.edge_idx_bufs[es].get() + raw.layout.num_edges[es], 0);
+    }
   }
 
-  // Gather the features (requires the node idxs).
+  // Gather the features (requires the node and edge idxs).
   std::atomic<bool> any_out_of_bounds = false;
   util::concurrency::ConcurrentForLoop(
       gather_tasks.size(), &thread_pool, gather_tasks.size(),
@@ -706,8 +765,8 @@ absl::StatusOr<std::optional<RawMergedBatch>> Sampler::MergeBuildersNoGil(
       });
   if (any_out_of_bounds.load()) {
     return absl::InvalidArgumentError(
-        "Node indices out of the bounds of the feature values. Make sure the "
-        "features have one value per node.");
+        "Node or edge indices out of the bounds of the feature values. Make "
+        "sure the features have one value per node or edge.");
   }
   return raw;
 }
@@ -716,24 +775,33 @@ nb::tuple Sampler::ExportMergedBatch(const MergeConfig& config,
                                      RawMergedBatch* raw) const {
   const std::size_t num_nodesets = nodesets_.size();
   const std::size_t num_edgesets = edgesets_.size();
-  nb::dict py_nodesets;
-  nb::dict py_offsets;
-  for (std::size_t ns = 0; ns < num_nodesets; ns++) {
-    const std::size_t num_nodes = raw->layout.num_nodes[ns];
+  auto export_features =
+      [](const std::vector<MergeConfig::Feature>& feature_specs,
+         std::vector<std::unique_ptr<uint8_t[]>>* feature_bufs,
+         std::size_t num_rows) -> nb::dict {
     nb::dict py_features;
-    for (std::size_t f = 0; f < config.features[ns].size(); f++) {
-      const auto& feature = config.features[ns][f];
+    for (std::size_t f = 0; f < feature_specs.size(); f++) {
+      const auto& feature = feature_specs[f];
       if (!feature.gather_in_cc) {
         py_features[feature.name] = nb::none();
         continue;
       }
-      uint8_t* data = raw->feature_bufs[ns][f].release();
+      uint8_t* data = (*feature_bufs)[f].release();
       nb::capsule owner(data, [](void* p) noexcept { delete[] (uint8_t*)p; });
       const nb::object arr = nb::cast(nb::ndarray<uint8_t, nb::numpy>(
-          data, {num_nodes, feature.row_bytes}, owner));
+          data, {num_rows, feature.row_bytes}, owner));
       py_features[feature.name] =
           arr.attr("view")(feature.dtype).attr("reshape")(feature.reshape);
     }
+    return py_features;
+  };
+
+  nb::dict py_nodesets;
+  nb::dict py_offsets;
+  for (std::size_t ns = 0; ns < num_nodesets; ns++) {
+    const std::size_t num_nodes = raw->layout.num_nodes[ns];
+    nb::dict py_features =
+        export_features(config.features[ns], &raw->feature_bufs[ns], num_nodes);
     InputIdx* idx_data = raw->node_bufs[ns].release();
     nb::capsule idx_owner(idx_data,
                           [](void* p) noexcept { delete[] (InputIdx*)p; });
@@ -747,15 +815,27 @@ nb::tuple Sampler::ExportMergedBatch(const MergeConfig& config,
         raw->layout.node_offsets[ns]);
   }
   nb::dict py_edgesets;
+  nb::dict py_num_real_edges;
   for (std::size_t es = 0; es < num_edgesets; es++) {
+    const std::size_t num_edges = raw->layout.num_edges[es];
     int64_t* data = raw->edge_bufs[es].release();
     nb::capsule owner(data, [](void* p) noexcept { delete[] (int64_t*)p; });
-    py_edgesets[string_to_py_str(edgesets_[es].name)] =
-        module_index_.edgeset_cls(
-            Adjacency(data, {2, raw->layout.num_edges[es]}, owner));
+    nb::dict py_features = export_features(
+        config.edge_features[es], &raw->edge_feature_bufs[es], num_edges);
+    if (config.export_edge_idxs[es]) {
+      InputIdx* idx_data = raw->edge_idx_bufs[es].release();
+      nb::capsule idx_owner(idx_data,
+                            [](void* p) noexcept { delete[] (InputIdx*)p; });
+      py_features[module_index_.key_idx_feature] = NodeIdxs(
+          reinterpret_cast<int64_t*>(idx_data), {num_edges}, idx_owner);
+    }
+    const nb::str name = string_to_py_str(edgesets_[es].name);
+    py_edgesets[name] = module_index_.edgeset_cls(
+        Adjacency(data, {2, num_edges}, owner), py_features);
+    py_num_real_edges[name] = nb::int_(raw->layout.edge_offsets[es].back());
   }
   return nb::make_tuple(module_index_.graph_cls(py_nodesets, py_edgesets),
-                        py_offsets);
+                        py_offsets, py_num_real_edges);
 }
 
 absl::StatusOr<nb::tuple> Sampler::SampleMerged(
@@ -820,42 +900,88 @@ absl::StatusOr<nb::tuple> SampledBatch::Merge(const std::size_t begin,
                                         overflow, *sampler->schema_));
 }
 
+absl::Status ParseMergeFeatureSpec(const nb::handle& py_feature,
+                                   MergeConfig::Feature* feature) {
+  const auto py_tuple = nb::cast<nb::tuple>(py_feature);
+  DGF_STATUS_CHECK(py_tuple.size() == 4);
+  feature->name = nb::cast<nb::str>(py_tuple[0]);
+  if (!py_tuple[1].is_none()) {
+    feature->gather_in_cc = true;
+    feature->src = nb::cast<RawArray>(py_tuple[1]);
+    DGF_STATUS_CHECK(feature->src.ndim() >= 1);
+    feature->src_data = static_cast<const char*>(feature->src.data());
+    feature->src_num_rows = feature->src.shape(0);
+    feature->row_bytes = feature->src.itemsize();
+    for (std::size_t d = 1; d < feature->src.ndim(); d++) {
+      feature->row_bytes *= feature->src.shape(d);
+    }
+  }
+  feature->dtype = py_tuple[2];
+  feature->reshape = nb::cast<nb::tuple>(py_tuple[3]);
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::unique_ptr<MergeConfig>> Sampler::CreateMergeConfig(
     const nb::dict& padding_num_nodes, const nb::dict& padding_num_edges,
-    const nb::dict& features, const bool return_node_idxs) {
+    const nb::dict& features, const bool return_node_idxs,
+    const nb::dict& edge_features,
+    const std::vector<std::string>& edgesets_to_export_idxs) {
   auto config = std::make_unique<MergeConfig>();
   DGF_ASSIGN_OR_RETURN(config->padding,
                        transform::merge::CreateMergePadding(
                            *schema_, padding_num_nodes, padding_num_edges));
   config->features.resize(nodesets_.size());
   config->export_node_idxs.assign(nodesets_.size(), return_node_idxs);
+  config->edge_features.resize(edgesets_.size());
+  config->export_edge_idxs.assign(edgesets_.size(), false);
+  config->need_edge_idxs.assign(edgesets_.size(), false);
 
   for (const auto item : features) {
     DGF_ASSIGN_OR_RETURN(const int ns,
                          GetItem(schema_->nodeset_name_to_idx,
                                  nb::cast<std::string>(item.first)));
     for (const auto py_feature : nb::cast<nb::list>(item.second)) {
-      const auto py_tuple = nb::cast<nb::tuple>(py_feature);
-      DGF_STATUS_CHECK(py_tuple.size() == 4);
       MergeConfig::Feature feature;
-      feature.name = nb::cast<nb::str>(py_tuple[0]);
-      if (py_tuple[1].is_none()) {
+      DGF_RETURN_IF_ERROR(ParseMergeFeatureSpec(py_feature, &feature));
+      if (!feature.gather_in_cc) {
         // Gathered in python, which requires the node idxs.
         config->export_node_idxs[ns] = true;
-      } else {
-        feature.gather_in_cc = true;
-        feature.src = nb::cast<RawArray>(py_tuple[1]);
-        DGF_STATUS_CHECK(feature.src.ndim() >= 1);
-        feature.src_data = static_cast<const char*>(feature.src.data());
-        feature.src_num_rows = feature.src.shape(0);
-        feature.row_bytes = feature.src.itemsize();
-        for (std::size_t d = 1; d < feature.src.ndim(); d++) {
-          feature.row_bytes *= feature.src.shape(d);
-        }
       }
-      feature.dtype = py_tuple[2];
-      feature.reshape = nb::cast<nb::tuple>(py_tuple[3]);
       config->features[ns].push_back(std::move(feature));
+    }
+  }
+
+  for (const std::string& name : edgesets_to_export_idxs) {
+    DGF_ASSIGN_OR_RETURN(const int edgeset_idx,
+                         GetItem(schema_->edgeset_name_to_idx, name));
+    config->export_edge_idxs[edgeset_idx] = true;
+    config->need_edge_idxs[edgeset_idx] = true;
+  }
+
+  for (const auto item : edge_features) {
+    DGF_ASSIGN_OR_RETURN(const int edgeset_idx,
+                         GetItem(schema_->edgeset_name_to_idx,
+                                 nb::cast<std::string>(item.first)));
+    for (const auto py_feature : nb::cast<nb::list>(item.second)) {
+      MergeConfig::Feature feature;
+      DGF_RETURN_IF_ERROR(ParseMergeFeatureSpec(py_feature, &feature));
+      if (!feature.gather_in_cc) {
+        // Gathered in python, which requires the edge idxs.
+        config->export_edge_idxs[edgeset_idx] = true;
+      }
+      config->need_edge_idxs[edgeset_idx] = true;
+      config->edge_features[edgeset_idx].push_back(std::move(feature));
+    }
+  }
+
+  for (std::size_t edgeset_idx = 0; edgeset_idx < edgesets_.size();
+       edgeset_idx++) {
+    if (config->need_edge_idxs[edgeset_idx] &&
+        !edgesets_[edgeset_idx].has_edge_idxs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Edge set '", edgesets_[edgeset_idx].name,
+          "' was not indexed with edge indices. Create the sampler with "
+          "return_features=True or return_edge_idxs=True."));
     }
   }
   return config;
@@ -1094,6 +1220,45 @@ absl::StatusOr<nb::object> Sampler::SubGraph(
   return ExportToInMemoryGraph(builder);
 }
 
+template <bool HasTimestamp, bool HasEdgeIdx, typename GetEdgeFn>
+absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndexTyped(
+    std::size_t num_edges, const GetEdgeFn& get_and_validate_edge,
+    const std::optional<TimestampsArray>& py_timestamps,
+    std::size_t num_source_nodes, std::size_t num_target_nodes) {
+  if constexpr (HasTimestamp) {
+    if (py_timestamps->shape(0) != num_edges) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected ", num_edges,
+                       " edge timestamps to match adjacency, got ",
+                       py_timestamps->shape(0), "."));
+    }
+  }
+  const auto timestamps_view = [&]() {
+    if constexpr (HasTimestamp) {
+      return py_timestamps->view();
+    } else {
+      return 0;
+    }
+  }();
+  std::vector<Edge<HasTimestamp, HasEdgeIdx>> edges;
+  edges.reserve(num_edges);
+  for (std::size_t i = 0; i < num_edges; i++) {
+    DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
+    Edge<HasTimestamp, HasEdgeIdx> e;
+    e.source = edge.first;
+    e.target = edge.second;
+    if constexpr (HasTimestamp) {
+      e.timestamp = static_cast<Timestamp>(timestamps_view(i));
+    }
+    if constexpr (HasEdgeIdx) {
+      e.edge_idx = static_cast<InputIdx>(i);
+    }
+    edges.push_back(e);
+  }
+  return AdjacencyIndex::CreateFromEdgeList<HasTimestamp, HasEdgeIdx>(
+      std::move(edges), num_source_nodes, num_target_nodes);
+}
+
 // Builds an AdjacencyIndex from a numpy adjacency matrix.
 absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndex(
     const Adjacency& py_adjacency, std::optional<TimestampsArray> py_timestamps,
@@ -1126,52 +1291,28 @@ absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndex(
                           static_cast<InputIdx>(target_node));
   };
 
-  if (py_timestamps.has_value()) {
-    DGF_STATUS_CHECK(!populate_edge_idxs);
-    const auto timestamps_view = py_timestamps->view();
-    std::vector<Edge<true, false>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<true, false> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      e.timestamp = static_cast<Timestamp>(timestamps_view(i));
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<true, false>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+  if (py_timestamps.has_value() && populate_edge_idxs) {
+    return BuildAdjacencyIndexTyped<true, true>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
+  } else if (py_timestamps.has_value()) {
+    return BuildAdjacencyIndexTyped<true, false>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   } else if (populate_edge_idxs) {
-    DGF_STATUS_CHECK(!py_timestamps.has_value());
-    std::vector<Edge<false, true>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<false, true> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      e.edge_idx = static_cast<InputIdx>(i);
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<false, true>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+    return BuildAdjacencyIndexTyped<false, true>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   } else {
-    std::vector<Edge<false, false>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<false, false> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<false, false>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+    return BuildAdjacencyIndexTyped<false, false>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   }
 }
 
-absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
-                                    nb::dict edgeset_timestamp_features) {
+absl::Status Sampler::IndexEdgeSets(
+    const nb::object& py_graph, nb::dict edgeset_timestamp_features,
+    const std::vector<std::string>& edgesets_with_edge_idxs) {
   for (auto item : edgeset_timestamp_features) {
     std::string edgeset_name = nb::cast<std::string>(item.first);
     if (schema_->edgeset_name_to_idx.find(edgeset_name) ==
@@ -1179,6 +1320,15 @@ absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
       return absl::InvalidArgumentError(absl::StrCat(
           "Edgeset '", edgeset_name, "' does not exist in schema"));
     }
+  }
+  std::vector<bool> need_edge_idxs(schema_->edgeset_name_to_idx.size(), false);
+  for (const std::string& edgeset_name : edgesets_with_edge_idxs) {
+    auto it = schema_->edgeset_name_to_idx.find(edgeset_name);
+    if (it == schema_->edgeset_name_to_idx.end()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Edgeset '", edgeset_name, "' does not exist in schema"));
+    }
+    need_edge_idxs[it->second] = true;
   }
   if (!edgeset_timestamp_features.empty()) {
     has_temporal_edgesets_ = true;
@@ -1273,7 +1423,9 @@ absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
     }
 
     // Index the adjacency.
-    bool populate_edge_idxs = (edgeset_idx == edgeset_to_mask_idx_);
+    const bool populate_edge_idxs =
+        (edgeset_idx == edgeset_to_mask_idx_) || need_edge_idxs[edgeset_idx];
+    edgeset.has_edge_idxs = populate_edge_idxs;
     if (edgeset.need_forward) {
       DGF_ASSIGN_OR_RETURN(
           edgeset.forward_index,
@@ -1298,7 +1450,8 @@ absl::StatusOr<std::unique_ptr<Sampler>> CreateSampler(
     const nb::object& graph, const nb::object& plan, const bool debug_sampling,
     const size_t num_threads, const int64_t seed, const nb::object& py_schema,
     std::optional<std::string> edgeset_to_mask = std::nullopt,
-    nb::dict edgeset_timestamp_features = nb::dict()) {
+    nb::dict edgeset_timestamp_features = nb::dict(),
+    std::vector<std::string> edgesets_with_edge_idxs = {}) {
   auto sampler = std::make_unique<Sampler>(num_threads);
 
   // Import the schema
@@ -1315,8 +1468,8 @@ absl::StatusOr<std::unique_ptr<Sampler>> CreateSampler(
     sampler->edgeset_to_mask_idx_ = it->second;
   }
 
-  DGF_RETURN_IF_ERROR(
-      sampler->IndexEdgeSets(graph, edgeset_timestamp_features));
+  DGF_RETURN_IF_ERROR(sampler->IndexEdgeSets(graph, edgeset_timestamp_features,
+                                             edgesets_with_edge_idxs));
   sampler->ComputeStepSlots();
   if (seed >= 0) {
     sampler->rng_ = MakeRng(seed);
@@ -1339,7 +1492,9 @@ NB_MODULE(_in_memory_sampler_ext, m) {
       .def("CreateMergeConfig",
            ValueOrThrowWrapper(&Sampler::CreateMergeConfig),
            nb::arg("padding_num_nodes"), nb::arg("padding_num_edges"),
-           nb::arg("features"), nb::arg("return_node_idxs"))
+           nb::arg("features"), nb::arg("return_node_idxs"),
+           nb::arg("edge_features") = nb::dict(),
+           nb::arg("edgesets_to_export_idxs") = std::vector<std::string>{})
       .def("SubGraph", ValueOrThrowWrapper(&Sampler::SubGraph),
            nb::arg("seed_node_idxs"), nb::arg("random_seed") = nb::none())
       .def("MultiSubGraphs", ValueOrThrowWrapper(&Sampler::MultiSubGraphs),
@@ -1369,7 +1524,8 @@ NB_MODULE(_in_memory_sampler_ext, m) {
         nb::arg("plan"), nb::arg("debug_sampling"), nb::arg("num_threads"),
         nb::arg("seed"), nb::arg("py_schema"),
         nb::arg("edgeset_to_mask") = nb::none(),
-        nb::arg("edgeset_timestamp_features") = nb::dict());
+        nb::arg("edgeset_timestamp_features") = nb::dict(),
+        nb::arg("edgesets_with_edge_idxs") = std::vector<std::string>{});
 
   m.def("BuildAdjacencyIndex", ValueOrThrowWrapper(BuildAdjacencyIndex),
         nb::arg("py_adjacency"), nb::arg("py_timestamps") = nb::none(),

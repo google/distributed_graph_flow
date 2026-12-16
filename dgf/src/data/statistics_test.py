@@ -91,6 +91,65 @@ GraphFeatureStatistics:
 """,
     )
 
+  def test_str_with_edge_sets(self):
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            "n1": statistics_lib.FeatureSetStatistics(
+                features={"f1": statistics_lib.FeatureStatistics(count=2)}
+            )
+        },
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "weight": statistics_lib.FeatureStatistics(
+                        count=3, minimum=0.5, maximum=1.5
+                    )
+                }
+            )
+        },
+    )
+    self.assertEqual(
+        str(stats),
+        """\
+GraphFeatureStatistics:
+  Node Sets (1):
+    'n1':
+      'f1': count=2
+  Edge Sets (1):
+    'e1':
+      'weight': count=3, min=0.5000, max=1.5000
+""",
+    )
+
+  def test_str_without_sets(self):
+    stats = statistics_lib.GraphFeatureStatistics(node_sets={})
+    self.assertEqual(
+        str(stats), "GraphFeatureStatistics:\n  No node sets."
+    )
+
+  def test_str_edge_sets_only(self):
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={},
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "weight": statistics_lib.FeatureStatistics(
+                        count=2, minimum=0.5, maximum=1.5
+                    )
+                }
+            )
+        },
+    )
+    self.assertEqual(
+        str(stats),
+        """\
+GraphFeatureStatistics:
+  Edge Sets (1):
+    'e1':
+      'weight': count=2, min=0.5000, max=1.5000
+""",
+    )
+
   @parameterized.named_parameters(
       (
           "clean_without_mean",

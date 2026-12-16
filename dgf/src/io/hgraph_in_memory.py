@@ -166,22 +166,6 @@ def schema_to_tfgnn_schema(
   return tf_gnn_proto.GraphSchema(node_sets=node_sets, edge_sets=edge_sets)
 
 
-def _create_empty_feature_array(
-    num_rows: int, shape: schema_lib.Shape, format: schema_lib.FeatureFormat
-) -> np.ndarray:
-  tf_dtype = feature_format_lib.FEATURE_FORMAT_TO_TF_DTYPE[format]
-  dtype = tf_dtype.as_numpy_dtype
-  if shape is None:
-    shape = ()
-  resolved_shape = [d if (d is not None and d != -1) else 1 for d in shape]
-  full_shape = (num_rows, *resolved_shape)
-  if format == schema_lib.FeatureFormat.BYTES:
-    fill_value = b""
-    return np.full(full_shape, fill_value, dtype=dtype)
-  else:
-    return np.zeros(full_shape, dtype=dtype)
-
-
 def read_graphai_hgraph(
     path: str,
     container_type: HGraphContainerType | str = HGraphContainerType.TF_RECORD,
@@ -539,20 +523,7 @@ def read_graphai_hgraph(
             f"Node ID {bad_id!r} not found in nodeset {edge_set.target!r}."
         )
 
-    if research_node_format:
-      for feature_name, feature_def in edge_set.features.items():
-        # TODO(gbm): Add reader for edge features with research node format.
-        log.warning(
-            "Edge features are not supported with research_node_format. "
-            "Feature %r will be empty.",
-            feature_name,
-        )
-        features[feature_name] = _create_empty_feature_array(
-            num_rows=adjacency.shape[1],
-            shape=feature_def.shape,
-            format=feature_def.format,
-        )
-    else:
+    if not research_node_format:
       # Deleting source and target from features because they have been
       # converted
       # to adjacencies.

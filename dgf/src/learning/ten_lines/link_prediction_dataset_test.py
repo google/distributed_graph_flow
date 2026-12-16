@@ -16,6 +16,8 @@ import collections
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import in_memory_graph as in_memory_graph_lib
+from dgf.src.data import schema as schema_lib
 from dgf.src.generate import edge_neighbor_generator as edge_neighbor_generator_lib
 from dgf.src.io import jax as jax_io_lib
 from dgf.src.learning.ten_lines import link_prediction_dataset
@@ -793,6 +795,298 @@ class GNNLinkDatasetPreparatorTest(parameterized.TestCase):
               edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig()
           ),
       )
+
+  def test_cached_normalized_edge_features(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_numerical(shape=())}
+            ),
+            "n2": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_numerical(shape=())}
+            ),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={"w": schema_util.float32_numerical(shape=())},
+            ),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n2", features={}),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4,
+                features={"f": np.array([1.0, 2.0, 3.0, 4.0], np.float32)},
+            ),
+            "n2": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4,
+                features={"f": np.array([5.0, 6.0, 7.0, 8.0], np.float32)},
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1, 2, 3], [0, 1, 2, 3]], np.int64),
+                features={"w": np.array([0.1, 0.2, 0.3, 0.4], np.float32)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1, 2, 3], [1, 2, 3, 0]], np.int64),
+                features={},
+            ),
+        },
+    )
+    sampling_config = sampling_config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=1, hop_width=4, reverse=True
+    )
+    base_prep = link_prediction_dataset.GNNLinkDatasetPreparator(
+        graph=graph,
+        schema=schema,
+        sampling_config=sampling_config,
+        batch_size=2,
+        drop_remainder=True,
+        shuffle=False,
+        target_edgeset="e1",
+        num_negative_nodes=2,
+        cache_normalized_features=False,
+        edge_neighbor_generator=(
+            edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+                seed=7
+            )
+        ),
+    )
+    base_prep.prepare()
+    uncached_prep = link_prediction_dataset.GNNLinkDatasetPreparator(
+        graph=graph,
+        schema=schema,
+        sampling_config=sampling_config,
+        batch_size=2,
+        drop_remainder=True,
+        shuffle=False,
+        target_edgeset="e1",
+        num_negative_nodes=2,
+        cache_normalized_features=False,
+        edge_neighbor_generator=(
+            edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+                seed=7
+            )
+        ),
+    )
+    uncached_prep.prepare_from_existing_one(base_prep)
+    uncached_batches = list(uncached_prep.generate_jax())
+
+    for cache_device in ("host", "device"):
+      prep = link_prediction_dataset.GNNLinkDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          sampling_config=sampling_config,
+          batch_size=2,
+          drop_remainder=True,
+          shuffle=False,
+          target_edgeset="e1",
+          num_negative_nodes=2,
+          cache_normalized_features=True,
+          cache_normalized_features_device=cache_device,
+          edge_neighbor_generator=(
+              edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+                  seed=7
+              )
+          ),
+      )
+      prep.prepare_from_existing_one(uncached_prep)
+      self.assertTrue(prep.cache_normalized_features)
+      batches = list(prep.generate_jax())
+      self.assertLen(batches, 2)
+      for cached_batch, uncached_batch in zip(batches, uncached_batches):
+        for cached_graph, uncached_graph, offsets in (
+            (
+                cached_batch.positive_source_graph,
+                uncached_batch.positive_source_graph,
+                cached_batch.positive_source_offsets,
+            ),
+            (
+                cached_batch.positive_target_graph,
+                uncached_batch.positive_target_graph,
+                cached_batch.positive_target_offsets,
+            ),
+            (
+                cached_batch.negative_target_graph,
+                uncached_batch.negative_target_graph,
+                cached_batch.negative_target_offsets,
+            ),
+        ):
+          self.assertIn("w_SOFT_QUANTILE", cached_graph.edge_sets["e1"].features)
+          self.assertEmpty(cached_graph.edge_sets["e2"].features)
+          self.assertEqual(
+              cached_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"].shape[0],
+              cached_graph.edge_sets["e1"].num_edges(),
+          )
+          # Real edges (not linking sentinel nodes) must match uncached values.
+          adjacency = np.asarray(cached_graph.edge_sets["e1"].adjacency)
+          num_real_n1 = int(np.asarray(offsets["n1"])[-1])
+          num_real_n2 = int(np.asarray(offsets["n2"])[-1])
+          real_mask = (adjacency[0] < num_real_n1) & (
+              adjacency[1] < num_real_n2
+          )
+          self.assertTrue(np.any(real_mask))
+          np.testing.assert_allclose(
+              np.asarray(
+                  cached_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"]
+              )[real_mask],
+              np.asarray(
+                  uncached_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"]
+              )[real_mask],
+              atol=1e-6,
+          )
+      if cache_device == "host":
+        for batch in prep.generate():
+          for sampled_graph in (
+              batch.positive_source_graph,
+              batch.positive_target_graph,
+              batch.negative_target_graph,
+          ):
+            self.assertIn(
+                "w_SOFT_QUANTILE", sampled_graph.edge_sets["e1"].features
+            )
+            self.assertNotIn("#idx", sampled_graph.edge_sets["e1"].features)
+            self.assertEmpty(sampled_graph.edge_sets["e2"].features)
+
+      other = link_prediction_dataset.GNNLinkDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          sampling_config=sampling_config,
+          batch_size=2,
+          drop_remainder=True,
+          shuffle=False,
+          target_edgeset="e1",
+          num_negative_nodes=2,
+          cache_normalized_features=True,
+          cache_normalized_features_device=cache_device,
+          edge_neighbor_generator=(
+              edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig(
+                  seed=7
+              )
+          ),
+      )
+      other.prepare_from_existing_one(prep)
+      self.assertTrue(other.cache_normalized_features)
+      for batch in other.generate_jax():
+        self.assertIn(
+            "w_SOFT_QUANTILE",
+            batch.positive_source_graph.edge_sets["e1"].features,
+        )
+        self.assertEmpty(batch.positive_source_graph.edge_sets["e2"].features)
+
+    # Empty edge set with features disables caching on prepare_from_existing_one.
+    empty_e1_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), np.int64),
+                features={"w": np.zeros((0,), np.float32)},
+            ),
+            "e2": graph.edge_sets["e2"],
+        },
+    )
+    empty_prep = link_prediction_dataset.GNNLinkDatasetPreparator(
+        graph=empty_e1_graph,
+        schema=schema,
+        sampling_config=sampling_config,
+        batch_size=2,
+        drop_remainder=True,
+        shuffle=False,
+        target_edgeset="e1",
+        num_negative_nodes=2,
+        cache_normalized_features=True,
+        edge_neighbor_generator=(
+            edge_neighbor_generator_lib.RandomEdgeNeighborGeneratorConfig()
+        ),
+    )
+    empty_prep.prepare_from_existing_one(uncached_prep)
+    self.assertFalse(empty_prep.cache_normalized_features)
+
+  def test_shares_features_checks_edge_features(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_numerical(shape=())}
+            )
+        },
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"w": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+    node_feature = np.array([1.0, 2.0], np.float32)
+    edge_feature = np.array([0.5, 1.5], np.float32)
+    adjacency = np.array([[0, 1], [1, 0]], np.int64)
+    first_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={"f": node_feature}
+            )
+        },
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=adjacency, features={"w": edge_feature}
+            )
+        },
+    )
+    shared_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={"f": node_feature}
+            )
+        },
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=adjacency, features={"w": edge_feature}
+            )
+        },
+    )
+    copied_edge_feature_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={"f": node_feature}
+            )
+        },
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=adjacency, features={"w": edge_feature.copy()}
+            )
+        },
+    )
+    shorter_edges_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={"f": node_feature}
+            )
+        },
+        edge_sets={
+            "e": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=adjacency[:, :1], features={"w": edge_feature[:1]}
+            )
+        },
+    )
+    self.assertTrue(
+        link_prediction_dataset._shares_features(
+            first_graph, shared_graph, schema
+        )
+    )
+    self.assertFalse(
+        link_prediction_dataset._shares_features(
+            first_graph, copied_edge_feature_graph, schema
+        )
+    )
+    self.assertFalse(
+        link_prediction_dataset._shares_features(
+            first_graph, shorter_edges_graph, schema
+        )
+    )
 
 
 if __name__ == "__main__":

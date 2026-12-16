@@ -80,6 +80,28 @@ class Combine(enum.Enum):
   SUM = "sum"
 
 
+class EdgeFeatureUsage(enum.Enum):
+  """Where the edge embeddings are used by the layer.
+
+  See HeterogeneousGraphConvolutionConfig.edge_features. Edge sets without edge
+  embeddings are not affected.
+
+  Usage example:
+
+  ```python
+  config = HeterogeneousGraphConvolutionConfig.gatv2(dims=64, num_heads=4)
+  config.edge_features = EdgeFeatureUsage.ATTENTION
+  ```
+  """
+
+  # In the messages only.
+  MESSAGE = "MESSAGE"
+  # In the attention score only. Requires message_aggregation="attention".
+  ATTENTION = "ATTENTION"
+  # In the messages, and in the attention score if the layer has one.
+  ALL = "ALL"
+
+
 def default_plan(schema: schema_lib.GraphSchema) -> Plan:
   """Returns the default message passing plan: all edges in both directions."""
   plan: Plan = []
@@ -231,6 +253,8 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
 
   ```
   x_i                    Embedding of node i (feature `embedding_feature`).
+  e_ij                   Embedding of the edge (j -> i) (feature
+                         embedding_feature of the edge set), if any.
 
   For each relation r = (edge set, direction) of `plan`:
 
@@ -238,6 +262,10 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
                = message([x_j ; x_i])    otherwise
                                          Args: `message`,
                                          `message_consumes_target`.
+      With edge embeddings (W_r is a linear projection):
+               = message(x_j + W_r e_ij)
+               = message([x_j ; x_i ; e_ij])
+                                         Arg: edge_features.
 
     aggregate_r(i) = sum_{j in N_r(i)} w_ij * message_ij
         w_ij = 1                                      SUM
@@ -247,7 +275,8 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
              = 1 / sqrt((1+out_deg(j))(1+in_deg(i)))  SYMMETRIC (GCN)
              = softmax_j(logits_ij), per head         ATTENTION
                                          Args: `message_aggregation`,
-                                         `attention` (computes the logits),
+                                         attention (computes the logits,
+                                         also from e_ij, see edge_features),
                                          `attention_dropout_rate`.
 
   messages(i) = sum_r aggregate_r(i)                  SUM
@@ -267,7 +296,8 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
   Attributes:
     plan: Message passing plan. A list of (edge_set_name, is_reversed) tuples.
       If None, messages are passed along all edges in both directions.
-    embedding_feature: Name of the node feature to use for embeddings.
+    embedding_feature: Name of the node feature to use for embeddings. An edge
+      set with a feature of this name has edge embeddings.
     dims: Dimension of the embeddings and hidden layers. Used to build the
       default values of `message`, `update`, and `post`.
     dropout_rate: Dropout rate. Used to build the default values of `update` and
@@ -290,6 +320,10 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
       sorting). Mostly useful in tests to validate the optimized paths.
     attention_dropout_rate: Dropout rate applied to the attention weights during
       training. Requires `message_aggregation='attention'`.
+    edge_features: Where the edge embeddings are used: In the messages, in the
+      attention score (requires message_aggregation='attention'), or in both.
+      Edge sets without edge embeddings are computed as if this option did not
+      exist.
     message: Optional module to apply to edge features to generate messages.
       Defaults to a single-layer MLP.
     update: Optional module to apply to node embeddings after message passing,
@@ -313,6 +347,7 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
   residual: bool = True
   force_basic_implementation: bool = False
   attention_dropout_rate: float = 0.0
+  edge_features: EdgeFeatureUsage = EdgeFeatureUsage.ALL
 
   message: common.GenericLayer | None = layer_registry.field(default=None)
   update: common.GenericLayer | None = layer_registry.field(default=None)
@@ -375,6 +410,15 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
     if self.attention_dropout_rate > 0.0 and not is_attention:
       raise ValueError(
           "attention_dropout_rate requires message_aggregation='attention'."
+      )
+    if not isinstance(self.edge_features, EdgeFeatureUsage):
+      raise ValueError(
+          "edge_features must be an EdgeFeatureUsage, got"
+          f" {self.edge_features!r}."
+      )
+    if self.edge_features == EdgeFeatureUsage.ATTENTION and not is_attention:
+      raise ValueError(
+          "edge_features='ATTENTION' requires message_aggregation='attention'."
       )
     if (
         self.relation_aggregation == RelationAggregation.CONCAT
@@ -675,6 +719,8 @@ class HeterogeneousGraphConvolutionConfig(common.ArchitectureProvider):
     parts = []
     parts.append("X = ...")
     parts.append("MPNN:")
+    if self.edge_features != EdgeFeatureUsage.ALL:
+      parts.append(f"  EdgeFeatures({self.edge_features.value})")
     parts.append(f"  Message({message_input}):")
     parts.append(textwrap.indent(self.message.architecture(), prefix="    "))
     if self.attention is not None:
@@ -748,6 +794,14 @@ class HeterogeneousGraphConvolution(nn.Module):
   config = HeterogeneousGraphConvolutionConfig(plan=message_plan)
   ```
 
+  Edge features:
+
+  An edge set with a feature config.embedding_feature (as created by the
+  EmbedGraph layer for the edge sets with features) has edge embeddings. They
+  are used in the messages and in the attention scores of its relations, see
+  HeterogeneousGraphConvolutionConfig.edge_features. The edge embeddings are not
+  updated by the layer.
+
   Implementation:
 
   The computation of each relation is chosen to minimize the cost: dense layers
@@ -770,6 +824,7 @@ class HeterogeneousGraphConvolution(nn.Module):
   sorted_plan: SortedPlan = dataclasses.field(init=False)
 
   def __post_init__(self):
+    self.config.validate()
     plan = (
         self.config.plan
         if self.config.plan is not None
@@ -806,15 +861,39 @@ class HeterogeneousGraphConvolution(nn.Module):
         for dst_nodeset in sorted(self.sorted_plan)
     }
 
+    attention_relations = [
+        relation
+        for relations in relations_by_dst.values()
+        for relation in relations
+    ]
+    if config.edge_features == EdgeFeatureUsage.MESSAGE:
+      # The attention scores ignore the edge embeddings.
+      attention_relations = [
+          dataclasses.replace(relation, edge_values=None)
+          for relation in attention_relations
+      ]
+    elif config.edge_features == EdgeFeatureUsage.ATTENTION:
+      # The messages ignore the edge embeddings.
+      relations_by_dst = {
+          dst_nodeset: [
+              dataclasses.replace(relation, edge_values=None)
+              for relation in relations
+          ]
+          for dst_nodeset, relations in relations_by_dst.items()
+      }
+    elif config.edge_features == EdgeFeatureUsage.ALL:
+      # Both messages and attention scores consume the edge embeddings.
+      pass
+    else:
+      raise ValueError(f"Unsupported edge_features: {config.edge_features}")
+
     # Attention logits of all the relations (computed together to share the
     # per node set projections).
     logits_by_relation: graph_attention.LogitsByRelation = {}
     if config.attention is not None:
-      logits_by_relation = config.attention.make(name="attention")([
-          relation
-          for relations in relations_by_dst.values()
-          for relation in relations
-      ])
+      logits_by_relation = config.attention.make(name="attention")(
+          attention_relations
+      )
 
     # Initialize with all original node sets to avoid dropping any.
     new_node_sets = dict(graph.node_sets)
@@ -847,10 +926,16 @@ class HeterogeneousGraphConvolution(nn.Module):
       reverse: bool,
   ) -> Relation:
     """Gathers the edges of a relation, sorted by target if it pays off."""
-    source_idxs = graph.edge_sets[edgeset_name].adjacency[0]
-    target_idxs = graph.edge_sets[edgeset_name].adjacency[1]
+    edge_set = graph.edge_sets[edgeset_name]
+    source_idxs = edge_set.adjacency[0]
+    target_idxs = edge_set.adjacency[1]
     if reverse:
       source_idxs, target_idxs = target_idxs, source_idxs
+    edge_values = None
+    embedding_feature = self.config.embedding_feature
+    if embedding_feature in self.schema.edge_sets[edgeset_name].features:
+      # The edge set has edge embeddings.
+      edge_values = edge_set.features[embedding_feature]
 
     src_values = features[src_nodeset]
     num_src_nodes = src_values.shape[0]
@@ -865,9 +950,18 @@ class HeterogeneousGraphConvolution(nn.Module):
         )
     )
     if indices_are_sorted:
-      source_idxs, target_idxs = message_passing_ops.sort_edges_by_dst(
-          source_idxs, target_idxs, num_src_nodes, num_dst_nodes
-      )
+      if edge_values is None:
+        source_idxs, target_idxs = message_passing_ops.sort_edges_by_dst(
+            source_idxs, target_idxs, num_src_nodes, num_dst_nodes
+        )
+      else:
+        # The edge embeddings are sorted with the edges.
+        order = message_passing_ops.edge_order_by_dst(
+            target_idxs, num_dst_nodes
+        )
+        source_idxs = source_idxs[order]
+        target_idxs = target_idxs[order]
+        edge_values = edge_values[order]
     return Relation(
         name=f"{edgeset_name}_{'rev' if reverse else 'fwd'}",
         src_nodeset=src_nodeset,
@@ -880,6 +974,7 @@ class HeterogeneousGraphConvolution(nn.Module):
         num_dst_nodes=num_dst_nodes,
         num_edges=num_edges,
         indices_are_sorted=indices_are_sorted,
+        edge_values=edge_values,
     )
 
   def aggregate(
@@ -1052,17 +1147,36 @@ class HeterogeneousGraphConvolution(nn.Module):
       src_weights: jt.Float[jt.Array, "num_src_nodes 1"] | None,
       training: bool,
   ) -> jt.Float[jt.Array, "num_edges msg_dims"]:
-    """Computes `message(x_j) * src_weights[j]` for each edge (j -> i)."""
+    """Computes message(x_j) * src_weights[j] for each edge (j -> i).
+
+    With edge embeddings, the message is message(x_j + W_r e_ij).
+
+    Args:
+      relation: The relation.
+      src_weights: Weight of each source node, or None.
+      training: Is the model in training or serving/evaluation?
+
+    Returns:
+      The message of each edge.
+    """
     assert self.config.message is not None
     message_fn = self.config.message.make(name=f"msg_{relation.name}")
     if (
         self.config.force_basic_implementation
         or relation.num_src_nodes > relation.num_edges
+        or relation.edge_values is not None
     ):
       # Message on the edges.
-      messages = message_fn(
-          relation.src_values[relation.source_idxs], training=training
-      )
+      message_inputs = relation.src_values[relation.source_idxs]
+      if relation.edge_values is not None:
+        # The edge embeddings are projected to the dimension of the nodes.
+        dense_edge = nn.Dense(
+            message_inputs.shape[-1],
+            use_bias=False,
+            name=f"msg_{relation.name}_edge",
+        )
+        message_inputs = message_inputs + dense_edge(relation.edge_values)
+      messages = message_fn(message_inputs, training=training)
       if src_weights is not None:
         messages = messages * src_weights[relation.source_idxs]
       return messages
@@ -1075,17 +1189,29 @@ class HeterogeneousGraphConvolution(nn.Module):
   def basic_messages(
       self, relation: Relation, training: bool
   ) -> jt.Float[jt.Array, "num_edges msg_dims"]:
-    """Computes `message([x_j ; x_i])` on each edge (j -> i) (slow fallback)."""
-    edge_values = jnp.concatenate(
-        [
-            relation.src_values[relation.source_idxs],
-            relation.dst_values[relation.target_idxs],
-        ],
-        axis=-1,
-    )  # [E, 2 * dims]
+    """Computes message([x_j ; x_i]) on each edge (j -> i) (slow fallback).
+
+    With edge embeddings, the message is message([x_j ; x_i ; e_ij]).
+
+    Args:
+      relation: The relation.
+      training: Is the model in training or serving/evaluation?
+
+    Returns:
+      The message of each edge.
+    """
+    message_inputs = [
+        relation.src_values[relation.source_idxs],
+        relation.dst_values[relation.target_idxs],
+    ]
+    if relation.edge_values is not None:
+      # The message also sees the edge embeddings.
+      message_inputs.append(relation.edge_values)
     assert self.config.message is not None
     message_fn = self.config.message.make(name=f"msg_{relation.name}")
-    return message_fn(edge_values, training=training)
+    return message_fn(
+        jnp.concatenate(message_inputs, axis=-1), training=training
+    )
 
   def lal_dense_layers(
       self,
@@ -1132,15 +1258,33 @@ class HeterogeneousGraphConvolution(nn.Module):
       dense_src: nn.Dense,
       dense_dst: nn.Dense,
   ) -> jt.Float[jt.Array, "num_edges hidden_dims"]:
-    """Computes `activation(dense_src(x_j) + dense_dst(x_i))` on each edge."""
-    return linear_activation_linear.activation(
-        message_passing_ops.project_on_edges(
-            dense_src, relation.src_values, relation.source_idxs
-        )
-        + message_passing_ops.project_on_edges(
-            dense_dst, relation.dst_values, relation.target_idxs
-        )
+    """Computes activation(dense_src(x_j) + dense_dst(x_i)) on each edge.
+
+    With edge embeddings, dense_edge(e_ij) is added before the activation.
+
+    Args:
+      relation: The relation.
+      linear_activation_linear: The "LAL" decomposition of the message block.
+      dense_src: Dense layer applied on the source nodes.
+      dense_dst: Dense layer applied on the target nodes.
+
+    Returns:
+      The activation of each edge.
+    """
+    pre_activations = message_passing_ops.project_on_edges(
+        dense_src, relation.src_values, relation.source_idxs
+    ) + message_passing_ops.project_on_edges(
+        dense_dst, relation.dst_values, relation.target_idxs
     )
+    if relation.edge_values is not None:
+      # The edge embeddings are the third input of the first dense layer.
+      dense_edge = nn.Dense(
+          linear_activation_linear.hidden_dims,
+          use_bias=False,
+          name=f"msg_{relation.name}_edge",
+      )
+      pre_activations = pre_activations + dense_edge(relation.edge_values)
+    return linear_activation_linear.activation(pre_activations)
 
   def aggregate_lal_messages(
       self,
@@ -1167,8 +1311,12 @@ class HeterogeneousGraphConvolution(nn.Module):
     num_edges = relation.num_edges
 
     # Project on nodes (N_src + 2 N_dst Dense rows) when cheaper than
-    # projecting on edges (3 E Dense rows).
-    if num_src_nodes + 2 * num_dst_nodes <= 3 * num_edges:
+    # projecting on edges (3 E Dense rows). With edge embeddings, the
+    # activations are always computed on the edges.
+    if (
+        relation.edge_values is None
+        and num_src_nodes + 2 * num_dst_nodes <= 3 * num_edges
+    ):
       # Node-level projections, then fused gather + activation + segment_sum
       # on the edges, then output projection on the nodes.
       aggregated_activations = message_passing_ops.make_fused_activation_reduce(

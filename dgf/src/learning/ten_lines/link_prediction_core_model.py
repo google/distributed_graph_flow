@@ -23,6 +23,7 @@ from dgf.src.learning.jax.layers import hetero_gnn
 from dgf.src.learning.jax.layers import preprocess
 from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.jax.layers.registry import registry as layer_registry  # pylint: disable=g-importing-member
+from dgf.src.learning.ten_lines import common as ten_lines_common
 from dgf.src.util import log
 import flax.linen as nn
 import jax
@@ -131,17 +132,15 @@ class Encoder(nn.Module):
     embedded_schema = self.config.embbed_graph.output_schema(self.schema)
     graph = graph_embedder(graph, training=training)
 
-    # Apply pre_mlp per nodeset following embedded_schema order.
-    new_node_sets = {}
-    for nodeset_name in embedded_schema.node_sets:
-      nodeset_value = graph.node_sets[nodeset_name]
-      embedded_features = self.config.pre_mlp.make(
-          name=f"pre_conv_{nodeset_name}"
-      )(nodeset_value.features["embedding"], training=training)
-      new_node_sets[nodeset_name] = dataclasses.replace(
-          nodeset_value, features={"embedding": embedded_features}
-      )
-    graph = dataclasses.replace(graph, node_sets=new_node_sets)
+    # Project node and edge embeddings into the shared hidden space.
+    graph = ten_lines_common.project_embedded_graph(
+        graph,
+        embedded_schema,
+        self.config.pre_mlp,
+        node_prefix="pre_conv_",
+        edge_prefix="pre_conv_edge_",
+        training=training,
+    )
 
     # Message passing between nodes
     conv_config = self.config.graph_conv

@@ -148,6 +148,68 @@ class GenHGraphTest(parameterized.TestCase):
     self.assertIn("e2", graph.edge_sets)
     self.assertIsInstance(graph.node_sets["n1"].features["f1"], np.ndarray)
 
+  def test_generate_in_memory_graph_edge_features(self):
+    graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        node_ids=True, edge_ids=True, semantic=True, edge_features=True
+    )
+    self.assertEqual(in_memory_graph_validate_lib.issues(graph, schema), [])
+    test_util.assert_are_equal(
+        self,
+        graph.edge_sets["e1"].features,
+        {
+            "#id": np.array([b"a", b"b"]),
+            "weight": np.array([0.5, 1.5], dtype=np.float32),
+            "kind": np.array([3, 7], dtype=np.int64),
+        },
+    )
+    test_util.assert_are_equal(
+        self,
+        graph.edge_sets["e2"].features,
+        {
+            "#id": np.array([b"A", b"B"]),
+            "pair": np.array([[1, 2], [3, 4]], dtype=np.int64),
+        },
+    )
+
+  def test_generate_schema_without_edge_features(self):
+    schema = gen_test_graph.generate_schema()
+    self.assertEqual(schema.edge_sets["e1"].features, {})
+    self.assertEqual(schema.edge_sets["e2"].features, {})
+
+  def test_generate_graph_pieces_edge_features(self):
+    _, edge_sets, schema = gen_test_graph.generate_graph_pieces(
+        edge_features=True
+    )
+    self.assertEqual(
+        list(schema.edge_sets["e1"].features), ["#id", "weight", "kind"]
+    )
+    self.assertEqual(list(schema.edge_sets["e2"].features), ["#id", "pair"])
+    test_util.assert_are_equal(
+        self,
+        [edge.features for edge in edge_sets["e1"]],
+        [
+            {
+                "weight": np.array(0.5, dtype=np.float32),
+                "kind": np.array(3, dtype=np.int64),
+            },
+            {
+                "weight": np.array(1.5, dtype=np.float32),
+                "kind": np.array(7, dtype=np.int64),
+            },
+        ],
+    )
+    test_util.assert_are_equal(
+        self,
+        [edge.features for edge in edge_sets["e2"]],
+        [
+            {"pair": np.array([1, 2], dtype=np.int64)},
+            {"pair": np.array([3, 4], dtype=np.int64)},
+        ],
+    )
+
 
 def test_generate_in_memory_graph_default_values(self):
   """Tests generate_in_memory_graph with default values."""

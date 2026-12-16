@@ -593,7 +593,6 @@ class NodeEmbeddingModel(common.Model):
         graph,
         self._data.schema,
         normalizers=(live.normalizer,),
-        normalized_schemas=(),
         padded_nodes_per_batch=num_padded_nodes,
         batch_size=self._data.hparams.batch_size,
         num_examples=num_seed_nodes,
