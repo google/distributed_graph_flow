@@ -626,6 +626,50 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
     assert large_nodes is not None and zero_nodes is not None
     self.assertGreater(large_nodes, zero_nodes)
 
+  def test_preparation_with_preprocess_merged_graph(self):
+    graph = gen_test_graph.generate_in_memory_graph(True, False)
+    schema = gen_test_graph.generate_schema(True, False, True, False)
+    sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=2, hop_width=3, reverse=True
+        ),
+        schema,
+    )
+    num_calls = 0
+
+    def count_calls(merged, merge_offsets):
+      del merge_offsets
+      nonlocal num_calls
+      num_calls += 1
+      return merged
+
+    def create_preparator(preprocess_merged_graph):
+      return node_prediction_dataset.GNNDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          sampling_plan=sampling_plan,
+          batch_size=2,
+          drop_remainder=True,
+          shuffle=False,
+          cache_normalized_features=True,
+          preprocess_merged_graph=preprocess_merged_graph,
+      )
+
+    preparator = create_preparator(count_calls)
+    preparator.prepare()
+    # Applied on each batch to compute the feature statistics, but not to
+    # compute the padding: The batches are padded before preprocess_merged_graph.
+    self.assertEqual(num_calls, graph.node_sets["n1"].num_nodes // 2)
+
+    # The features cannot be normalized before preprocess_merged_graph.
+    self.assertFalse(preparator.cache_normalized_features)
+    reference_preparator = create_preparator(None)
+    reference_preparator.prepare()
+    self.assertTrue(reference_preparator.cache_normalized_features)
+    other_preparator = create_preparator(count_calls)
+    other_preparator.prepare_from_existing_one(reference_preparator)
+    self.assertFalse(other_preparator.cache_normalized_features)
+
   def test_target_nodeset_statistics_use_seed_nodes_only(self):
     schema = schema_lib.GraphSchema(
         node_sets={

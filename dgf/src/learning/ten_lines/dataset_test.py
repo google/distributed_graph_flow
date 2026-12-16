@@ -674,6 +674,74 @@ class EvaluationTest(parameterized.TestCase):
     with self.assertRaises(dataset.merge_lib.InsufficientPaddingError):
       list(generator.batch_iterator())
 
+  def test_preprocess_merged_graph_in_memory_and_tf_sample(self):
+    graph = gen_test_graph.generate_in_memory_graph(variable_length=False)
+    schema = gen_test_graph.generate_schema(variable_length=False)
+    seen_offsets = []
+
+    def scale_f2(
+        merged: in_memory_graph.InMemoryGraph,
+        offsets: dict[str, np.ndarray],
+    ) -> in_memory_graph.InMemoryGraph:
+      seen_offsets.append(offsets)
+      node_sets = dict(merged.node_sets)
+      n1 = node_sets["n1"]
+      features = dict(n1.features)
+      features["f2"] = features["f2"] * 10
+      node_sets["n1"] = in_memory_graph.InMemoryNodeSet(
+          num_nodes=n1.num_nodes, features=features
+      )
+      return in_memory_graph.InMemoryGraph(
+          node_sets=node_sets, edge_sets=merged.edge_sets
+      )
+
+    base_gen = _make_sample_generator(graph, schema, batch_size=2)
+    base_batches = list(base_gen.batch_iterator())
+
+    hooked_gen = _make_sample_generator(
+        graph, schema, batch_size=2, preprocess_merged_graph=scale_f2
+    )
+    hooked_batches = list(hooked_gen.batch_iterator())
+    self.assertLen(hooked_batches, len(base_batches))
+    self.assertLen(seen_offsets, len(base_batches))
+    for (base_g, base_off), (hooked_g, hooked_off) in zip(
+        base_batches, hooked_batches, strict=True
+    ):
+      np.testing.assert_array_equal(
+          hooked_g.node_sets["n1"].features["f2"],
+          base_g.node_sets["n1"].features["f2"] * 10,
+      )
+      test_util.assert_are_equal(self, hooked_off, base_off)
+
+    # Also verify on PATH_TF_SAMPLE_TF_RECORD (fused C++ merged read path).
+    self.assertTrue(tf_graph_sample.can_read_merged_tfgnn_graphs(schema))
+    samples_path = os.path.join(self.create_tempdir().full_path, "s.tfrecord")
+    tf_graph_sample.write_tfgnn_graphs_single_file(
+        (sample for sample in base_gen.single_iterator()), samples_path, schema
+    )
+    seen_offsets.clear()
+    tf_gen = dataset.SampleGeneratorFromAnything(
+        graph=samples_path,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=None,
+        sampling_config=sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1"
+        ),
+        format=dataset.GraphFormat.PATH_TF_SAMPLE_TF_RECORD,
+        drop_remainder=False,
+        shuffle=False,
+        preprocess_merged_graph=scale_f2,
+    )
+    tf_batches = list(tf_gen.batch_iterator())
+    self.assertLen(tf_batches, len(base_batches))
+    self.assertLen(seen_offsets, len(base_batches))
+    for (base_g, _), (tf_g, _) in zip(base_batches, tf_batches, strict=True):
+      np.testing.assert_array_equal(
+          tf_g.node_sets["n1"].features["f2"],
+          base_g.node_sets["n1"].features["f2"] * 10,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

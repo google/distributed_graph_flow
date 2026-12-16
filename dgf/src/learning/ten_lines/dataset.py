@@ -226,6 +226,13 @@ class SampleGeneratorFromAnything:
       Callable[[in_memory_graph.InMemoryGraph], in_memory_graph.InMemoryGraph]
       | None
   ) = None
+  preprocess_merged_graph: (
+      Callable[
+          [in_memory_graph.InMemoryGraph, dict[str, np.ndarray]],
+          in_memory_graph.InMemoryGraph,
+      ]
+      | None
+  ) = None
   preprocess_serialized_examples: (
       Callable[[Sequence[bytes]], Sequence[bytes]] | None
   ) = None
@@ -494,7 +501,7 @@ class SampleGeneratorFromAnything:
 
     return batch_generator, single_generator
 
-  def iterator_builder(
+  def _build_raw_iterators(
       self,
   ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
     if self.temporal and self.format != GraphFormat.IN_MEMORY_GRAPH:
@@ -552,3 +559,21 @@ class SampleGeneratorFromAnything:
 
     else:
       raise ValueError(f"Unsupported format: {self.format}")
+
+  def iterator_builder(
+      self,
+  ) -> tuple[BatchSampleGeneratorIteratorFn, SingleSampleGeneratorIteratorFn]:
+    batch_iterator, single_iterator = self._build_raw_iterators()
+
+    def preprocessed_batch_iterator():
+      # Read when the iteration starts: preprocess_merged_graph can be changed
+      # after the initialization.
+      preprocess_fn = self.preprocess_merged_graph
+      if preprocess_fn is None:
+        return batch_iterator()
+      return (
+          (preprocess_fn(merged_graph, merge_offsets), merge_offsets)
+          for merged_graph, merge_offsets in batch_iterator()
+      )
+
+    return preprocessed_batch_iterator, single_iterator

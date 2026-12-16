@@ -191,6 +191,13 @@ class GNNDatasetPreparator:
       ]
       | None
   ) = None
+  preprocess_merged_graph: (
+      Callable[
+          [in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray]],
+          in_memory_graph_lib.InMemoryGraph,
+      ]
+      | None
+  ) = None
   preprocess_serialized_examples: (
       Callable[[Sequence[bytes]], Sequence[bytes]] | None
   ) = None
@@ -256,6 +263,7 @@ class GNNDatasetPreparator:
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
         preprocess_graph=self.preprocess_graph,
+        preprocess_merged_graph=self.preprocess_merged_graph,
         preprocess_serialized_examples=self.preprocess_serialized_examples,
     )
 
@@ -266,6 +274,7 @@ class GNNDatasetPreparator:
         "seed_timestamps" in other_live.normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
         or self.preprocess_graph is not None
+        or self.preprocess_merged_graph is not None
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -335,6 +344,7 @@ class GNNDatasetPreparator:
         edgeset_timestamp_features=self.edgeset_timestamp_features,
         nodeset_timestamp_features=self.nodeset_timestamp_features,
         preprocess_graph=self.preprocess_graph,
+        preprocess_merged_graph=self.preprocess_merged_graph,
         preprocess_serialized_examples=self.preprocess_serialized_examples,
     )
 
@@ -397,6 +407,9 @@ class GNNDatasetPreparator:
     # Compute the batched graph statistics (for the padding)
     if self.verbose_preparation:
       log.info("Compute graph statistics for padding")
+    # The batches are padded before preprocess_merged_graph is applied: The
+    # padding is computed on the batches without it.
+    sample_generator.preprocess_merged_graph = None
     padding = padding_lib.padding_from_graph_generator(
         self.schema,
         gen_raw_samples_iter,
@@ -405,6 +418,7 @@ class GNNDatasetPreparator:
             sample_generator.sampling_config, "max_timeseries_len", None
         ),
     )
+    sample_generator.preprocess_merged_graph = self.preprocess_merged_graph
     if self.verbose_preparation:
       log.info(
           "  padding: %s",
@@ -440,6 +454,7 @@ class GNNDatasetPreparator:
         "seed_timestamps" in normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
         or self.preprocess_graph is not None
+        or self.preprocess_merged_graph is not None
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -857,6 +872,13 @@ def prepare_datasets(
         ]
         | None
     ) = None,
+    preprocess_train_merged_graph: (
+        Callable[
+            [in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray]],
+            in_memory_graph_lib.InMemoryGraph,
+        ]
+        | None
+    ) = None,
     preprocess_serialized_examples: (
         Callable[[Sequence[bytes]], Sequence[bytes]] | None
     ) = None,
@@ -965,6 +987,7 @@ def prepare_datasets(
       seed_node_idxs=train_seed_node_idxs,
       shuffle=True,
       preprocess_graph=preprocess_train_graph,
+      preprocess_merged_graph=preprocess_train_merged_graph,
       **common_kwargs,
   )
   train_dataset.prepare()
