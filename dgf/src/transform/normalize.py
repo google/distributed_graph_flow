@@ -32,6 +32,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.data import statistics as statistics_lib
 from dgf.src.data import tf_in_memory_graph
 from dgf.src.transform import normalize_base
+from dgf.src.transform import normalize_ext
 from dgf.src.transform import normalize_text
 from dgf.src.util import log
 from dgf.src.util.weak_dep.weak_dep_tensorflow import tf
@@ -294,53 +295,15 @@ class SoftQuantileNormalizer(AbstractFeatureNormalizer):
     }
 
   @functools.cached_property
-  def _bucket_widths(self) -> np.ndarray:
-    """Gets the difference between the two quantiles of each bucket.
-
-    Computed once: The quantiles should not be modified after the first
-    normalization.
-    """
-    return np.maximum(self.quantiles[1:] - self.quantiles[:-1], 1e-12)
+  def _quantiles_f32(self) -> np.ndarray:
+    """Gets contiguous float32 quantiles for the C++ normalizer."""
+    return np.ascontiguousarray(self.quantiles, dtype=np.float32)
 
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
     # TODO(gbm): Add support for multi-dim features.
-
-    value = value.astype(np.float32)
-    # Without mask_non_finite, inputs are expected to be finite. A NaN still
-    # gives NaN and ±inf clips to ±100, the same as in normalize_tensorflow.
-
-    # Index of the quantile bucket of each value, between 0 and
-    # len(quantiles)-2. A value is in
-    # [quantiles[bucket_idx], quantiles[bucket_idx+1]), or outside of the
-    # quantiles for the first and last buckets.
-    bucket_idx = np.searchsorted(self.quantiles[1:-1], value, side="right")
-
-    # The soft quantile starts as the position of the value in the buckets: The
-    # integer part is bucket_idx and the decimal part indicates where in the
-    # bucket the value is located.
-    #
-    # Example:
-    #     quantiles = [0.0, 3.0, 5.0, 102.0, 202.5, 303.0]
-    #     value = [4.0]
-    #     # We have
-    #     bucket_idx = 1 # since 4 is in [3, 5)
-    #     position = 1.5 # since 4 is in the middle of [3, 5).
-    #
-    # Note: The difference of 0-d arrays is a scalar, which cannot be updated in
-    # place.
-    soft_quantile = np.asarray(value - self.quantiles[bucket_idx])
-    soft_quantile /= self._bucket_widths[bucket_idx]
-    soft_quantile += bucket_idx.astype(np.float32)
-
-    # Note: This is not really a quantile, so it's fine to adjust it a little:
-    #  * Center the output to [-0.5, 0.5] so that the median is 0.
-    #  * Clip to [-100, 100] to avoid overflows when squaring downstream.
-    soft_quantile /= len(self.quantiles) - 1
-    soft_quantile -= 0.5
-    np.maximum(soft_quantile, -100, out=soft_quantile)
-    np.minimum(soft_quantile, 100, out=soft_quantile)
-    if self.mask_non_finite:
-      soft_quantile = np.where(np.isfinite(value), soft_quantile, np.nan)
+    soft_quantile = normalize_ext.soft_quantile_normalize(
+        value, self._quantiles_f32, self.mask_non_finite
+    )
     return {self.output_feature_name: soft_quantile}
 
   def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
@@ -2418,16 +2381,19 @@ class GraphNormalizer:
     """Normalizes the features of the input graph.
 
     Args:
-      graph: The input `InMemoryGraph` with raw feature values.
+      graph: The input InMemoryGraph with raw feature values.
       **kwargs: Additional keyword arguments forwarded to feature normalizers
-        (e.g., `seed_timestamps`). Each keyword argument must be a `Dict[str,
-        np.ndarray]` keyed by entity (node set or edge set) name.
+        (e.g., seed_timestamps). Each keyword argument must be a mapping from
+        entity (node set or edge set) name to arrays/tensors.
 
     Returns:
-      A new `InMemoryGraph` with normalized feature values.
+      A new InMemoryGraph with normalized feature values.
     """
     # Raises an error if a keyword argument is not accepted by any normalizer.
     self._validate_kwargs(kwargs)
+
+    soft_quantile_items = []
+    soft_quantile_targets = []
 
     # Normalize edgeset features
     dst_graph_edge_sets = {}
@@ -2443,14 +2409,24 @@ class GraphNormalizer:
           edgeset.normalizers, self._edgeset_kwargs[edgeset_name]
       ):
         input_feature_value = input_edgeset.features[normalizer.input_feature]
-        output_features.update(
-            _filter_and_call(
-                normalizer.normalize_numpy,
-                input_feature_value,
-                accepted_kwargs,
-                entity_kwargs,
-            )
-        )
+        if type(normalizer) is SoftQuantileNormalizer:
+          soft_quantile_items.append((
+              input_feature_value,
+              normalizer._quantiles_f32,
+              normalizer.mask_non_finite,
+          ))
+          soft_quantile_targets.append(
+              (output_features, normalizer.output_feature_name)
+          )
+        else:
+          output_features.update(
+              _filter_and_call(
+                  normalizer.normalize_numpy,
+                  input_feature_value,
+                  accepted_kwargs,
+                  entity_kwargs,
+              )
+          )
       dst_graph_edge_sets[edgeset_name] = in_memory_graph.InMemoryEdgeSet(
           adjacency=input_edgeset.adjacency,
           features=output_features,
@@ -2472,18 +2448,36 @@ class GraphNormalizer:
         if normalizer.input_feature not in input_nodeset.features:
           continue
         input_feature_value = input_nodeset.features[normalizer.input_feature]
-        output_features.update(
-            _filter_and_call(
-                normalizer.normalize_numpy,
-                input_feature_value,
-                accepted_kwargs,
-                entity_kwargs,
-            )
-        )
+        if type(normalizer) is SoftQuantileNormalizer:
+          soft_quantile_items.append((
+              input_feature_value,
+              normalizer._quantiles_f32,
+              normalizer.mask_non_finite,
+          ))
+          soft_quantile_targets.append(
+              (output_features, normalizer.output_feature_name)
+          )
+        else:
+          output_features.update(
+              _filter_and_call(
+                  normalizer.normalize_numpy,
+                  input_feature_value,
+                  accepted_kwargs,
+                  entity_kwargs,
+              )
+          )
       dst_graph_node_sets[nodeset_name] = in_memory_graph.InMemoryNodeSet(
           features=output_features,
           num_nodes=input_nodeset.num_nodes,
       )
+
+    if soft_quantile_items:
+      for (output_features, output_feature_name), normalized in zip(
+          soft_quantile_targets,
+          normalize_ext.soft_quantile_normalize_batch(soft_quantile_items),
+          strict=True,
+      ):
+        output_features[output_feature_name] = normalized
 
     dst_graph = in_memory_graph.InMemoryGraph(
         node_sets=dst_graph_node_sets, edge_sets=dst_graph_edge_sets

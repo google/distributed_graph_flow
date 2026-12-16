@@ -22,6 +22,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.data import statistics as statistics_lib
 from dgf.src.io import tf as tf_io
 from dgf.src.transform import normalize as normalize_lib
+from dgf.src.transform import normalize_ext
 from dgf.src.util import gen_test_graph
 from dgf.src.util import schema_util
 from dgf.src.util import test_util
@@ -592,6 +593,201 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(np_out, legacy_np)
     np.testing.assert_array_equal(tf_out, legacy_tf)
+
+  def test_cpp_ext_edge_cases_and_validation(self):
+    quantiles = np.array([0.0, 2.0, 4.0], dtype=np.float32)
+
+    # Non-contiguous strided slice and transposed 2D array.
+    base = np.arange(12, dtype=np.float32).reshape(3, 4)
+    strided = base[:, ::2]
+    transposed = base.T
+    self.assertFalse(strided.flags.c_contiguous)
+    self.assertFalse(transposed.flags.c_contiguous)
+    for arr in (strided, transposed):
+      out = normalize_ext.soft_quantile_normalize(arr, quantiles, False)
+      expected = np.clip(_reference_soft_quantile(quantiles, arr), -100, 100)
+      np.testing.assert_array_equal(out, expected)
+
+    # Empty, bool, uint8, and float64 overflowing float32.
+    empty = np.zeros((0, 3), dtype=np.float32)
+    out_empty = normalize_ext.soft_quantile_normalize(empty, quantiles, False)
+    self.assertEqual(out_empty.shape, (0, 3))
+    self.assertEqual(out_empty.dtype, np.float32)
+
+    bool_arr = np.array([False, True, False], dtype=np.bool_)
+    np.testing.assert_array_equal(
+        normalize_ext.soft_quantile_normalize(bool_arr, quantiles, False),
+        np.clip(
+            _reference_soft_quantile(quantiles, bool_arr.astype(np.float32)),
+            -100,
+            100,
+        ),
+    )
+
+    u8_arr = np.array([0, 2, 4, 255], dtype=np.uint8)
+    np.testing.assert_array_equal(
+        normalize_ext.soft_quantile_normalize(u8_arr, quantiles, False),
+        np.clip(
+            _reference_soft_quantile(quantiles, u8_arr.astype(np.float32)),
+            -100,
+            100,
+        ),
+    )
+
+    f64_overflow = np.array([1.0, 1e300, -1e300], dtype=np.float64)
+    np.testing.assert_array_equal(
+        normalize_ext.soft_quantile_normalize(f64_overflow, quantiles, False),
+        np.array([-0.25, 100.0, -100.0], dtype=np.float32),
+    )
+    masked_overflow = normalize_ext.soft_quantile_normalize(
+        f64_overflow, quantiles, True
+    )
+    self.assertAlmostEqual(float(masked_overflow[0]), -0.25)
+    self.assertTrue(np.isnan(masked_overflow[1]))
+    self.assertTrue(np.isnan(masked_overflow[2]))
+
+    # Scalar (0-d) inputs keep their shape, for all dtypes.
+    for dtype in (np.float32, np.float64, np.int64, np.uint8, np.bool_):
+      out_scalar = normalize_ext.soft_quantile_normalize(
+          np.array(1, dtype=dtype), quantiles, False
+      )
+      self.assertEqual(out_scalar.shape, ())
+      self.assertEqual(out_scalar.dtype, np.float32)
+      self.assertAlmostEqual(float(out_scalar), -0.25)
+
+    # Read-only inputs give the same result as writable ones.
+    for dtype in (np.float32, np.float64, np.int64, np.int32):
+      values = np.array([-1, 1, 3, 5], dtype=dtype)
+      expected = normalize_ext.soft_quantile_normalize(values, quantiles, False)
+      values.setflags(write=False)
+      np.testing.assert_array_equal(
+          normalize_ext.soft_quantile_normalize(values, quantiles, False),
+          expected,
+      )
+
+    # Synchronous and parallel batch execution match.
+    items = [
+        (strided, quantiles, False),
+        (bool_arr, quantiles, False),
+        (u8_arr, quantiles, False),
+    ]
+    for a, b in zip(
+        normalize_ext.soft_quantile_normalize_batch(items, parallel=False),
+        normalize_ext.soft_quantile_normalize_batch(items, parallel=True),
+        strict=True,
+    ):
+      np.testing.assert_array_equal(a, b)
+
+    # Validation error.
+    with self.assertRaisesRegex(ValueError, "at least 2 values"):
+      normalize_ext.soft_quantile_normalize(
+          np.array([1.0], dtype=np.float32),
+          np.array([1.0], dtype=np.float32),
+          False,
+      )
+    with self.assertRaisesRegex(ValueError, "Each item must be"):
+      normalize_ext.soft_quantile_normalize_batch([(strided, quantiles)])
+
+  def test_parallel_graph_batch_matches_single_feature(self):
+    rng = np.random.default_rng(seed=7)
+    node_features = {}
+    node_normalizers = []
+    for idx in range(16):
+      feature_name = f"f_{idx}"
+      quantiles = np.sort(rng.normal(size=10).astype(np.float32))
+      values = rng.normal(scale=2.0, size=64).astype(np.float32)
+      if idx % 3 == 0:
+        values = values.astype(np.float64)
+      elif idx % 3 == 1:
+        values = np.round(values * 10).astype(np.int64)
+      else:
+        values[0] = np.nan
+        values[1] = np.inf
+        values[2] = -np.inf
+      node_features[feature_name] = values
+      node_normalizers.append(
+          normalize_lib.SoftQuantileNormalizer(
+              input_feature=feature_name,
+              output_feature_name=f"{feature_name}_SQ",
+              output_shape=(),
+              quantiles=quantiles,
+              mask_non_finite=(idx % 2 == 0),
+          )
+      )
+    # Include a non-SoftQuantile normalizer and an absent optional feature.
+    node_features["raw_emb"] = np.ones((64, 2), dtype=np.float32)
+    node_normalizers.append(
+        normalize_lib.IdentityNormalizer(
+            input_feature="raw_emb",
+            input_schema=schema_lib.FeatureSchema(
+                format=schema_lib.FeatureFormat.FLOAT_32,
+                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                shape=(2,),
+            ),
+        )
+    )
+    node_normalizers.append(
+        normalize_lib.SoftQuantileNormalizer(
+            input_feature="optional_missing",
+            output_feature_name="optional_missing_SQ",
+            output_shape=(),
+            quantiles=np.array([0.0, 1.0], dtype=np.float32),
+        )
+    )
+    edge_quantiles = np.array([0.0, 1.0, 4.0], dtype=np.float32)
+    edge_values = np.array([-1.0, 0.5, 2.5, 5.0], dtype=np.float32)
+    edge_normalizer = normalize_lib.SoftQuantileNormalizer(
+        input_feature="w",
+        output_feature_name="w_SQ",
+        output_shape=(),
+        quantiles=edge_quantiles,
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "nodes": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=64, features=node_features
+            )
+        },
+        edge_sets={
+            "edges": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1, 2, 3], [1, 2, 3, 0]], dtype=np.int64),
+                features={"w": edge_values},
+            )
+        },
+    )
+    graph_normalizer = normalize_lib.GraphNormalizer(
+        config=normalize_lib.GraphNormalizerConfig(
+            nodesets={
+                "nodes": normalize_lib.NodeSetNormalizerConfig(node_normalizers)
+            },
+            edgesets={
+                "edges": normalize_lib.EdgeSetNormalizerConfig(
+                    source="nodes",
+                    target="nodes",
+                    normalizers=[edge_normalizer],
+                )
+            },
+        )
+    )
+    normalized = graph_normalizer.normalize_numpy(graph)
+    for normalizer in node_normalizers:
+      if normalizer.input_feature not in node_features:
+        self.assertNotIn(
+            normalizer.output_feature_name,
+            normalized.node_sets["nodes"].features,
+        )
+        continue
+      expected = normalizer.normalize_numpy(
+          node_features[normalizer.input_feature]
+      )
+      for out_name, out_val in expected.items():
+        np.testing.assert_array_equal(
+            normalized.node_sets["nodes"].features[out_name], out_val
+        )
+    expected_edge = edge_normalizer.normalize_numpy(edge_values)["w_SQ"]
+    np.testing.assert_array_equal(
+        normalized.edge_sets["edges"].features["w_SQ"], expected_edge
+    )
 
 
 class HashStringNormalizerTest(absltest.TestCase):
