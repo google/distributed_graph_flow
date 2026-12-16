@@ -142,11 +142,21 @@ def _sampled_node_features(random_seed: int) -> list[np.ndarray]:
 
 
 class _RecordingNormalizer:
-  """Minimal normalizer stub that records kwargs passed to `normalize_numpy`."""
+  """Minimal normalizer stub that records kwargs passed to normalize_numpy."""
 
-  def __init__(self, accepted_kwargs: set[str]):
+  def __init__(
+      self,
+      accepted_kwargs: set[str],
+      schema: schema_lib.GraphSchema | None = None,
+  ):
     self.accepted_kwargs = accepted_kwargs
+    self._schema = schema
     self.received_kwargs_list: list[dict[str, object]] = []
+
+  def output_schema(self) -> schema_lib.GraphSchema:
+    if self._schema is not None:
+      return self._schema
+    return schema_lib.GraphSchema(node_sets={}, edge_sets={})
 
   def normalize_numpy(
       self, sample: in_memory_graph.InMemoryGraph, **kwargs
@@ -445,7 +455,7 @@ class InferenceTest(absltest.TestCase):
 
   def test_should_cache_normalized_features_num_cached_graphs(self):
     graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
-    normalizer = _RecordingNormalizer(accepted_kwargs=set())
+    normalizer = _RecordingNormalizer(accepted_kwargs=set(), schema=schema)
     # 4 graph nodes, batch_size=2, padded_nodes_per_batch=2, num_examples=4 ->
     # num_sampled_nodes = 4 * 2 / 2 = 4.
     self.assertTrue(
@@ -453,7 +463,6 @@ class InferenceTest(absltest.TestCase):
             graph,
             schema,
             normalizers=(normalizer,),  # pyrefly: ignore[bad-argument-type]
-            normalized_schemas=(schema,),
             padded_nodes_per_batch=2,
             batch_size=2,
             num_examples=4,
@@ -467,12 +476,66 @@ class InferenceTest(absltest.TestCase):
             graph,
             schema,
             normalizers=(normalizer,),  # pyrefly: ignore[bad-argument-type]
-            normalized_schemas=(schema,),
             padded_nodes_per_batch=2,
             batch_size=2,
             num_examples=4,
             temporal_sampling=False,
             num_cached_graphs=2,
+            allow_temporal_edge_only=False,
+        )
+    )
+
+  def test_should_cache_normalized_features_empty_edgeset_with_features(self):
+    graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+    empty_edge_graph = in_memory_graph.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64),
+                features={"w": np.zeros((0,), dtype=np.float32)},
+            )
+        },
+    )
+    edge_feature_schema = schema_lib.GraphSchema(
+        node_sets=schema.node_sets,
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"w": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+    normalizer_with_edge_features = _RecordingNormalizer(
+        accepted_kwargs=set(), schema=edge_feature_schema
+    )
+    self.assertFalse(
+        inference.should_cache_normalized_features(
+            empty_edge_graph,
+            edge_feature_schema,
+            normalizers=(normalizer_with_edge_features,),  # pyrefly: ignore[bad-argument-type]
+            padded_nodes_per_batch=2,
+            batch_size=2,
+            num_examples=4,
+            temporal_sampling=False,
+            num_cached_graphs=1,
+            allow_temporal_edge_only=False,
+        )
+    )
+    # Empty edge set with no normalized features does not block caching.
+    normalizer_without_edge_features = _RecordingNormalizer(
+        accepted_kwargs=set(), schema=schema
+    )
+    self.assertTrue(
+        inference.should_cache_normalized_features(
+            empty_edge_graph,
+            schema,
+            normalizers=(normalizer_without_edge_features,),  # pyrefly: ignore[bad-argument-type]
+            padded_nodes_per_batch=2,
+            batch_size=2,
+            num_examples=4,
+            temporal_sampling=False,
+            num_cached_graphs=1,
             allow_temporal_edge_only=False,
         )
     )
@@ -526,6 +589,154 @@ class InferenceTest(absltest.TestCase):
     self.assertEqual(batches[1].jax_batch[1].shape, (2,))
     self.assertLen(batches[1].merged_seed_node_idxs, 1)
     self.assertLen(normalizer.received_kwargs_list, 2)
+
+  def test_prepare_prenormalized_graph_temporal_preserves_edge_features(self):
+    graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e": in_memory_graph.InMemoryEdgeSet(
+                adjacency=graph.edge_sets["e"].adjacency,
+                features={
+                    "w": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+                    "ts": np.array([10, 20, 30, 40], dtype=np.int64),
+                },
+            )
+        },
+    )
+    sampling_schema = schema_lib.GraphSchema(
+        node_sets=schema.node_sets,
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={
+                    "w": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                },
+            )
+        },
+    )
+    normalized_schema = schema_lib.GraphSchema(
+        node_sets=schema.node_sets,
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"w_norm": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+
+    class _EdgeNormalizer:
+      accepted_kwargs = set()
+
+      def normalize_numpy(self, sample):
+        return in_memory_graph.InMemoryGraph(
+            node_sets=sample.node_sets,
+            edge_sets={
+                "e": in_memory_graph.InMemoryEdgeSet(
+                    adjacency=sample.edge_sets["e"].adjacency,
+                    features={
+                        "w_norm": sample.edge_sets["e"].features["w"] * 2
+                    },
+                )
+            },
+        )
+
+    norm_graph, sampler_schema = inference.prepare_prenormalized_graph(
+        graph,
+        _EdgeNormalizer(),  # pyrefly: ignore[bad-argument-type]
+        normalized_schema,
+        sampling_schema,
+        temporal_sampling=True,
+    )
+    self.assertIn("w_norm", norm_graph.edge_sets["e"].features)
+    self.assertIn("#raw_creation_time", norm_graph.edge_sets["e"].features)
+    self.assertIn("w_norm", sampler_schema.edge_sets["e"].features)
+    self.assertTrue(
+        sampler_schema.edge_sets["e"]
+        .features["#raw_creation_time"]
+        .is_creation_time
+    )
+
+    plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n", num_hops=1, hop_width=4, temporal_sampling=True
+        ),
+        sampler_schema,
+    )
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=norm_graph,
+        plan=plan,
+        schema=sampler_schema,
+        batch_size=2,
+        padding=_make_padding({"n": 16}, {"e": 16}),
+    )
+    batches = inference.sample_normalized_sub_batches(
+        sampler,
+        np.array([0, 1], dtype=np.int32),
+        schema=sampling_schema,
+        normalizer=_EdgeNormalizer(),  # pyrefly: ignore[bad-argument-type]
+        target_nodeset="n",
+        temporal_sampling=True,
+        is_normalized=True,
+        seed_timestamps=np.array([25, 25], dtype=np.int64),
+        masked_edge_idxs=None,
+        timestamp_feature=None,
+        padded_seed_count=2,
+    )
+    self.assertLen(batches, 1)
+    sampled_edgeset = batches[0].normalized_merged_graph.edge_sets["e"]
+    edge_features = sampled_edgeset.features
+    self.assertIn("w_norm", edge_features)
+    self.assertNotIn("#raw_creation_time", edge_features)
+    self.assertNotIn("ts", edge_features)
+    # Edges in the graph are 0->1 (w=1, ts=10), 1->2 (w=2, ts=20),
+    # 2->3 (w=3, ts=30), 3->0 (w=4, ts=40). Padded edges are self-loops on the
+    # sentinel node; with seed_timestamps=25, only edges with ts <= 25
+    # (w_norm in {2.0, 4.0}) are sampled.
+    adjacency = sampled_edgeset.adjacency
+    real_edge_mask = adjacency[0] != adjacency[1]
+    real_w_norm = edge_features["w_norm"][real_edge_mask]
+    self.assertEqual(set(real_w_norm.tolist()), {2.0, 4.0})
+
+  def test_prepare_prenormalized_graph_reuses_existing_raw_creation_time(self):
+    graph, schema = _make_simple_graph_and_schema(with_timestamp=False)
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e": in_memory_graph.InMemoryEdgeSet(
+                adjacency=graph.edge_sets["e"].adjacency,
+                features={"ts": np.array([10, 20, 30, 40], dtype=np.int64)},
+            )
+        },
+    )
+    edge_schema = schema_lib.GraphSchema(
+        node_sets=schema.node_sets,
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"ts": schema_util.creation_time()},
+            )
+        },
+    )
+    normalizer = _RecordingNormalizer(
+        accepted_kwargs=set(), schema=edge_schema
+    )
+    norm_graph, sampler_schema = inference.prepare_prenormalized_graph(
+        graph,
+        normalizer,  # pyrefly: ignore[bad-argument-type]
+        edge_schema,
+        edge_schema,
+        temporal_sampling=True,
+    )
+    self.assertIn("ts", norm_graph.edge_sets["e"].features)
+    self.assertNotIn("#raw_creation_time", norm_graph.edge_sets["e"].features)
+    self.assertNotIn(
+        "#raw_creation_time", sampler_schema.edge_sets["e"].features
+    )
 
 
 if __name__ == "__main__":

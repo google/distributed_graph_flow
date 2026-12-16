@@ -345,8 +345,8 @@ class NodeEmbeddingModel(common.Model):
     """Returns a rich HTML report describing the model."""
     excluded_features = (
         "; ".join(
-            f"{nodeset_name}: {', '.join(feature_names)}"
-            for nodeset_name, feature_names in sorted(
+            f"{set_name}: {', '.join(feature_names)}"
+            for set_name, feature_names in sorted(
                 self._data.excluded_features.items()
             )
         )
@@ -593,7 +593,6 @@ class NodeEmbeddingModel(common.Model):
         graph,
         self._data.schema,
         normalizers=(live.normalizer,),
-        normalized_schemas=(),
         padded_nodes_per_batch=num_padded_nodes,
         batch_size=self._data.hparams.batch_size,
         num_examples=num_seed_nodes,

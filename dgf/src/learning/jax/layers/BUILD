@@ -418,6 +418,7 @@ py_test(
     deps = [
         ":graph_attention",
         ":hetero_gnn",
+        ":message_passing_ops",
         ":standard",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,

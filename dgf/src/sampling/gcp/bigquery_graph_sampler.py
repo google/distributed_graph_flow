@@ -857,6 +857,7 @@ class BigQueryGraphSampler:
         "BigQuery graph sampler",
         support_non_with_replacement=True,
         support_non_multi_visit=True,
+        support_edge_features=True,
     )
     self._plan = plan
 

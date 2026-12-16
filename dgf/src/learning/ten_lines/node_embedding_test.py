@@ -305,6 +305,45 @@ class CoreModelConfigTest(absltest.TestCase):
         dims=8,
     )
 
+  def test_projected_schema_with_edge_features(self):
+    schema = copy.deepcopy(self.schema)
+    schema.edge_sets["N1_to_N2"].features["w"] = schema_util.float32_embedding(
+        shape=(3,)
+    )
+    config = _core_model_config(standard.ingest_feature(8), gnn_dims=8)
+    projected = config.projected_schema(schema)
+    self.assertEqual(
+        projected.edge_sets["N1_to_N2"].features["embedding"].shape, (8,)
+    )
+    for edgeset_name, edgeset_schema in projected.edge_sets.items():
+      if edgeset_name != "N1_to_N2":
+        self.assertEmpty(edgeset_schema.features)
+
+    # Edge embeddings whose projected dim mismatches gnn_dims must raise.
+    matched_nodes_schema = schema_lib.GraphSchema(
+        node_sets={
+            "N1": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_embedding(shape=(8,))}
+            ),
+            "N2": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_embedding(shape=(8,))}
+            ),
+        },
+        edge_sets={
+            "N1_to_N2": schema_lib.EdgeSchema(
+                source="N1",
+                target="N2",
+                features={"w": schema_util.float32_embedding(shape=(3,))},
+            )
+        },
+    )
+    with self.assertRaisesRegex(
+        ValueError, "pre_mlp must project the embedding of edgeset 'N1_to_N2'"
+    ):
+      _core_model_config(standard.identity(), gnn_dims=8).make(
+          matched_nodes_schema
+      )
+
   def test_pre_mlp_not_generic_block(self):
     self._assert_projected_to(
         _core_model_config(
@@ -324,7 +363,7 @@ class CoreModelConfigTest(absltest.TestCase):
 
   def test_pre_mlp_without_projection_raises(self):
     with self.assertRaisesRegex(
-        ValueError, "`pre_mlp` must project the embedding of nodeset"
+        ValueError, "pre_mlp must project the embedding of nodeset"
     ):
       _core_model_config(standard.identity(), gnn_dims=64).make(self.schema)
 
@@ -1110,7 +1149,7 @@ class WarnOnSuspiciousFeaturesTest(parameterized.TestCase):
       node_embedding_train._warn_on_suspicious_features(self.schema)
     self.assertEmpty(logs)
 
-  def test_warns_on_edgeset_features(self):
+  def test_warns_on_edgeset_label_feature_only(self):
     del self.schema.node_sets["N1"].features["label"]
     self.schema.edge_sets["N1_to_N2"].features = {
         "weight": schema_util.float32_numerical(),
@@ -1118,11 +1157,9 @@ class WarnOnSuspiciousFeaturesTest(parameterized.TestCase):
     }
     with log.capture_logs() as logs:
       node_embedding_train._warn_on_suspicious_features(self.schema)
-    self.assertLen(logs, 2)
+    self.assertLen(logs, 1)
     self.assertIn("N1_to_N2.edge_label", logs[0].text)
     self.assertNotIn("N1_to_N2.weight", logs[0].text)
-    self.assertIn("edgeset features: N1_to_N2.weight", logs[1].text)
-    self.assertIn("N1_to_N2.edge_label", logs[1].text)
 
 
 class NodeEmbeddingTrainTest(parameterized.TestCase):
@@ -1700,6 +1737,10 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
         graph, schema, exclude_features=["label"], **RAPID_TRAINING_KWARGS
     )
     self.assertEqual(model.target_nodeset, "only")
+    self.assertNotIn(
+        "pre_mlp_edge_",
+        str(jax.tree_util.tree_structure(model.data().model_params)),
+    )
 
   @parameterized.parameters(
       "hmpnn", "hgat", "graphsage", "gcn", "gat", "gatv2", "mtalbis"
@@ -2121,8 +2162,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
       )
     with self.assertRaisesRegex(
         ValueError,
-        "Feature 'unknown_feat' in `exclude_features` not found in nodeset"
-        " 'N1'",
+        "Feature 'unknown_feat' in exclude_features not found in 'N1'",
     ):
       node_embedding_train.train_node_embedding_model(
           self.graph,
@@ -2133,8 +2173,7 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
       )
     with self.assertRaisesRegex(
         ValueError,
-        "Feature 'unknown_feat' in `exclude_features` not found in nodeset"
-        " 'N1'",
+        "Feature 'unknown_feat' in exclude_features not found in 'N1'",
     ):
       node_embedding_train.train_node_embedding_model(
           self.graph,
@@ -2586,6 +2625,211 @@ class NodeEmbeddingTemporalAndTimeseriesTest(parameterized.TestCase):
 
     eval_res = model.evaluate(graph, verbose=0)
     self.assertEqual(eval_res.num_examples, 3)
+
+  @parameterized.parameters("MAE", "DAE")
+  def test_edge_features_train_predict_and_exclude(self, mode: str):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=40, num_n2_nodes=20, random_seed=3
+    )
+    edgeset = graph.edge_sets["N1_to_N2"]
+    rng = np.random.default_rng(7)
+    edge_weights = rng.normal(size=(edgeset.num_edges(),)).astype(np.float32)
+    edge_secret = rng.normal(size=(edgeset.num_edges(),)).astype(np.float32)
+    graph = dataclasses.replace(
+        graph,
+        edge_sets={
+            **graph.edge_sets,
+            "N1_to_N2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=edgeset.adjacency,
+                features={"w": edge_weights, "secret": edge_secret},
+            ),
+        },
+    )
+    schema = dataclasses.replace(
+        schema,
+        edge_sets={
+            **schema.edge_sets,
+            "N1_to_N2": schema_lib.EdgeSchema(
+                source="N1",
+                target="N2",
+                features={
+                    "w": schema_util.float32_numerical(shape=()),
+                    "secret": schema_util.float32_numerical(shape=()),
+                },
+            ),
+        },
+    )
+    if mode == "MAE":
+      with self.assertRaisesRegex(
+          ValueError, "Feature 'missing_edge_feat' in exclude_features"
+      ):
+        node_embedding_train.train_node_embedding_model(
+            graph=graph,
+            schema=schema,
+            target_nodeset="N1",
+            exclude_features={"N1_to_N2": ["missing_edge_feat"]},
+            **RAPID_TRAINING_KWARGS,
+        )
+
+    model = node_embedding_train.train_node_embedding_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        mode=mode,
+        exclude_features={"N1": ["label"], "N1_to_N2": ["secret"]},
+        cache_normalized_features=True,
+        num_train_steps=2,
+        valid_every_n_steps=2,
+        num_valid_steps=1,
+        batch_size=4,
+        sampling_width=100,
+        num_sampling_hops=1,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        fast_compile=True,
+        verbose=0,
+    )
+    self.assertIn(
+        "pre_mlp_edge_N1_to_N2",
+        str(jax.tree_util.tree_structure(model.data().model_params)),
+    )
+    self.assertFalse(
+        any(
+            "not yet used" in msg.text
+            for msg in model.metadata.captured_logs or []
+        )
+    )
+    base_embeddings = model.predict(graph, [0, 1, 2], verbose=0)
+    self.assertEqual(base_embeddings.shape, (3, 8))
+    self.assertTrue(np.all(np.isfinite(base_embeddings)))
+
+    # Pre-normalized (num_seeds > batch_size) and uncached predict paths match.
+    batched_embeddings = model.predict(graph, list(range(8)), verbose=0)
+    np.testing.assert_allclose(batched_embeddings[:3], base_embeddings, atol=1e-5)
+
+    eval_res = model.evaluate(graph, seed_node_idxs=list(range(8)), verbose=0)
+    assert eval_res.loss is not None
+    self.assertTrue(np.isfinite(eval_res.loss))
+
+    # Changing the excluded edge feature leaves embeddings identical.
+    changed_secret = copy.deepcopy(graph)
+    changed_secret.edge_sets["N1_to_N2"].features["secret"] = (
+        edge_secret + 100.0
+    )
+    np.testing.assert_allclose(
+        model.predict(changed_secret, [0, 1, 2], verbose=0),
+        base_embeddings,
+        atol=1e-6,
+    )
+
+    # Changing the kept edge feature changes the embeddings.
+    changed_weights = copy.deepcopy(graph)
+    changed_weights.edge_sets["N1_to_N2"].features["w"] = edge_weights + 50.0
+    self.assertFalse(
+        np.allclose(
+            model.predict(changed_weights, [0, 1, 2], verbose=0),
+            base_embeddings,
+        )
+    )
+
+    # Save and load preserves predictions with edge features.
+    with tempfile.TemporaryDirectory() as tmpdir:
+      save_dir = os.path.join(tmpdir, "model")
+      model.save(save_dir)
+      loaded_model = common_lib.load_model(save_dir)
+    assert isinstance(loaded_model, node_embedding_model.NodeEmbeddingModel)
+    np.testing.assert_allclose(
+        loaded_model.predict(graph, [0, 1, 2], verbose=0),
+        base_embeddings,
+        atol=1e-6,
+    )
+
+    if mode == "DAE":
+      reconstruction_errors = model.predict_reconstruction_errors(
+          graph, [0, 1, 2], verbose=0
+      )
+      self.assertEqual(reconstruction_errors.shape, (3,))
+      self.assertTrue(np.all(np.isfinite(reconstruction_errors)))
+    else:
+      model_schema = model.data().schema
+      sampling_plan = model.data().sampling_plan
+      assert sampling_plan is not None
+      sampler = in_memory_sampler_lib.create_sampler(
+          graph=graph,
+          plan=sampling_plan,
+          schema=model_schema,
+          batch_size=2,
+      )
+      samples = [sampler.sample(0), sampler.sample(1)]
+      serialized_samples = tf.constant([
+          tf_graph_sample_lib.graph_to_tfgnn_graph(
+              sample, schema=model_schema
+          ).SerializeToString()
+          for sample in samples
+      ])
+      expected = np.concatenate(
+          [model.predict(sample, [0], verbose=0) for sample in samples], axis=0
+      )
+      saved_model_dir = self.create_tempdir().full_path
+      model.to_tensorflow_saved_model(
+          saved_model_dir, output_name="embeddings"
+      )
+      tf_loaded = tf.saved_model.load(saved_model_dir)
+      tf_embeddings = tf_loaded.signatures["serving_default"](
+          examples=serialized_samples
+      )["embeddings"]
+      np.testing.assert_allclose(tf_embeddings.numpy(), expected, atol=1e-5)
+
+  def test_exclude_features_shared_nodeset_and_edgeset_name(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "shared": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "node_only": schema_util.float32_numerical(shape=()),
+                }
+            )
+        },
+        edge_sets={
+            "shared": schema_lib.EdgeSchema(
+                source="shared",
+                target="shared",
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "edge_only": schema_util.float32_numerical(shape=()),
+                },
+            )
+        },
+    )
+    # Sequence shorthand applies only to target node set, not the edge set.
+    excluded = node_embedding_train._normalize_exclude_features(
+        ["f"], schema, target_nodeset="shared"
+    )
+    filtered = node_embedding_train._apply_exclude_features(schema, excluded)
+    self.assertNotIn("f", filtered.node_sets["shared"].features)
+    self.assertIn("f", filtered.edge_sets["shared"].features)
+
+    with self.assertRaisesRegex(ValueError, "not found in 'shared'"):
+      node_embedding_train._normalize_exclude_features(
+          ["edge_only"], schema, target_nodeset="shared"
+      )
+
+    # Mapping unambiguously removes an edge-only feature.
+    excluded_edge = node_embedding_train._normalize_exclude_features(
+        {"shared": ["edge_only"]}, schema, target_nodeset="shared"
+    )
+    filtered_edge = node_embedding_train._apply_exclude_features(
+        schema, excluded_edge
+    )
+    self.assertNotIn("edge_only", filtered_edge.edge_sets["shared"].features)
+    self.assertIn("f", filtered_edge.node_sets["shared"].features)
+
+    # Mapping raises when the feature name exists in both node and edge sets.
+    with self.assertRaisesRegex(ValueError, "Ambiguous exclude_features"):
+      node_embedding_train._normalize_exclude_features(
+          {"shared": ["f"]}, schema, target_nodeset="shared"
+      )
 
 
 if __name__ == "__main__":

@@ -618,10 +618,6 @@ class LinkPredictionModel(common.Model):
         graph,
         self._data.schema,
         normalizers=(live.source_normalizer, live.target_normalizer),
-        normalized_schemas=(
-            live.source_normalized_schema,
-            live.target_normalized_schema,
-        ),
         padded_nodes_per_batch=padded_nodes_per_batch,
         batch_size=self._data.hparams.batch_size,
         num_examples=num_examples,

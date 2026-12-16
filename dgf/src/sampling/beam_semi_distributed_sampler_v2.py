@@ -132,6 +132,7 @@ def sample_with_beam_semi_distributed_sampler_v2(
       support_multi_visit=True,
       support_non_multi_visit=True,
       support_timeseries=not beam_feature_collection,
+      support_edge_features=not beam_feature_collection,
   )
 
   # Sample the graph topology.

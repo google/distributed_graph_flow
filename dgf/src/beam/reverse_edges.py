@@ -36,7 +36,10 @@ def reverse_edges(
           | f"Reverse edges {edge_set_name}"
           >> beam.Map(
               lambda edge: distributed_graph.Edge(
-                  id=edge.id, source=edge.target, target=edge.source
+                  id=edge.id,
+                  source=edge.target,
+                  target=edge.source,
+                  features=edge.features,
               )
           )
       )

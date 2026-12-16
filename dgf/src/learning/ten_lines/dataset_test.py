@@ -17,9 +17,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from dgf.src.data import in_memory_graph
 from dgf.src.data import schema as schema_lib
+from dgf.src.data import statistics as statistics_lib
 from dgf.src.io import tf_graph_sample
 from dgf.src.learning.ten_lines import dataset
 from dgf.src.sampling import config as sampling_config_lib
+from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import schema_util
 from dgf.src.util import test_util
@@ -163,7 +165,9 @@ class EvaluationTest(parameterized.TestCase):
         drop_remainder=False,
         shuffle=False,
     )
-    generator.set_sampler_returns_node_idxs_only(True)
+    generator.set_sampler_returns_node_idxs_only(
+        True, edge_idx_sets=frozenset()
+    )
     self.assertEqual(generator.num_seed_nodes, 2)
     num_batches = 0
     num_graphs = 0
@@ -741,6 +745,136 @@ class EvaluationTest(parameterized.TestCase):
           tf_g.node_sets["n1"].features["f2"],
           base_g.node_sets["n1"].features["f2"] * 10,
       )
+
+  def test_compute_normalized_feature_cache_plan(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"f1": schema_util.float32_numerical(shape=())}
+            )
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"w": schema_util.float32_numerical(shape=())},
+            ),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+        },
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            "n1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "f1": statistics_lib.FeatureStatistics(
+                        count=2,
+                        minimum=0.0,
+                        maximum=1.0,
+                        quantiles=[0.0, 1.0],
+                        mean=0.5,
+                    )
+                }
+            )
+        },
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "w": statistics_lib.FeatureStatistics(
+                        count=2,
+                        minimum=0.0,
+                        maximum=1.0,
+                        quantiles=[0.0, 1.0],
+                        mean=0.5,
+                    )
+                }
+            )
+        },
+    )
+    normalizer = normalize_lib.auto_normalize(schema, stats)
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph.InMemoryNodeSet(
+                num_nodes=2,
+                features={"f1": np.array([0.0, 1.0], dtype=np.float32)},
+            )
+        },
+        edge_sets={
+            "e1": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={"w": np.array([0.5], dtype=np.float32)},
+            ),
+            "e2": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64), features={}
+            ),
+        },
+    )
+    plan = dataset.compute_normalized_feature_cache_plan(
+        graph, schema, normalizer, has_sample_preprocessing=False
+    )
+    self.assertTrue(plan.can_cache)
+    self.assertEqual(plan.cached_edge_sets, frozenset(["e1"]))
+
+    # Non-InMemoryGraph disables caching.
+    non_mem_plan = dataset.compute_normalized_feature_cache_plan(
+        "/tmp/samples.tfrecord",
+        schema,
+        normalizer,
+        has_sample_preprocessing=False,
+    )
+    self.assertFalse(non_mem_plan.can_cache)
+    self.assertEqual(non_mem_plan.cached_edge_sets, frozenset())
+
+    # Empty featured edge set disables caching.
+    empty_e1_graph = in_memory_graph.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e1": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64),
+                features={"w": np.zeros((0,), dtype=np.float32)},
+            ),
+            "e2": graph.edge_sets["e2"],
+        },
+    )
+    empty_plan = dataset.compute_normalized_feature_cache_plan(
+        empty_e1_graph, schema, normalizer, has_sample_preprocessing=False
+    )
+    self.assertFalse(empty_plan.can_cache)
+
+  def test_set_sampler_returns_node_idxs_only_with_edge_idx_sets(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"w": schema_util.float32_numerical(shape=())},
+            ),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+        },
+    )
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph.InMemoryNodeSet(num_nodes=2, features={})
+        },
+        edge_sets={
+            "e1": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={"w": np.array([1.0], dtype=np.float32)},
+            ),
+            "e2": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.array([[1], [0]], dtype=np.int64), features={}
+            ),
+        },
+    )
+    generator = _make_sample_generator(graph, schema, batch_size=2)
+    generator.set_sampler_returns_node_idxs_only(
+        True, edge_idx_sets=frozenset(["e1"])
+    )
+    sample, _ = next(generator.batch_iterator())
+    self.assertIn("#idx", sample.node_sets["n1"].features)
+    self.assertIn("#idx", sample.edge_sets["e1"].features)
+    self.assertNotIn("w", sample.edge_sets["e1"].features)
+    self.assertNotIn("#idx", sample.edge_sets["e2"].features)
 
 
 if __name__ == "__main__":

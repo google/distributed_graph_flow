@@ -28,6 +28,7 @@ from dgf.src.learning.ten_lines import snapshots as snapshots_lib
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.transform import merge as merge_lib
+from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import temporal as temporal_util
 from dgf.src.util import util
 import numpy as np
@@ -79,6 +80,14 @@ class GraphFormat(enum.Enum):
   PATH_TF_SAMPLE_RECORDIO = "PATH_TF_SAMPLE_RECORDIO"
   PATH_TF_SAMPLE_SSTABLE = "PATH_TF_SAMPLE_SSTABLE"
   # TODO(gbm): Add support for pygrain dataset / iter-dataset.
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalizedFeatureCachePlan:
+  """Plan for caching normalized node and edge features on an in-memory graph."""
+
+  cached_edge_sets: frozenset[str]
+  can_cache: bool
 
 
 def resolve_graph_format(
@@ -324,14 +333,20 @@ class SampleGeneratorFromAnything:
     return self._output_schema
 
   def set_sampler_returns_node_idxs_only(
-      self, sampler_returns_node_idxs_only: bool
+      self,
+      sampler_returns_node_idxs_only: bool,
+      edge_idx_sets: frozenset[str],
   ):
-    """Changes whether the sampler returns only node indices."""
+    """Changes whether the sampler returns only node and optional edge idxs."""
     self.sampler_returns_node_idxs_only = sampler_returns_node_idxs_only
     if self.in_memory_sampler is not None:
+      effective_edge_idx_sets = (
+          edge_idx_sets if sampler_returns_node_idxs_only else frozenset()
+      )
       self.in_memory_sampler.set_return_options(
           return_features=not self.sampler_returns_node_idxs_only,
           return_node_idxs=self.sampler_returns_node_idxs_only,
+          return_edge_idxs=effective_edge_idx_sets,
       )
     self.batch_iterator, self.single_iterator = self.iterator_builder()
 
@@ -577,3 +592,47 @@ class SampleGeneratorFromAnything:
       )
 
     return preprocessed_batch_iterator, single_iterator
+
+
+def compute_normalized_feature_cache_plan(
+    graph: Graph,
+    schema: schema_lib.GraphSchema,
+    normalizer: normalize_lib.GraphNormalizer,
+    *,
+    has_sample_preprocessing: bool,
+) -> NormalizedFeatureCachePlan:
+  """Computes whether normalized features can be cached on an in-memory graph."""
+  if not isinstance(graph, in_memory_graph.InMemoryGraph):
+    return NormalizedFeatureCachePlan(
+        cached_edge_sets=frozenset(), can_cache=False
+    )
+  output_schema = normalizer.output_schema()
+  cached_node_sets = frozenset(
+      nodeset_name
+      for nodeset_name, nodeset_schema in output_schema.node_sets.items()
+      if nodeset_schema.features
+  )
+  cached_edge_sets = frozenset(
+      edgeset_name
+      for edgeset_name, edgeset_schema in output_schema.edge_sets.items()
+      if edgeset_schema.features
+  )
+  has_empty_nodeset_with_features = any(
+      graph.node_sets[nodeset_name].num_nodes == 0
+      for nodeset_name in cached_node_sets
+  )
+  has_empty_edgeset_with_features = any(
+      graph.edge_sets[edgeset_name].num_edges() == 0
+      for edgeset_name in cached_edge_sets
+  )
+  can_cache = not (
+      "seed_timestamps" in normalizer.accepted_kwargs
+      or temporal_util.schema_has_timeseries_features(schema)
+      or has_sample_preprocessing
+      or has_empty_nodeset_with_features
+      or has_empty_edgeset_with_features
+  )
+  return NormalizedFeatureCachePlan(
+      cached_edge_sets=cached_edge_sets,
+      can_cache=can_cache,
+  )

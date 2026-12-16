@@ -59,6 +59,7 @@ class Relation:
     num_dst_nodes: Number of target nodes.
     num_edges: Number of edges.
     indices_are_sorted: Whether the edges are sorted by target node.
+    edge_values: Embeddings of the edges, or None if the edges have none.
   """
 
   name: str
@@ -72,6 +73,7 @@ class Relation:
   num_dst_nodes: int
   num_edges: int
   indices_are_sorted: bool
+  edge_values: jt.Float[jt.Array, "num_edges edge_dims"] | None = None
 
 
 def should_sort_edges(
@@ -150,6 +152,37 @@ def sort_edges_by_dst(
       target_keys, source_values
   )
   return sorted_sources.astype(jnp.int32), sorted_targets.astype(jnp.int32)
+
+
+def edge_order_by_dst(
+    target_idxs: jt.Int[jt.Array, " num_edges"], num_dst_nodes: int
+) -> jt.Int[jt.Array, " num_edges"]:
+  """Computes the permutation sorting the edges by target node.
+
+  Unlike sort_edges_by_dst, the permutation can also reorder the values attached
+  to the edges.
+
+  Usage example:
+
+  ```python
+  order = edge_order_by_dst(jnp.array([2, 0, 1]), num_dst_nodes=3)
+  # order = [1, 2, 0]
+  sorted_edge_values = edge_values[order]
+  ```
+
+  Args:
+    target_idxs: Target node of each edge.
+    num_dst_nodes: Number of target nodes.
+
+  Returns:
+    The index of the edges, sorted by target node.
+  """
+  target_keys = (
+      target_idxs.astype(jnp.uint16)
+      if num_dst_nodes < UINT16_MAX_NODES
+      else target_idxs
+  )
+  return jnp.argsort(target_keys).astype(jnp.int32)
 
 
 def node_degrees(
@@ -485,17 +518,17 @@ def segment_softmax_aggregate(
 
 def project_on_edges(
     dense: Callable[
-        [jt.Float[jt.Array, "num_rows in_dims"]],
-        jt.Float[jt.Array, "num_rows out_dims"],
+        [jt.Float[jt.Array, "num_rows *in_dims"]],
+        jt.Float[jt.Array, "num_rows *out_dims"],
     ],
-    node_values: jt.Float[jt.Array, "num_nodes in_dims"],
+    node_values: jt.Float[jt.Array, "num_nodes *in_dims"],
     node_idxs: jt.Int[jt.Array, " num_edges"],
-) -> jt.Float[jt.Array, "num_edges out_dims"]:
-  """Computes `dense(node_values)[node_idxs]` on the smallest of nodes / edges.
+) -> jt.Float[jt.Array, "num_edges *out_dims"]:
+  """Computes dense(node_values)[node_idxs] on the smallest of nodes / edges.
 
-  `dense(node_values)[node_idxs]` and `dense(node_values[node_idxs])` are equal
-  for any row-wise function `dense` (e.g. a Dense layer). The first applies
-  `dense` on the nodes, the second on the edges.
+  dense(node_values)[node_idxs] and dense(node_values[node_idxs]) are equal
+  for any row-wise function dense (e.g. a Dense layer). The first applies
+  dense on the nodes, the second on the edges.
 
   Usage example:
 
