@@ -68,5 +68,6 @@ py_test(
         "//dgf/src/io:hgraph_in_beam",
         "//dgf/src/util:gen_test_graph",
         "//dgf/src/util:test_util",
+        # numpy dep,
     ],
 )

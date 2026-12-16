@@ -210,6 +210,8 @@ def read_graph(
               ),
           )
       )
+    else:
+      raise ValueError(f"Unsupported container: {metadata.container}")
 
   return distributed_graph_lib.Graph(
       schema=schema,

@@ -173,6 +173,7 @@ py_test(
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
         # apache_beam dep,
+        "//dgf/src/data:distributed_graph",
         "//dgf/src/data:schema",
         "//dgf/src/data:statistics",
         "//dgf/src/io:graph_in_beam",

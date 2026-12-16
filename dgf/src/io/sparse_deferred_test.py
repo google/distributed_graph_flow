@@ -112,6 +112,35 @@ class SparseDeferredTest(absltest.TestCase):
     )
     test_util.assert_are_equal(self, sd_struct, expected_sd_struct)
 
+  def test_graph_to_sparse_deferred_struct_and_back_with_edge_features(self):
+    in_memory_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False, edge_features=True
+    )
+
+    sd_struct = sparse_deferred_lib.graph_to_sparse_deferred_struct(
+        in_memory_graph=in_memory_graph,
+        schema=None,
+    )
+
+    test_util.assert_are_equal(
+        self,
+        sd_struct.edges["e1"][1],
+        {
+            "weight": np.array([0.5, 1.5], dtype=np.float32),
+            "kind": np.array([3, 7], dtype=np.int64),
+        },
+    )
+    test_util.assert_are_equal(
+        self,
+        sd_struct.edges["e2"][1],
+        {"pair": np.array([[1, 2], [3, 4]], dtype=np.int64)},
+    )
+    test_util.assert_are_equal(
+        self,
+        sparse_deferred_lib.sparse_deferred_struct_to_graph(sd_struct),
+        in_memory_graph,
+    )
+
   def test_sparse_deferred_struct_to_graph(self):
     sd_struct = self._expected_sd_numpy_struct()
     in_memory_graph = sparse_deferred_lib.sparse_deferred_struct_to_graph(
