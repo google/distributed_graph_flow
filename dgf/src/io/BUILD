@@ -582,7 +582,6 @@ py_test(
     srcs = ["hgraph_in_memory_test.py"],
     deps = [
         ":hgraph_in_memory",
-        ":tfexample",
         # absl/testing:absltest dep,
         # absl/testing:parameterized dep,
         # apache_beam dep,
@@ -592,9 +591,7 @@ py_test(
         "//dgf/src/util:proto",
         "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
-        # google/protobuf:use_fast_cpp_protos dep,
         # numpy dep,
-        # tensorflow:tensorflow_no_contrib dep,
         # tensorflow_gnn/proto dep,
     ],
 )
@@ -603,6 +600,7 @@ py_test(
     name = "hgraph_in_beam_test",
     srcs = ["hgraph_in_beam_test.py"],
     deps = [
+        ":graph_in_beam",
         ":hgraph_in_beam",
         ":tfexample",
         # absl/testing:absltest dep,
@@ -612,7 +610,6 @@ py_test(
         "//dgf/src/util:gen_test_graph",
         "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
-        # google/protobuf:use_fast_cpp_protos dep,
         # numpy dep,
         # tensorflow:tensorflow_no_contrib dep,
     ],

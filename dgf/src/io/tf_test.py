@@ -43,6 +43,21 @@ class TfTest(parameterized.TestCase):
         self, tf_in_memory_graph, expected_tf_in_memory_graph
     )
 
+  def test_graph_to_tf_graph_edge_features(self):
+    in_memory_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False, edge_features=True
+    )
+    expected_tf_in_memory_graph = gen_test_graph.generate_tf_in_memory_graph(
+        variable_length=False,
+        tensor_type="DENSE",
+        num_nodes_as_tensor=True,
+        edge_features=True,
+    )
+    tf_in_memory_graph = tf_lib.graph_to_tf_graph(in_memory_graph)
+    test_util.assert_are_equal(
+        self, tf_in_memory_graph, expected_tf_in_memory_graph
+    )
+
   def test_tf_graph_to_tf_graph_dict(self):
     tf_in_memory_graph = gen_test_graph.generate_tf_in_memory_graph(
         variable_length=False,
@@ -310,6 +325,29 @@ class TfgnnGraphSampleTest(parameterized.TestCase):
         graph.node_sets["n2"].features["f6"].to_list(),
         [[[11, 12], [13, 14]], [[15, 16], [17, 18], [19, 20]]],
     )
+
+  def test_tfgnn_graph_dict_to_tf_graph_edge_features(self):
+    schema = gen_test_graph.generate_schema(
+        variable_length=True, edge_features=True
+    )
+    example = gen_test_graph.generate_tf_graph_sample(
+        node_ids=False,
+        edge_ids=False,
+        variable_length=True,
+        edge_features=True,
+    )
+    expected_graph = gen_test_graph.generate_tf_in_memory_graph(
+        variable_length=True,
+        tensor_type="NATURAL",
+        num_nodes_as_tensor=True,
+        edge_features=True,
+    )
+
+    graph = tf_lib.serialized_tfgnn_graph_to_tf_graph(
+        tf.constant(example.SerializeToString()), schema
+    )
+
+    test_util.assert_are_equal(self, graph, expected_graph)
 
   def test_tfgnn_graph_dict_to_tf_graph_round_trip(self):
     schema = gen_test_graph.generate_schema(variable_length=True)
