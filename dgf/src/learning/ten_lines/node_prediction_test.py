@@ -598,10 +598,14 @@ class NodePredictionRealLooking(parameterized.TestCase):
     )
 
   @parameterized.parameters(
-      {"input_format": "TF_GRAPH"},
-      {"input_format": "TF_GRAPH_DICT"},
+      {"input_format": "TF_GRAPH", "batch_size": None},
+      {"input_format": "TF_GRAPH_DICT", "batch_size": None},
+      {"input_format": "TF_GRAPH", "batch_size": 1},
+      {"input_format": "TF_GRAPH_DICT", "batch_size": 1},
   )
-  def test_to_tensorflow_function(self, input_format: str):
+  def test_to_tensorflow_function(
+      self, input_format: str, batch_size: int | None
+  ):
     consume_tf_graph_dict = input_format == "TF_GRAPH_DICT"
 
     sampler = in_memory_sampler_lib.create_sampler(
@@ -635,7 +639,9 @@ class NodePredictionRealLooking(parameterized.TestCase):
       kwargs_call_1 = {"graph": tf_sample_1, "seed_node_idxs": tf.constant([0])}
       kwargs_call_2 = {"graph": tf_sample_2, "seed_node_idxs": tf.constant([0])}
 
-    tf_predict_fn = self.model.to_tensorflow_function(input_format=input_format)
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format=input_format, batch_size=batch_size
+    )
 
     prediction_sample_1 = tf_predict_fn(**kwargs_call_1)
 
@@ -724,7 +730,43 @@ class NodePredictionRealLooking(parameterized.TestCase):
         atol=1e-5,
     )
 
-  def test_to_tensorflow_function_serialized_tfgnn_graphs(self):
+  def test_to_tensorflow_function_batch_size(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    samples = sampler.sample([0, 1, 2])
+    merger = merge_lib.GraphMerger(schema)
+    merged_samples, offsets = merger(samples)
+    kwargs_call = {
+        "graph": tf_io.graph_to_tf_graph(merged_samples, schema=schema),
+        "seed_node_idxs": tf.constant(offsets["client"][:-1], dtype=tf.int32),
+    }
+
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=3
+    )
+    predictions = tf_predict_fn(**kwargs_call)
+    np.testing.assert_allclose(
+        predictions.numpy(),
+        np.concatenate([self.model.predict(sample, [0]) for sample in samples]),
+        atol=1e-5,
+    )
+
+    # Three graph samples do not fit in the padding of one.
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=1
+    )
+    with self.assertRaises(tf.errors.InvalidArgumentError):
+      tf_predict_fn(**kwargs_call)
+
+  @parameterized.parameters(1, None)
+  def test_to_tensorflow_function_serialized_tfgnn_graphs(
+      self, batch_size: int | None
+  ):
     schema = self.model.data().schema
     sampler = in_memory_sampler_lib.create_sampler(
         graph=self.graph,
@@ -748,7 +790,7 @@ class NodePredictionRealLooking(parameterized.TestCase):
     )
 
     tf_predict_fn = self.model.to_tensorflow_function(
-        input_format="SERIALIZED_TFGNN_GRAPHS"
+        input_format="SERIALIZED_TFGNN_GRAPHS", batch_size=batch_size
     )
 
     predictions = tf_predict_fn(serialized_samples)
@@ -758,6 +800,12 @@ class NodePredictionRealLooking(parameterized.TestCase):
     np.testing.assert_allclose(
         predictions.numpy(), expected_predictions, atol=1e-5
     )
+
+    # The serialized graph samples are run one at a time.
+    with self.assertRaisesRegex(ValueError, "batch_size must be None or 1"):
+      self.model.to_tensorflow_function(
+          input_format="SERIALIZED_TFGNN_GRAPHS", batch_size=2
+      )
 
     # The exported function is a valid TF SavedModel.
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1157,6 +1205,22 @@ class NodePredictionGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
     predictions = tf_predict_fn(serialized_samples)
     np.testing.assert_allclose(
         predictions.numpy(), expected_predictions, atol=1e-5
+    )
+
+  def test_to_tensorflow_function_tf_graph_dict(self):
+    tf_sample = tf_io.graph_to_tf_graph(
+        self.sample, schema=self.model.data().schema
+    )
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH_DICT"
+    )
+    predictions = tf_predict_fn(
+        **_model_inputs(tf_sample), seed_node_idxs=tf.constant([0])
+    )
+    np.testing.assert_allclose(
+        predictions.numpy(),
+        self.model.predict_on_graph_sample_batch([self.sample]),
+        atol=1e-5,
     )
 
   def test_save_and_load(self):
@@ -2262,7 +2326,10 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
     np.testing.assert_allclose(expected_pred, restored_pred, atol=1e-5)
 
     tf_sample = tf_io.graph_to_tf_graph(sample, schema=schema)
-    tf_fn = restored_model.to_tensorflow_function(input_format="TF_GRAPH")
+    # Same padding as model.predict: The predictions match to float precision.
+    tf_fn = restored_model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=None
+    )
     export_dir = self.create_tempdir("exported_tf_saved_model").full_path
     tf.saved_model.save(tf_fn, export_dir)
     reloaded = tf.saved_model.load(export_dir)

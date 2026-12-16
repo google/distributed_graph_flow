@@ -17,6 +17,7 @@ from dgf.src.analyse import padding as padding_lib
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import padding as padding_data_lib
 from dgf.src.data import schema as schema_lib
+from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import test_util
 import numpy as np
@@ -216,6 +217,109 @@ Node Sets:
 Edge Sets:
   e1: 100 edges"""
     self.assertEqual(output, expected_output)
+
+  def test_padding_from_sampling_plan(self):
+    # In the test schema, e1 connects n1 to n1 and e2 connects n1 to n2.
+    plan = sampling_config_lib.SamplingPlan(
+        root=sampling_config_lib.PlanNode(
+            nodeset="n1",
+            children=[
+                sampling_config_lib.PlanEdge(
+                    edgeset="e1",
+                    reversed=False,
+                    hop_width=2,
+                    node=sampling_config_lib.PlanNode(
+                        nodeset="n1",
+                        children=[
+                            sampling_config_lib.PlanEdge(
+                                edgeset="e2",
+                                reversed=False,
+                                hop_width=3,
+                                node=sampling_config_lib.PlanNode(nodeset="n2"),
+                            ),
+                            sampling_config_lib.PlanEdge(
+                                edgeset="e1",
+                                reversed=True,
+                                hop_width=2,
+                                node=sampling_config_lib.PlanNode(nodeset="n1"),
+                            ),
+                        ],
+                    ),
+                ),
+                sampling_config_lib.PlanEdge(
+                    edgeset="e2",
+                    reversed=False,
+                    hop_width=4,
+                    node=sampling_config_lib.PlanNode(nodeset="n2"),
+                ),
+            ],
+        )
+    )
+    schema = gen_test_graph.generate_schema()
+    # A graph sample has at most:
+    #   n1: 1 seed + 2 (first hop) + 2 * 2 (second hop) = 7 nodes.
+    #   n2: 2 * 3 (second hop) + 4 (first hop) = 10 nodes.
+    #   e1: 2 + 2 * 2 = 6 edges.
+    #   e2: 2 * 3 + 4 = 10 edges.
+    # Each node set has one extra padding node.
+    test_util.assert_are_equal(
+        self,
+        padding_lib.padding_from_sampling_plan(schema, plan, batch_size=1),
+        padding_data_lib.Padding(
+            node_sets={
+                "n1": padding_data_lib.NodeSetPadding(num_nodes=8),
+                "n2": padding_data_lib.NodeSetPadding(num_nodes=11),
+            },
+            edge_sets={
+                "e1": padding_data_lib.EdgeSetPadding(num_edges=6),
+                "e2": padding_data_lib.EdgeSetPadding(num_edges=10),
+            },
+        ),
+    )
+    test_util.assert_are_equal(
+        self,
+        padding_lib.padding_from_sampling_plan(schema, plan, batch_size=3),
+        padding_data_lib.Padding(
+            node_sets={
+                "n1": padding_data_lib.NodeSetPadding(num_nodes=22),
+                "n2": padding_data_lib.NodeSetPadding(num_nodes=31),
+            },
+            edge_sets={
+                "e1": padding_data_lib.EdgeSetPadding(num_edges=18),
+                "e2": padding_data_lib.EdgeSetPadding(num_edges=30),
+            },
+        ),
+    )
+
+  def test_padding_from_sampling_plan_without_hop(self):
+    plan = sampling_config_lib.SamplingPlan(
+        root=sampling_config_lib.PlanNode(nodeset="n1")
+    )
+    test_util.assert_are_equal(
+        self,
+        padding_lib.padding_from_sampling_plan(
+            gen_test_graph.generate_schema(), plan, batch_size=2
+        ),
+        padding_data_lib.Padding(
+            node_sets={
+                "n1": padding_data_lib.NodeSetPadding(num_nodes=3),
+                "n2": padding_data_lib.NodeSetPadding(num_nodes=1),
+            },
+            edge_sets={
+                "e1": padding_data_lib.EdgeSetPadding(num_edges=1),
+                "e2": padding_data_lib.EdgeSetPadding(num_edges=1),
+            },
+        ),
+    )
+
+  def test_padding_from_sampling_plan_invalid_batch_size(self):
+    plan = sampling_config_lib.SamplingPlan(
+        root=sampling_config_lib.PlanNode(nodeset="n1")
+    )
+    with self.assertRaisesRegex(ValueError, "batch_size must be >= 1"):
+      padding_lib.padding_from_sampling_plan(
+          gen_test_graph.generate_schema(), plan, batch_size=0
+      )
 
   def test_feature_padding_from_schema(self):
     features_schema = {

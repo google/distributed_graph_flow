@@ -17,13 +17,16 @@
 import abc
 from collections.abc import Iterator
 import contextlib
+import copy
 import dataclasses
 import enum
 import os
 from typing import Any, Literal, Optional, TypeAlias
 import uuid
 import dataclasses_json
+from dgf.src.analyse import padding as analyse_padding_lib
 from dgf.src.data import in_memory_graph
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import feature_format as feature_format_lib
 from dgf.src.io import tf as io_tf_lib
@@ -326,6 +329,71 @@ def resolve_tf_function_input_format(
   return TFFunctionInputFormat.TF_GRAPH
 
 
+def tf_function_padding(
+    padding: padding_lib.Padding,
+    schema: schema_lib.GraphSchema,
+    sampling_plan: sampling_config_lib.SamplingPlan | None,
+    input_format: TFFunctionInputFormat,
+    batch_size: int | None,
+) -> padding_lib.Padding:
+  """Computes the padding of the graphs consumed by to_tensorflow_function.
+
+  Args:
+    padding: Padding of the training.
+    schema: Graph schema.
+    sampling_plan: Sampling plan of the graph samples, or None if unknown.
+    input_format: Input format of the function.
+    batch_size: Maximum number of samples the model can consume in a batch.
+      Must be None or 1 with SERIALIZED_TFGNN_GRAPHS, which runs the samples
+      one at a time. If None, or if the sampling plan is unknown, returns the
+      padding from the training data.
+
+  Returns:
+    The padding of batch_size graph samples of the sampling plan, never larger
+    than the padding of the training.
+  """
+  if batch_size is None:
+    return padding
+  if batch_size < 1:
+    raise ValueError(f"batch_size must be >= 1. Got {batch_size}.")
+  if (
+      input_format == TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
+      and batch_size != 1
+  ):
+    raise ValueError(
+        "batch_size must be None or 1 with the SERIALIZED_TFGNN_GRAPHS input"
+        " format, which runs the graph samples one at a time. Got"
+        f" {batch_size}."
+    )
+  if sampling_plan is None:
+    # The model was trained on already sampled graph samples without a
+    # sampling_plan argument: The maximum size of a graph sample is unknown.
+    log.warning(
+        "The model does not have a sampling plan: The exported TensorFlow"
+        " function is padded like the training data instead of for"
+        " batch_size=%d graph samples, which makes it slower. Train the model"
+        " with the sampling_plan argument to make the exported function"
+        " faster.",
+        batch_size,
+    )
+    return padding
+  plan_padding = analyse_padding_lib.padding_from_sampling_plan(
+      schema, sampling_plan, batch_size
+  )
+  padding = copy.deepcopy(padding)
+  for nodeset_name in schema.node_sets:
+    nodeset_padding = padding.node_sets[nodeset_name]
+    num_nodes = plan_padding.node_sets[nodeset_name].num_nodes
+    assert num_nodes is not None and nodeset_padding.num_nodes is not None
+    nodeset_padding.num_nodes = min(nodeset_padding.num_nodes, num_nodes)
+  for edgeset_name in schema.edge_sets:
+    edgeset_padding = padding.edge_sets[edgeset_name]
+    num_edges = plan_padding.edge_sets[edgeset_name].num_edges
+    assert num_edges is not None and edgeset_padding.num_edges is not None
+    edgeset_padding.num_edges = min(edgeset_padding.num_edges, num_edges)
+  return padding
+
+
 def save_tf_module_as_saved_model(
     tf_module: "tf.Module", path: str, output_name: str
 ) -> None:
@@ -594,9 +662,12 @@ class Model(abc.ABC):
           TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
       ),
       output_name: str = DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME,
+      batch_size: int | None = 1,
   ) -> None:
     """Exports the model as a single-signature TensorFlow SavedModel."""
-    tf_module = self.to_tensorflow_function(input_format=input_format)
+    tf_module = self.to_tensorflow_function(
+        input_format=input_format, batch_size=batch_size
+    )
     save_tf_module_as_saved_model(tf_module, path, output_name)
 
   def _extract_serving_schemata(
