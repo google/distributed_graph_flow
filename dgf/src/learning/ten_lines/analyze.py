@@ -627,7 +627,7 @@ class _EvalResult:
   # Gradient saliency per feature name, e.g. {"paper.feat": 0.1}.
   gradient_saliency: dict[str, float] | None = None
   # Sampled sub-graphs, to re-evaluate the model on a graph with the same
-  # topology but different node features.
+  # topology but different node or edge features.
   sampled_batches: list[list[in_memory_graph.InMemoryGraph]] | None = None
 
 
@@ -670,24 +670,37 @@ class _Evaluator:
     )
 
     # Mapping from (set name, normalized feature name) to the name of the
-    # analyzed component (see `_component_name`), used to attribute the
+    # analyzed component (see _component_name), used to attribute the
     # gradient saliency.
+    nodeset_ts = {}
+    edgeset_ts = {}
+    if self.data.temporal_sampling:
+      nodeset_ts = temporal_util.nodeset_timestamp_features(self.schema)
+      edgeset_ts = temporal_util.edgeset_timestamp_features(self.schema)
     self._normalized_to_raw: dict[tuple[str, str], str] = {}
-    for ns_name, ns_schema in self.schema.node_sets.items():
-      for feature_name, feature_schema in ns_schema.features.items():
+    for nodeset_name, nodeset_schema in self.schema.node_sets.items():
+      for feature_name, feature_schema in nodeset_schema.features.items():
+        if feature_name == nodeset_ts.get(nodeset_name):
+          # Skip creation timestamps excluded from perturbation tasks.
+          continue
         for norm_name in normalizer.get_normalized_feature_names(
-            ns_name, feature_name
+            nodeset_name, feature_name
         ):
-          self._normalized_to_raw[(ns_name, norm_name)] = _component_name(
-              ns_name, feature_name, feature_schema
+          self._normalized_to_raw[(nodeset_name, norm_name)] = _component_name(
+              nodeset_name, feature_name, feature_schema
           )
-    for es_name, es_config in normalizer.config.edgesets.items():
-      es_schema = self.schema.edge_sets[es_name]
-      for feature_normalizer in es_config.normalizers:
+    for edgeset_name, edgeset_schema in self.schema.edge_sets.items():
+      edgeset_config = normalizer.config.edgesets.get(edgeset_name)
+      if edgeset_config is None:
+        continue
+      for feature_normalizer in edgeset_config.normalizers:
         feature_name = feature_normalizer.input_feature
+        if feature_name == edgeset_ts.get(edgeset_name):
+          # Skip creation timestamps excluded from perturbation tasks.
+          continue
         for norm_name in feature_normalizer.output_schema():
-          self._normalized_to_raw[(es_name, norm_name)] = _component_name(
-              es_name, feature_name, es_schema.features[feature_name]
+          self._normalized_to_raw[(edgeset_name, norm_name)] = _component_name(
+              edgeset_name, feature_name, edgeset_schema.features[feature_name]
           )
     self._normalized_to_raw.pop(
         (self.target_nodeset, self._target_norm_column), None
@@ -777,7 +790,10 @@ class _Evaluator:
     return np.asarray(timestamps[seed_idxs]).reshape(-1)
 
   def create_sampler(
-      self, graph: in_memory_graph.InMemoryGraph, return_node_idxs: bool = False
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      return_node_idxs: bool = False,
+      return_edge_idxs: bool | frozenset[str] = False,
   ) -> in_memory_sampler_lib.Sampler:
     return in_memory_sampler_lib.create_sampler(
         graph=graph,
@@ -786,6 +802,7 @@ class _Evaluator:
         batch_size=self.batch_size,
         seed=self._options.random_seed,
         return_node_idxs=return_node_idxs,
+        return_edge_idxs=return_edge_idxs,
     )
 
   def _sample_batches(
@@ -870,17 +887,27 @@ class _Evaluator:
         numerical features.
       return_sampled_batches: Whether to return the sampled sub-graphs.
       cached_sampled_batches: Sub-graphs previously sampled on a graph with the
-        same topology. Only the node features are refreshed from `graph`.
+        same topology. Only node and edge features are refreshed from graph.
       sampler: Sampler on `graph`. If None, a new sampler is created.
 
     Returns:
       The evaluation result.
     """
+    edge_sets_with_features = frozenset(
+        edgeset_name
+        for edgeset_name, edgeset_schema in self.schema.edge_sets.items()
+        if edgeset_schema.features
+    )
     if cached_sampled_batches is not None:
-      # Refresh the node features from `graph` (the topology is unchanged).
+      # Refresh the node and edge features from graph (topology is unchanged).
       for samples in cached_sampled_batches:
         in_memory_sampler_lib.add_features_to_samples(
-            graph, samples, return_features=True, return_node_idxs=True
+            graph,
+            samples,
+            return_features=True,
+            return_node_idxs=True,
+            return_edge_idxs=edge_sets_with_features,
+            schema=self.schema,
         )
       batches: Iterator[list[in_memory_graph.InMemoryGraph]] = iter(
           cached_sampled_batches
@@ -889,7 +916,11 @@ class _Evaluator:
       # Sample the sub-graphs from scratch.
       if sampler is None:
         sampler = self.create_sampler(
-            graph, return_node_idxs=return_sampled_batches
+            graph,
+            return_node_idxs=return_sampled_batches,
+            return_edge_idxs=(
+                edge_sets_with_features if return_sampled_batches else False
+            ),
         )
       batches = self._sample_batches(graph, seed_idxs, sampler)
 
@@ -1015,8 +1046,8 @@ def _list_perturbations(
           or feature_name == nodeset_ts.get(ns_name)
           or name in names
       ):
-        # The label and the creation timestamps are not model inputs, and a
-        # timeseries group is perturbed once.
+        # The label is not a model input, perturbing creation timestamps alters
+        # causal temporal filtering, and a timeseries group is perturbed once.
         continue
       names.add(name)
       tasks.append((
@@ -1030,8 +1061,8 @@ def _list_perturbations(
     for feature_name, feature_schema in es_schema.features.items():
       name = _component_name(es_name, feature_name, feature_schema)
       if feature_name == edgeset_ts.get(es_name) or name in names:
-        # The creation timestamps are not model inputs, and a timeseries group
-        # is perturbed once.
+        # Perturbing creation timestamps alters causal temporal filtering, and
+        # a timeseries group is perturbed once.
         continue
       names.add(name)
       tasks.append((
@@ -1111,13 +1142,14 @@ def _select_seed_nodes(
     evaluator.evaluate(graph, warmup_idxs, sampler=sampler)
     batch_duration = max(1e-4, time.time() - batch_start)
 
-    # One evaluation pass per perturbation plus the baseline. Only the node
+    # One evaluation pass per perturbation plus the baseline. Node and edge
     # feature perturbations re-use the sub-graphs sampled for the baseline.
     remaining = max(1.0, options.max_duration - (time.time() - start_time))
     num_samplers = 1 + sum(
         1
         for category, _, _ in tasks
-        if category != ImportanceCategory.NODE_FEATURE
+        if category
+        not in (ImportanceCategory.NODE_FEATURE, ImportanceCategory.EDGE_FEATURE)
     )
     budget_per_pass = (remaining * 0.65 - num_samplers * sampler_duration) / (
         len(tasks) + 1
@@ -1165,7 +1197,7 @@ def analyze_node_model(
     )
 
   # Baseline evaluation on the unperturbed graph. The sampled sub-graphs are
-  # re-used for the node feature perturbations (which keep the topology).
+  # re-used for node and edge feature perturbations (which keep the topology).
   cache_batches = len(
       seed_idxs
   ) <= _MAX_CACHED_SEED_NODES and not temporal_util.schema_has_timeseries_features(
@@ -1208,7 +1240,11 @@ def analyze_node_model(
         seed_idxs,
         cached_sampled_batches=(
             baseline.sampled_batches
-            if category == ImportanceCategory.NODE_FEATURE
+            if category
+            in (
+                ImportanceCategory.NODE_FEATURE,
+                ImportanceCategory.EDGE_FEATURE,
+            )
             else None
         ),
     )

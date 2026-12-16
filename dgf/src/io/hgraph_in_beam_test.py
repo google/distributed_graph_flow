@@ -20,6 +20,7 @@ from apache_beam.testing import test_pipeline
 from apache_beam.testing import util as beam_test_util
 from dgf.src.data import distributed_graph
 from dgf.src.data import schema as schema_lib
+from dgf.src.io import graph_in_beam
 from dgf.src.io import hgraph_in_beam
 from dgf.src.io import tfexample as tfexample_lib
 from dgf.src.util import gen_test_graph
@@ -195,6 +196,69 @@ class WriteHGraphTest(absltest.TestCase):
                 ],
                 equals_fn=test_util.are_equal,
             ),
+        )
+
+  def test_write_and_read_edge_features(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      gf_graph_path = os.path.join(tmpdir, "gf_graph")
+      gen_test_graph.generate_gf_graph(
+          gf_graph_path, edge_ids=False, edge_features=True
+      )
+      hgraph_path = os.path.join(tmpdir, "hgraph")
+
+      with test_pipeline.TestPipeline() as p_write:
+        graph = graph_in_beam.read_graph(p_write, gf_graph_path)
+        hgraph_in_beam.write_graphai_hgraph(graph, hgraph_path)
+
+      with test_pipeline.TestPipeline() as p_read:
+        hgraph = hgraph_in_beam.read_graphai_hgraph(p_read, hgraph_path)
+
+        edge_schemas = hgraph.schema.edge_sets
+        self.assertCountEqual(edge_schemas["e1"].features, ["weight", "kind"])
+        self.assertCountEqual(edge_schemas["e2"].features, ["pair"])
+        beam_test_util.assert_that(
+            hgraph.edge_sets["e1"],
+            beam_test_util.equal_to(
+                [
+                    Edge(
+                        source=b"1",
+                        target=b"1",
+                        features={
+                            "weight": np.array(0.5, dtype=np.float32),
+                            "kind": np.array(3, dtype=np.int64),
+                        },
+                    ),
+                    Edge(
+                        source=b"1",
+                        target=b"2",
+                        features={
+                            "weight": np.array(1.5, dtype=np.float32),
+                            "kind": np.array(7, dtype=np.int64),
+                        },
+                    ),
+                ],
+                equals_fn=test_util.are_equal,
+            ),
+            label="e1",
+        )
+        beam_test_util.assert_that(
+            hgraph.edge_sets["e2"],
+            beam_test_util.equal_to(
+                [
+                    Edge(
+                        source=b"1",
+                        target=1,
+                        features={"pair": np.array([1, 2], dtype=np.int64)},
+                    ),
+                    Edge(
+                        source=b"1",
+                        target=2,
+                        features={"pair": np.array([3, 4], dtype=np.int64)},
+                    ),
+                ],
+                equals_fn=test_util.are_equal,
+            ),
+            label="e2",
         )
 
   def test_remove_dangling_edges(self):

@@ -447,6 +447,130 @@ class FeatureStatisticsTest(parameterized.TestCase):
     )
     test_util.assert_are_equal(self, stats, expected_stats)
 
+  def test_edge_features(self):
+    schema = gen_test_graph.generate_schema(semantic=True, edge_features=True)
+    # Each graph contains 2 edges in "e1" and 2 edges in "e2".
+    graph = gen_test_graph.generate_in_memory_graph(edge_features=True)
+
+    stats = in_process_feature_statistics_lib.feature_statistics_from_graphs(
+        iter([graph, graph, graph]), schema, num_quantiles=4
+    )
+
+    expected_edge_sets = {
+        "e1": statistics_lib.FeatureSetStatistics(
+            features={
+                "weight": statistics_lib.FeatureStatistics(
+                    count=6,
+                    minimum=0.5,
+                    maximum=1.5,
+                    quantiles=[0.5, 0.5, 1.5, 1.5],
+                    mean=1.0,
+                ),
+                "kind": statistics_lib.FeatureStatistics(
+                    count=6, minimum=3, maximum=7, mean=5.0
+                ),
+            }
+        ),
+        "e2": statistics_lib.FeatureSetStatistics(
+            features={
+                "pair": statistics_lib.FeatureStatistics(
+                    count=6,
+                    minimum=1,
+                    maximum=4,
+                    quantiles=[1.0, 2.0, 3.0, 4.0],
+                    mean=2.5,
+                ),
+            }
+        ),
+    }
+    test_util.assert_are_equal(self, stats.edge_sets, expected_edge_sets)
+    self.assertEqual(set(stats.node_sets), {"n1", "n2"})
+    self.assertEqual(stats.node_sets["n1"].features["f1"].count, 6)
+
+  def test_edge_features_missing_from_the_graphs(self):
+    schema = gen_test_graph.generate_schema(semantic=True, edge_features=True)
+    graph = gen_test_graph.generate_in_memory_graph()
+
+    stats = in_process_feature_statistics_lib.feature_statistics_from_graphs(
+        iter([graph]), schema
+    )
+
+    self.assertEqual(stats.edge_sets, {})
+
+  def test_edge_features_empty_mixed_categorical_bool_nan(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e_rich": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={
+                    "weight": schema_util.float32_numerical(),
+                    "label": schema_util.bytes_categorical(),
+                    "flag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(),
+                    ),
+                },
+            ),
+            "e_empty": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"weight": schema_util.float32_numerical()},
+            ),
+            "e_plain": schema_lib.EdgeSchema(
+                source="n", target="n", features={}
+            ),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n": in_memory_graph_lib.InMemoryNodeSet(num_nodes=2)},
+        edge_sets={
+            "e_rich": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1, 0], [1, 0, 0]], dtype=np.int64),
+                features={
+                    "weight": np.array([1.0, np.nan, 3.0], dtype=np.float32),
+                    "label": np.array([b"a", b"b", b"a"]),
+                    "flag": np.array([True, False, True], dtype=np.bool_),
+                },
+            ),
+            "e_empty": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64),
+                features={"weight": np.zeros((0,), dtype=np.float32)},
+            ),
+            "e_plain": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+            ),
+        },
+    )
+    stats = in_process_feature_statistics_lib.feature_statistics(
+        graph, schema, num_quantiles=3
+    )
+    expected_edge_sets = {
+        "e_rich": statistics_lib.FeatureSetStatistics(
+            features={
+                "weight": statistics_lib.FeatureStatistics(
+                    count=3,
+                    minimum=1.0,
+                    maximum=3.0,
+                    quantiles=[1.0, 2.0, 3.0],
+                    mean=2.0,
+                    num_nan=1,
+                ),
+                "label": statistics_lib.FeatureStatistics(
+                    count=3,
+                    dictionary={
+                        "a": statistics_lib.DictionaryItem(index=0, count=2),
+                        "b": statistics_lib.DictionaryItem(index=1, count=1),
+                    },
+                ),
+                "flag": statistics_lib.FeatureStatistics(count=3),
+            }
+        )
+    }
+    test_util.assert_are_equal(self, stats.edge_sets, expected_edge_sets)
+
 
 if __name__ == "__main__":
   absltest.main()

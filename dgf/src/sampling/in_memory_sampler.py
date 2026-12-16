@@ -60,7 +60,7 @@ node and on its random seed (and not on its position, the previous calls, or
 the seed of the sampler).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 import copy
 import dataclasses
 import math
@@ -76,7 +76,7 @@ from dgf.src.transform import merge as merge_lib
 from dgf.src.util import temporal as temporal_util
 import numpy as np
 
-# Name of the feature containing the node indices in the sampled graphs.
+# Name of the feature containing the node or edge indices in the sampled graphs.
 _IDX_KEY = "#idx"
 
 # Numpy dtype kinds gathered in c++ by `Sampler.sample_merged`: boolean,
@@ -97,22 +97,24 @@ class Sampler:
       slice_timeseries_by_seed: bool,
       max_timeseries_len: int,
       has_temporal_edgesets: bool,
-      padding: padding_lib.Padding | None = None,
+      padding: padding_lib.Padding | None,
+      return_edge_idxs: bool | frozenset[str],
+      indexed_edge_sets: frozenset[str],
   ):
     self._cc_sampler = cc_sampler
     self._full_graph = full_graph
     self._schema = schema
     self._return_features = return_features
     self._return_node_idxs = return_node_idxs
+    self._return_edge_idxs_sets = _resolve_edge_idx_sets(
+        return_edge_idxs, self._schema.edge_sets
+    )
+    self._indexed_edge_sets = indexed_edge_sets
     self._slice_timeseries_by_seed = slice_timeseries_by_seed
     self._max_timeseries_len = max_timeseries_len
     self._has_temporal_edgesets = has_temporal_edgesets
-    # The sampled graphs only contain node features (see
-    # `add_features_to_samples`): Edge timeseries features are not sliced.
     self._timeseries_schema_cache = (
-        temporal_util.extract_timeseries_schema_cache(
-            _drop_edge_features(self._schema)
-        )
+        temporal_util.extract_timeseries_schema_cache(self._schema)
     )
 
     if self._max_timeseries_len <= 0:
@@ -122,16 +124,40 @@ class Sampler:
     self._padding = padding
     self._reset_merging()
 
-  def set_return_options(self, return_features: bool, return_node_idxs: bool):
-    """Sets whether to return features and node indices in sampled graphs.
+  def set_return_options(
+      self,
+      return_features: bool,
+      return_node_idxs: bool,
+      return_edge_idxs: bool | frozenset[str] = False,
+  ):
+    """Sets whether to return features and node/edge indices in sampled graphs.
 
     Args:
       return_features: Whether to include feature values in the returned graph.
       return_node_idxs: Whether to include node indexes in the returned graph as
         a "#idx" node feature.
+      return_edge_idxs: Whether to include edge indexes in the returned graph as
+        a "#idx" edge feature. May be a bool or a frozenset of edge set names.
     """
+    edge_idx_sets = _resolve_edge_idx_sets(
+        return_edge_idxs, self._schema.edge_sets
+    )
+    required_edge_sets = set(edge_idx_sets)
+    if return_features:
+      required_edge_sets.update(
+          edgeset_name
+          for edgeset_name, edgeset_schema in self._schema.edge_sets.items()
+          if edgeset_schema.features
+      )
+    missing = sorted(required_edge_sets - self._indexed_edge_sets)
+    if missing:
+      raise ValueError(
+          f"Edge sets {missing} were not indexed with edge indices. Create the"
+          " sampler with return_features=True or return_edge_idxs=True."
+      )
     self._return_features = return_features
     self._return_node_idxs = return_node_idxs
+    self._return_edge_idxs_sets = edge_idx_sets
     self._reset_merging()
 
   @property
@@ -419,23 +445,51 @@ class Sampler:
         )
     ]
 
+  def _finalize_python_gathered_features(
+      self,
+      sets: (
+          dict[str, in_memory_graph_lib.InMemoryNodeSet]
+          | dict[str, in_memory_graph_lib.InMemoryEdgeSet]
+      ),
+      python_gathered: list[tuple[str, str, np.ndarray]],
+      idxs_to_remove: list[str],
+      get_num_real: Callable[[str], int],
+      get_total: Callable[[str], int],
+  ) -> None:
+    """Gathers non-C++ features in Python and strips temporary #idx arrays."""
+    for set_name, feature_name, src in python_gathered:
+      target_set = sets[set_name]
+      num_real = get_num_real(set_name)
+      dst = np.empty((get_total(set_name),) + src.shape[1:], dtype=src.dtype)
+      merge_lib.gather_rows_numpy(
+          src, target_set.features[_IDX_KEY][:num_real], dst
+      )
+      target_set.features[feature_name] = dst
+    for set_name in idxs_to_remove:
+      del sets[set_name].features[_IDX_KEY]
+
   def _finalize_merged(
       self,
       merged: in_memory_graph_lib.InMemoryGraph,
       offsets: dict[str, np.ndarray],
+      num_real_edges: dict[str, int],
   ) -> tuple[in_memory_graph_lib.InMemoryGraph, dict[str, np.ndarray]]:
     """Finalizes a merged graph exported by C++."""
     # Features not gathered in c++ (e.g. object arrays).
-    for node_set_name, feature_name, src in self._python_gathered_features:
-      node_set = merged.node_sets[node_set_name]
-      num_real_nodes = int(offsets[node_set_name][-1])
-      dst = np.empty((node_set.num_nodes,) + src.shape[1:], dtype=src.dtype)
-      merge_lib.gather_rows_numpy(
-          src, node_set.features[_IDX_KEY][:num_real_nodes], dst
-      )
-      node_set.features[feature_name] = dst
-    for node_set_name in self._node_idxs_to_remove:
-      del merged.node_sets[node_set_name].features[_IDX_KEY]
+    self._finalize_python_gathered_features(
+        merged.node_sets,
+        self._python_gathered_features,
+        self._node_idxs_to_remove,
+        get_num_real=lambda name: int(offsets[name][-1]),
+        get_total=lambda name: merged.node_sets[name].num_nodes,
+    )
+    self._finalize_python_gathered_features(
+        merged.edge_sets,
+        self._python_gathered_edge_features,
+        self._edge_idxs_to_remove,
+        get_num_real=num_real_edges.__getitem__,
+        get_total=lambda name: merged.edge_sets[name].num_edges(),
+    )
     return merged, offsets
 
   def _reset_merging(self):
@@ -444,7 +498,9 @@ class Sampler:
     self._python_merger: merge_lib.GraphMerger | None = None
     self._merge_config = None
     self._python_gathered_features: list[tuple[str, str, np.ndarray]] = []
+    self._python_gathered_edge_features: list[tuple[str, str, np.ndarray]] = []
     self._node_idxs_to_remove: list[str] = []
+    self._edge_idxs_to_remove: list[str] = []
 
   def _configure_merging(self):
     """Pre-computes the configuration of `sample_merged`."""
@@ -462,40 +518,75 @@ class Sampler:
 
     padded_sizes = merge_lib.padded_sizes(self._schema, self._padding)
 
-    features = {}
-    for node_set_name, node_set_schema in self._schema.node_sets.items():
-      feature_specs = []
-      if self._return_features:
-        full_features = self._full_graph.node_sets[node_set_name].features
-        for feature_name in node_set_schema.features:
-          if feature_name == _IDX_KEY:
-            continue
-          if feature_name not in full_features:
-            raise ValueError(
-                f"Feature '{feature_name}' of node set '{node_set_name}' is"
-                " defined in the schema but not in the graph."
-            )
-          src = full_features[feature_name]
-          cc_src = _cc_gather_source(src)
-          if cc_src is None:
-            self._python_gathered_features.append(
-                (node_set_name, feature_name, src)
-            )
-          feature_specs.append(
-              (feature_name, cc_src, src.dtype, (-1,) + src.shape[1:])
-          )
-      features[node_set_name] = feature_specs
-      if not self._return_node_idxs and any(
-          name == node_set_name for name, _, _ in self._python_gathered_features
-      ):
-        self._node_idxs_to_remove.append(node_set_name)
+    features = self._collect_merge_feature_specs(
+        set_kind="node set",
+        schema_sets=self._schema.node_sets,
+        graph_sets=self._full_graph.node_sets,
+        keep_idx_sets=(
+            frozenset(self._schema.node_sets)
+            if self._return_node_idxs
+            else frozenset()
+        ),
+        python_gathered=self._python_gathered_features,
+        idxs_to_remove=self._node_idxs_to_remove,
+    )
+    edge_features = self._collect_merge_feature_specs(
+        set_kind="edge set",
+        schema_sets=self._schema.edge_sets,
+        graph_sets=self._full_graph.edge_sets,
+        keep_idx_sets=self._return_edge_idxs_sets,
+        python_gathered=self._python_gathered_edge_features,
+        idxs_to_remove=self._edge_idxs_to_remove,
+    )
 
     self._merge_config = self._cc_sampler.CreateMergeConfig(
         padded_sizes.num_nodes,
         padded_sizes.num_edges,
         features,
         self._return_node_idxs,
+        edge_features,
+        sorted(self._return_edge_idxs_sets),
     )
+
+  def _collect_merge_feature_specs(
+      self,
+      set_kind: str,
+      schema_sets: dict[str, schema_lib.NodeSchema]
+      | dict[str, schema_lib.EdgeSchema],
+      graph_sets: dict[str, in_memory_graph_lib.InMemoryNodeSet]
+      | dict[str, in_memory_graph_lib.InMemoryEdgeSet],
+      keep_idx_sets: frozenset[str],
+      python_gathered: list[tuple[str, str, np.ndarray]],
+      idxs_to_remove: list[str],
+  ) -> dict[str, list[tuple[str, np.ndarray | None, np.dtype, tuple[int, ...]]]]:
+    """Builds C++ merge feature specs and records Python-gathered features."""
+    specs_by_set = {}
+    for set_name, set_schema in schema_sets.items():
+      feature_specs = []
+      has_python_gathered = False
+      if self._return_features:
+        full_features = graph_sets[set_name].features
+        for feature_name in set_schema.features:
+          if feature_name == _IDX_KEY:
+            continue
+          if feature_name not in full_features:
+            raise ValueError(
+                f"Feature '{feature_name}' of {set_kind} '{set_name}' is"
+                " defined in the schema but not in the graph."
+            )
+          src = full_features[feature_name]
+          cc_src = _cc_gather_source(src)
+          if cc_src is None:
+            python_gathered.append((set_name, feature_name, src))
+            has_python_gathered = True
+          feature_specs.append(
+              (feature_name, cc_src, src.dtype, (-1,) + src.shape[1:])
+          )
+      specs_by_set[set_name] = feature_specs
+      if set_name not in keep_idx_sets and has_python_gathered:
+        # C++ exports #idx for Python gathering; strip it after gathering.
+        idxs_to_remove.append(set_name)
+    return specs_by_set
 
   def _convert_sample_inputs(
       self,
@@ -562,9 +653,10 @@ class Sampler:
     """Returns the schema of the sampled graphs.
 
     The output schema is the sampler schema reduced to what the sampled graphs
-    actually contain: Node features are only present with `return_features`,
-    the "#idx" node feature is only present with `return_node_idxs`, and edge
-    features are never present.
+    actually contain: Node and edge features are only present with
+    return_features, the "#idx" node feature is only present with
+    return_node_idxs, and the "#idx" edge feature is only present with
+    return_edge_idxs.
 
     Usage example:
     ```python
@@ -575,23 +667,47 @@ class Sampler:
     Returns:
       The schema of the graphs returned by the sampling methods.
     """
-    node_sets = {}
-    for node_set_name, node_set_schema in self._schema.node_sets.items():
-      features = {}
-      if self._return_features:
-        features.update(
-            {k: v for k, v in node_set_schema.features.items() if k != _IDX_KEY}
+    node_sets = {
+        nodeset_name: dataclasses.replace(
+            nodeset_schema,
+            features=self._output_features_schema(
+                nodeset_schema.features, self._return_node_idxs
+            ),
         )
-      if self._return_node_idxs:
-        features[_IDX_KEY] = schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64
+        for nodeset_name, nodeset_schema in self._schema.node_sets.items()
+    }
+    edge_sets = {
+        edgeset_name: dataclasses.replace(
+            edgeset_schema,
+            features=self._output_features_schema(
+                edgeset_schema.features,
+                edgeset_name in self._return_edge_idxs_sets,
+            ),
         )
-      node_sets[node_set_name] = dataclasses.replace(
-          node_set_schema, features=features
-      )
+        for edgeset_name, edgeset_schema in self._schema.edge_sets.items()
+    }
     return dataclasses.replace(
-        _drop_edge_features(self._schema), node_sets=node_sets
+        self._schema, node_sets=node_sets, edge_sets=edge_sets
     )
+
+  def _output_features_schema(
+      self,
+      input_features: schema_lib.FeatureSetSchema,
+      include_idx: bool,
+  ) -> schema_lib.FeatureSetSchema:
+    """Gets the output feature schemas for a single node or edge set."""
+    features: schema_lib.FeatureSetSchema = {}
+    if self._return_features:
+      features.update({
+          feature_name: feature_schema
+          for feature_name, feature_schema in input_features.items()
+          if feature_name != _IDX_KEY
+      })
+    if include_idx:
+      features[_IDX_KEY] = schema_lib.FeatureSchema(
+          format=schema_lib.FeatureFormat.INTEGER_64
+      )
+    return features
 
   def subgraph(
       self,
@@ -778,7 +894,12 @@ class Sampler:
       seed_timestamps: Optional timestamps for causal timeseries filtering.
     """
     add_features_to_samples(
-        self._full_graph, graphs, self._return_features, self._return_node_idxs
+        self._full_graph,
+        graphs,
+        self._return_features,
+        self._return_node_idxs,
+        return_edge_idxs=self._return_edge_idxs_sets,
+        schema=self._schema,
     )
     if self._has_timeseries_features() and self._return_features:
       if self._slice_timeseries_by_seed and seed_timestamps is None:
@@ -799,26 +920,6 @@ class Sampler:
             target_timestamp=target_timestamp,
             max_timeseries_len=self._max_timeseries_len,
         )
-
-
-def _drop_edge_features(
-    schema: schema_lib.GraphSchema,
-) -> schema_lib.GraphSchema:
-  """Removes the edge features of a schema.
-
-  The sampled graphs do not contain edge features.
-
-  Args:
-    schema: The schema to reduce.
-
-  Returns:
-    A copy of `schema` without edge features.
-  """
-  edge_sets = {
-      edge_set_name: dataclasses.replace(edge_set_schema, features={})
-      for edge_set_name, edge_set_schema in schema.edge_sets.items()
-  }
-  return dataclasses.replace(schema, edge_sets=edge_sets)
 
 
 def _normalized_random_seeds(
@@ -868,40 +969,107 @@ def _cc_gather_source(src: np.ndarray) -> np.ndarray | None:
   return src
 
 
+def _resolve_edge_idx_sets(
+    return_edge_idxs: bool | frozenset[str],
+    all_edgesets: dict[str, schema_lib.EdgeSchema]
+    | dict[str, in_memory_graph_lib.InMemoryEdgeSet],
+) -> frozenset[str]:
+  """Resolves return_edge_idxs into the frozenset of edge set names."""
+  if isinstance(return_edge_idxs, bool):
+    return frozenset(all_edgesets) if return_edge_idxs else frozenset()
+  elif isinstance(return_edge_idxs, frozenset):
+    unknown = sorted(return_edge_idxs - set(all_edgesets))
+    if unknown:
+      raise ValueError(f"Unknown edge set(s) in return_edge_idxs: {unknown}.")
+    return return_edge_idxs
+  else:
+    raise TypeError(
+        "return_edge_idxs must be a bool or frozenset[str], got"
+        f" {type(return_edge_idxs).__name__}."
+    )
+
+
 def add_features_to_samples(
     full_graph: in_memory_graph_lib.InMemoryGraph,
     samples: list[in_memory_graph_lib.InMemoryGraph],
     return_features: bool,
     return_node_idxs: bool,
+    return_edge_idxs: bool | frozenset[str] = False,
+    schema: schema_lib.GraphSchema | None = None,
 ):
-  """Adds features and optionally removes temporary node indices from sampled graphs.
+  """Adds features and removes temporary node/edge indices from sampled graphs.
 
-  If `return_features` is True, full feature values are copied from the
-  `full_graph` to the corresponding nodes in each graph within `graphs`.
-  If `return_node_idxs` is False, the "#idx" feature, which contains the
-  original node indices, is removed from each node set in the sampled graphs.
+  If return_features is True, feature values are copied from full_graph to the
+  corresponding nodes and edges in each graph within samples. If
+  return_node_idxs or return_edge_idxs is False, the "#idx" feature is removed.
 
   Args:
-    full_graph: The complete `InMemoryGraph` from which features are extracted.
-    samples: A list of `InMemoryGraph` objects representing the sampled
-      subgraphs. These graphs are modified in place.
+    full_graph: The complete InMemoryGraph from which features are extracted.
+    samples: A list of InMemoryGraph objects representing the sampled subgraphs.
+      These graphs are modified in place.
     return_features: Whether to populate the sampled graphs with full feature
-      values from `full_graph`.
-    return_node_idxs: Whether to keep the "#idx" feature in the sampled graphs.
-      If False, this feature is removed.
+      values from full_graph.
+    return_node_idxs: Whether to keep the "#idx" node feature.
+    return_edge_idxs: Whether to keep the "#idx" edge feature (a bool, or the
+      set of edge set names for which to keep it).
+    schema: Optional graph schema used to select which edge features to copy.
   """
-  if return_features or not return_node_idxs:
-    # Extract feature values.
-    # TODO(gbm): Do this in C++.
-    for sample in samples:
-      for node_set_name, node_set in sample.node_sets.items():
-        node_idxs = node_set.features["#idx"]
+  edge_idx_sets = _resolve_edge_idx_sets(
+      return_edge_idxs,
+      schema.edge_sets if schema is not None else full_graph.edge_sets,
+  )
+  for sample in samples:
+    if return_features or not return_node_idxs:
+      # Extract node feature values.
+      nodeset_names = (
+          schema.node_sets if schema is not None else sample.node_sets
+      )
+      for nodeset_name in nodeset_names:
+        nodeset = sample.node_sets[nodeset_name]
+        node_idxs = nodeset.features[_IDX_KEY]
         if not return_node_idxs:
-          del node_set.features["#idx"]
+          del nodeset.features[_IDX_KEY]
         if return_features:
-          features = full_graph.node_sets[node_set_name].features
+          features = full_graph.node_sets[nodeset_name].features
           for feature_name, full_feature_value in features.items():
-            node_set.features[feature_name] = full_feature_value[node_idxs]
+            nodeset.features[feature_name] = full_feature_value[node_idxs]
+
+    edgeset_names = (
+        schema.edge_sets if schema is not None else sample.edge_sets
+    )
+    for edgeset_name in edgeset_names:
+      edgeset = sample.edge_sets[edgeset_name]
+      full_features = full_graph.edge_sets[edgeset_name].features
+      feature_names = (
+          schema.edge_sets[edgeset_name].features
+          if schema is not None
+          else full_features
+      )
+      need_edge_features = return_features and any(
+          feature_name != _IDX_KEY for feature_name in feature_names
+      )
+      if _IDX_KEY not in edgeset.features:
+        if edgeset_name in edge_idx_sets or need_edge_features:
+          raise ValueError(
+              f"Edge set '{edgeset_name}' is missing '{_IDX_KEY}' in sampled"
+              " graph, cannot populate edge features or indices."
+          )
+        continue
+      edge_idxs = edgeset.features[_IDX_KEY]
+      if edgeset_name not in edge_idx_sets:
+        del edgeset.features[_IDX_KEY]
+      if return_features:
+        for feature_name in feature_names:
+          if feature_name == _IDX_KEY:
+            continue
+          if feature_name not in full_features:
+            raise ValueError(
+                f"Feature '{feature_name}' of edge set '{edgeset_name}' is"
+                " defined in the schema but not in the graph."
+            )
+          edgeset.features[feature_name] = full_features[feature_name][
+              edge_idxs
+          ]
 
 
 def create_sampler(
@@ -912,10 +1080,12 @@ def create_sampler(
     batch_size: int | None = None,
     return_features: bool = True,
     return_node_idxs: bool = False,
+    return_edge_idxs: bool | frozenset[str] = False,
     debug_sampling: bool = False,
     num_threads: int | None = None,
     seed: int | None = None,
     edgeset_to_mask: str | None = None,
+    strict_causal_edgesets: Collection[str] | None = None,
     slice_timeseries_by_seed: bool | None = None,
     padding: padding_lib.Padding | None = None,
 ) -> Sampler:
@@ -933,8 +1103,10 @@ def create_sampler(
     batch_size: Number of samples you will sample each time. Sampling more /
       less samples at the same time is possible but possibly less efficient..
     return_features: Whether to include feature values in the returned graph.
-    return_node_idxs: Whether to include node indexes in the returned graph in
-      as a "#idx" node feature.
+    return_node_idxs: Whether to include node indexes in the returned graph as a
+      "#idx" node feature.
+    return_edge_idxs: Whether to include edge indexes in the returned graph as a
+      "#idx" edge feature. May be a bool or a frozenset of edge set names.
     debug_sampling: If true, enables a deterministic debug mode. In this mode,
       sampling always selects the first available edges, making the process
       fully reproducible.
@@ -946,6 +1118,9 @@ def create_sampler(
       to different results--though this should be rare). Note: For writing unit
       tests,using debug_sampling=True is better.
     edgeset_to_mask: Optional edgeset name to mask during sampling.
+    strict_causal_edgesets: Optional edge sets that require strictly anterior
+      timestamps (edge_timestamp < seed_timestamp) instead of <= seed_timestamp.
+      Returned edge timestamp feature values remain unshifted.
     slice_timeseries_by_seed: Whether to causally slice `is_timeseries=True`
       sequence features by the seed node timestamp. Defaults to
       `plan.temporal_sampling`.
@@ -978,6 +1153,19 @@ def create_sampler(
         " (yet)."
     )
 
+  if strict_causal_edgesets:
+    if not plan.temporal_sampling:
+      raise ValueError(
+          "strict_causal_edgesets requires temporal_sampling=True."
+      )
+    unknown_edgesets = sorted(
+        set(strict_causal_edgesets) - set(schema.edge_sets)
+    )
+    if unknown_edgesets:
+      raise ValueError(
+          f"Unknown edge sets in strict_causal_edgesets: {unknown_edgesets}."
+      )
+
   if plan.temporal_sampling and plan.propagate_timestamp_to_edges:
     sampling_graph, edgeset_timestamp_features = (
         sampling_temporal_lib.propagate_timestamps_to_edges(
@@ -989,6 +1177,11 @@ def create_sampler(
     )
   else:
     sampling_graph = graph
+
+  if strict_causal_edgesets:
+    sampling_graph = sampling_temporal_lib.shift_edgeset_timestamps(
+        sampling_graph, edgeset_timestamp_features, strict_causal_edgesets
+    )
 
   config_lib.check_temporal_strategies(plan, edgeset_timestamp_features.keys())
 
@@ -1004,6 +1197,20 @@ def create_sampler(
   if num_threads is None:
     num_threads = min(batch_size, os.cpu_count())  # pyrefly: ignore[bad-specialization]
 
+  return_edge_idxs_sets = _resolve_edge_idx_sets(
+      return_edge_idxs, schema.edge_sets
+  )
+  edgesets_with_edge_idxs_set = set(return_edge_idxs_sets)
+  if return_features:
+    for edgeset_name, edgeset_schema in schema.edge_sets.items():
+      if edgeset_schema.features:
+        edgesets_with_edge_idxs_set.add(edgeset_name)
+  edgesets_with_edge_idxs = sorted(edgesets_with_edge_idxs_set)
+  indexed_edge_sets = frozenset(edgesets_with_edge_idxs) | (
+      frozenset([edgeset_to_mask])
+      if edgeset_to_mask is not None
+      else frozenset()
+  )
   cc_sampler = _in_memory_sampler_ext.CreateSampler(
       sampling_graph,
       plan,
@@ -1013,12 +1220,15 @@ def create_sampler(
       schema,
       edgeset_to_mask,
       edgeset_timestamp_features,
+      edgesets_with_edge_idxs,
   )
   return Sampler(
       cc_sampler,
       full_graph=graph,  # The user graph, without the propagated timestamps.
       return_features=return_features,
       return_node_idxs=return_node_idxs,
+      return_edge_idxs=return_edge_idxs,
+      indexed_edge_sets=indexed_edge_sets,
       schema=schema,
       slice_timeseries_by_seed=slice_timeseries_by_seed,
       max_timeseries_len=plan.max_timeseries_len,

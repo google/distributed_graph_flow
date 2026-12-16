@@ -559,30 +559,20 @@ class LinkPredictionModel(common.Model):
         mask_target_edgeset=not self._data.hparams.message_passing_on_target_edgeset,
     )
 
-  def _sampler_graph(
-      self, graph: in_memory_graph.InMemoryGraph
-  ) -> in_memory_graph.InMemoryGraph:
+  def _strict_causal_edgesets(self) -> tuple[str, ...] | None:
     if (
         self._data.temporal_sampling
         and self._data.hparams.message_passing_on_target_edgeset
         and self._data.hparams.strict_temporal_target_masking
     ):
-      edgeset_ts_features = (
-          self._data.edgeset_timestamp_features
-          or temporal_util.edgeset_timestamp_features(self._data.schema)
-      )
-      return link_prediction_dataset.strict_causal_target_edgeset_graph(
-          graph,
-          self._data.task.target_edgeset,
-          edgeset_ts_features,
-      )
-    return graph
+      return (self._data.task.target_edgeset,)
+    return None
 
   def _build_samplers(
       self, graph: in_memory_graph.InMemoryGraph
   ) -> tuple[in_memory_sampler_lib.Sampler, in_memory_sampler_lib.Sampler]:
     sampler_kwargs = {
-        "graph": self._sampler_graph(graph),
+        "graph": graph,
         "schema": self._sampling_schema(),
         "batch_size": self._data.hparams.batch_size,
         "edgeset_to_mask": (
@@ -591,6 +581,7 @@ class LinkPredictionModel(common.Model):
             and not self._data.temporal_sampling
             else None
         ),
+        "strict_causal_edgesets": self._strict_causal_edgesets(),
     }
     source_sampler = in_memory_sampler_lib.create_sampler(
         plan=self._data.source_sampling_plan, **sampler_kwargs
@@ -618,10 +609,6 @@ class LinkPredictionModel(common.Model):
         graph,
         self._data.schema,
         normalizers=(live.source_normalizer, live.target_normalizer),
-        normalized_schemas=(
-            live.source_normalized_schema,
-            live.target_normalized_schema,
-        ),
         padded_nodes_per_batch=padded_nodes_per_batch,
         batch_size=self._data.hparams.batch_size,
         num_examples=num_examples,
@@ -665,9 +652,9 @@ class LinkPredictionModel(common.Model):
 
     # Normalize the full graph once so the sampler gathers ready features.
     sampling_schema = self._sampling_schema()
-    sampler_graph = self._sampler_graph(graph)
+    strict_causal_edgesets = self._strict_causal_edgesets()
     src_norm_graph, src_sampler_schema = inference.prepare_prenormalized_graph(
-        sampler_graph,
+        graph,
         live.source_normalizer,
         live.source_normalized_schema,
         sampling_schema,
@@ -679,7 +666,7 @@ class LinkPredictionModel(common.Model):
     else:
       trg_norm_graph, trg_sampler_schema = (
           inference.prepare_prenormalized_graph(
-              sampler_graph,
+              graph,
               live.target_normalizer,
               live.target_normalized_schema,
               sampling_schema,
@@ -697,6 +684,7 @@ class LinkPredictionModel(common.Model):
         schema=src_sampler_schema,
         batch_size=batch_size,
         edgeset_to_mask=edgeset_to_mask,
+        strict_causal_edgesets=strict_causal_edgesets,
         padding=source_padding,
     )
     if (
@@ -713,6 +701,7 @@ class LinkPredictionModel(common.Model):
           schema=trg_sampler_schema,
           batch_size=batch_size,
           edgeset_to_mask=edgeset_to_mask,
+          strict_causal_edgesets=strict_causal_edgesets,
           padding=target_padding,
       )
     return padded_src_sampler, padded_trg_sampler, True
@@ -1087,18 +1076,18 @@ class LinkPredictionModel(common.Model):
         padded_nodes_per_batch=padded_nodes_per_batch,
     )
     sampling_schema = self._sampling_schema()
-    effective_graph = self._sampler_graph(graph)
+    strict_causal_edgesets = self._strict_causal_edgesets()
     if is_normalized:
       # Normalize the full graph once so the sampler gathers ready features.
       sampler_graph, sampler_schema = inference.prepare_prenormalized_graph(
-          effective_graph,
+          graph,
           normalizer,
           normalized_schema,
           sampling_schema,
           temporal_sampling=self._data.temporal_sampling,
       )
     else:
-      sampler_graph, sampler_schema = effective_graph, sampling_schema
+      sampler_graph, sampler_schema = graph, sampling_schema
 
     max_seeds = max(1, batch_size)
     normalized_batches = inference.generate_normalized_batches(
@@ -1118,6 +1107,7 @@ class LinkPredictionModel(common.Model):
         is_normalized=is_normalized,
         seed_timestamps=flat_node_timestamps,
         padded_seed_count=max_seeds,
+        strict_causal_edgesets=strict_causal_edgesets,
     )
 
     def _compute_embedding_batches():
@@ -1247,6 +1237,7 @@ class LinkPredictionModel(common.Model):
         padding: padding_data_lib.Padding,
         target_nodeset: str,
     ) -> tf.Module:
+      common.check_tf_function_normalizers(normalizer)
       # Inputs are padded to static shapes to avoid jax2tf shape assertions.
       tf_apply = jax2tf.convert(
           tf_apply_fn,
@@ -1365,6 +1356,9 @@ class LinkPredictionModel(common.Model):
           edgeset_schema.target,
       )
     elif encoder == "both":
+      common.check_tf_function_normalizers(
+          live.source_normalizer, live.target_normalizer
+      )
       source_padding = get_padding(
           self._data.positive_source_padding, self._data.source_sampling_plan
       )

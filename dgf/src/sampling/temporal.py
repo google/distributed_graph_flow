@@ -14,7 +14,7 @@
 
 """Temporal sampling utilities for filtering and slicing timeseries features."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import dataclasses
 
 from dgf.src.data import in_memory_graph
@@ -242,3 +242,34 @@ def propagate_timestamps_to_edges(
       dataclasses.replace(graph, edge_sets=new_graph.edge_sets),
       new_timestamp_features,
   )
+
+
+def shift_edgeset_timestamps(
+    graph: in_memory_graph.InMemoryGraph,
+    edgeset_timestamp_features: Mapping[str, str],
+    edgesets: Iterable[str],
+) -> in_memory_graph.InMemoryGraph:
+  """Shifts creation timestamps of the given edgesets by +1 (saturating)."""
+  updated_edge_sets = None
+  max_i64 = np.iinfo(np.int64).max
+  for edgeset_name in edgesets:
+    ts_feature = edgeset_timestamp_features.get(edgeset_name)
+    if ts_feature is None or edgeset_name not in graph.edge_sets:
+      continue
+    edgeset_data = graph.edge_sets[edgeset_name]
+    if ts_feature not in edgeset_data.features:
+      raise ValueError(
+          f"Timestamp feature '{ts_feature}' not found in edgeset"
+          f" '{edgeset_name}'."
+      )
+    raw_ts = np.asarray(edgeset_data.features[ts_feature], dtype=np.int64)
+    shifted_ts = np.where(raw_ts < max_i64, raw_ts + 1, raw_ts)
+    if updated_edge_sets is None:
+      updated_edge_sets = dict(graph.edge_sets)
+    updated_edge_sets[edgeset_name] = in_memory_graph.InMemoryEdgeSet(
+        adjacency=edgeset_data.adjacency,
+        features={**edgeset_data.features, ts_feature: shifted_ts},
+    )
+  if updated_edge_sets is None:
+    return graph
+  return dataclasses.replace(graph, edge_sets=updated_edge_sets)

@@ -884,6 +884,115 @@ class AttachFeaturesTest(parameterized.TestCase):
     for array in jax.tree.leaves((jax_sample, jax_offsets)):
       self.assertIsInstance(array, jax.Array)
 
+  @parameterized.named_parameters(("Host", False), ("Device", True))
+  def test_attach_edge_features_from_jax_graph_and_cast_to_jax(
+      self, graph_in_jax
+  ):
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                features={"f1": np.array([1.0, 2.0], dtype=np.float32)},
+                num_nodes=2,
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={
+                    "w": np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
+                },
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={},
+            ),
+        },
+    )
+    sample = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                features={"#idx": np.array([1, 0], dtype=np.int64)}, num_nodes=2
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={"#idx": np.array([1, 0], dtype=np.int64)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={"#idx": np.array([0], dtype=np.int64)},
+            ),
+        },
+    )
+    offsets = {"n1": np.array([0, 2])}
+    jax_sample, _ = (
+        node_prediction_dataset.attach_features_from_jax_graph_and_cast_to_jax(
+            jax_io_lib.graph_to_jax_graph(graph) if graph_in_jax else graph,
+            sample,
+            offsets,
+        )
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax_sample.edge_sets["e1"].features["w"]),
+        np.array([[30.0, 40.0], [10.0, 20.0]], dtype=np.float32),
+    )
+    self.assertNotIn("#idx", jax_sample.edge_sets["e1"].features)
+    self.assertEqual(jax_sample.edge_sets["e2"].features, {})
+
+  def test_attach_features_from_numpy_graph_edges_and_strips_uncached_idx(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+        },
+    )
+    cached_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2,
+                features={"f1": np.array([5.0, 6.0], dtype=np.float32)},
+            )
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={"w": np.array([1.0, 2.0], dtype=np.float32)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={},
+            ),
+        },
+    )
+    sample = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2, features={"#idx": np.array([1, 0], dtype=np.int64)}
+            )
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={"#idx": np.array([1, 0], dtype=np.int64)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [1]], dtype=np.int64),
+                features={"#idx": np.array([0], dtype=np.int64)},
+            ),
+        },
+    )
+    attached = node_prediction_dataset.attach_features_from_numpy_graph(
+        cached_graph, sample, schema
+    )
+    np.testing.assert_array_equal(
+        attached.edge_sets["e1"].features["w"],
+        np.array([2.0, 1.0], dtype=np.float32),
+    )
+    self.assertNotIn("#idx", attached.edge_sets["e1"].features)
+    self.assertNotIn("#idx", attached.edge_sets["e2"].features)
+
 
 class RepeatToBatchSizeTest(absltest.TestCase):
 
@@ -1033,6 +1142,237 @@ class PrepareDatasetsTemporalStrategyTest(absltest.TestCase):
         hop2_by_edgeset["e2"].temporal_strategy,
         sampling_config_lib.TemporalStrategy.UNIFORM,
     )
+
+  def test_cached_normalized_edge_features(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "label": schema_util.int64_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"w": schema_util.float32_numerical(shape=())},
+            ),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4,
+                features={
+                    "f": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+                    "label": np.array([0, 1, 0, 1], dtype=np.int64),
+                },
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array(
+                    [[0, 1, 2, 3], [1, 2, 3, 0]], dtype=np.int64
+                ),
+                features={"w": np.array([10.0, 20.0, 30.0, 40.0], np.float32)},
+            ),
+            "e2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 2], [2, 0]], dtype=np.int64),
+                features={},
+            ),
+        },
+    )
+    sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=1, hop_width=4
+        ),
+        schema,
+    )
+    for cache_device in ("host", "device"):
+      preparator = node_prediction_dataset.GNNDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          batch_size=2,
+          seed_node_idxs=np.array([0, 1, 2, 3], dtype=np.int64),
+          sampling_plan=sampling_plan,
+          drop_remainder=True,
+          shuffle=False,
+          cache_normalized_features=True,
+          cache_normalized_features_device=cache_device,
+          auto_normalize_config=normalize_lib.AutoNormalizeConfig(
+              keep_raw_features={("n1", "label")}
+          ),
+      )
+      preparator.prepare()
+      self.assertTrue(preparator.cache_normalized_features)
+      batches = list(preparator.generate_jax())
+      self.assertLen(batches, 2)
+      uncached = node_prediction_dataset.GNNDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          batch_size=2,
+          seed_node_idxs=np.array([0, 1, 2, 3], dtype=np.int64),
+          sampling_plan=sampling_plan,
+          drop_remainder=True,
+          shuffle=False,
+          cache_normalized_features=False,
+          auto_normalize_config=normalize_lib.AutoNormalizeConfig(
+              keep_raw_features={("n1", "label")}
+          ),
+      )
+      uncached.prepare_from_existing_one(preparator)
+      uncached_batches = list(uncached.generate_jax())
+      self.assertLen(uncached_batches, 2)
+      for (jax_graph, offsets), (expected_graph, expected_offsets) in zip(
+          batches, uncached_batches
+      ):
+        self.assertIn("w_SOFT_QUANTILE", jax_graph.edge_sets["e1"].features)
+        self.assertEmpty(jax_graph.edge_sets["e2"].features)
+        self.assertEqual(
+            jax_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"].shape[0],
+            jax_graph.edge_sets["e1"].num_edges(),
+        )
+        # Padding edges only connect sentinel nodes (index >= num_real_nodes)
+        # and gather index 0 when cached vs normalizing raw 0.0 when uncached.
+        num_real_nodes = int(np.asarray(offsets["n1"])[-1])
+        self.assertEqual(num_real_nodes, int(np.asarray(expected_offsets["n1"])[-1]))
+        real_mask = (
+            np.asarray(jax_graph.edge_sets["e1"].adjacency[0]) < num_real_nodes
+        )
+        self.assertTrue(np.any(real_mask))
+        np.testing.assert_allclose(
+            np.asarray(jax_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"])[
+                real_mask
+            ],
+            np.asarray(
+                expected_graph.edge_sets["e1"].features["w_SOFT_QUANTILE"]
+            )[real_mask],
+            atol=1e-6,
+        )
+      if cache_device == "host":
+        np_batches = list(preparator.generate())
+        self.assertLen(np_batches, 2)
+        for np_graph, _ in np_batches:
+          self.assertIn("w_SOFT_QUANTILE", np_graph.edge_sets["e1"].features)
+          self.assertNotIn("#idx", np_graph.edge_sets["e1"].features)
+          self.assertEmpty(np_graph.edge_sets["e2"].features)
+
+      other = node_prediction_dataset.GNNDatasetPreparator(
+          graph=graph,
+          schema=schema,
+          batch_size=2,
+          seed_node_idxs=np.array([0, 1, 2, 3], dtype=np.int64),
+          sampling_plan=sampling_plan,
+          drop_remainder=True,
+          shuffle=False,
+          cache_normalized_features=True,
+          cache_normalized_features_device=cache_device,
+          auto_normalize_config=normalize_lib.AutoNormalizeConfig(
+              keep_raw_features={("n1", "label")}
+          ),
+      )
+      other.prepare_from_existing_one(preparator)
+      self.assertTrue(other.cache_normalized_features)
+      other_batches = list(other.generate_jax())
+      self.assertLen(other_batches, 2)
+      for jax_graph, _ in other_batches:
+        self.assertIn("w_SOFT_QUANTILE", jax_graph.edge_sets["e1"].features)
+        self.assertEmpty(jax_graph.edge_sets["e2"].features)
+
+  def test_empty_edgeset_with_features_disables_cache(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "label": schema_util.int64_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"w": schema_util.float32_numerical(shape=())},
+            ),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "n1": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=4,
+                features={
+                    "f": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+                    "label": np.array([0, 1, 0, 1], dtype=np.int64),
+                },
+            ),
+        },
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64),
+                features={"w": np.zeros((0,), dtype=np.float32)},
+            ),
+        },
+    )
+    sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
+        sampling_config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=1, hop_width=4
+        ),
+        schema,
+    )
+    non_empty_graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 2]], dtype=np.int64),
+                features={"w": np.array([1.0, 2.0], dtype=np.float32)},
+            ),
+        },
+    )
+    train_preparator = node_prediction_dataset.GNNDatasetPreparator(
+        graph=non_empty_graph,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=np.array([0, 1, 2, 3], dtype=np.int64),
+        sampling_plan=sampling_plan,
+        drop_remainder=True,
+        shuffle=False,
+        cache_normalized_features=True,
+        auto_normalize_config=normalize_lib.AutoNormalizeConfig(
+            keep_raw_features={("n1", "label")}
+        ),
+    )
+    train_preparator.prepare()
+    self.assertTrue(train_preparator.cache_normalized_features)
+
+    # Reusing a normalizer with edge features on a graph with 0 edges disables
+    # caching so padding sentinel index 0 does not index into an empty array.
+    empty_preparator = node_prediction_dataset.GNNDatasetPreparator(
+        graph=graph,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=np.array([0, 1, 2, 3], dtype=np.int64),
+        sampling_plan=sampling_plan,
+        drop_remainder=True,
+        shuffle=False,
+        cache_normalized_features=True,
+        auto_normalize_config=normalize_lib.AutoNormalizeConfig(
+            keep_raw_features={("n1", "label")}
+        ),
+    )
+    empty_preparator.prepare_from_existing_one(train_preparator)
+    self.assertFalse(empty_preparator.cache_normalized_features)
+    batches = list(empty_preparator.generate_jax())
+    self.assertLen(batches, 2)
+    for jax_graph, _ in batches:
+      self.assertIn("w_SOFT_QUANTILE", jax_graph.edge_sets["e1"].features)
 
 
 if __name__ == "__main__":

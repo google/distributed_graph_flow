@@ -146,18 +146,21 @@ class CoreModelConfig(common.ArchitectureProvider):
       schema: The schema of the input graph.
 
     Returns:
-      The schema with a single "embedding" feature per nodeset, of the
-      dimension of the encoder GNN.
+      The schema with a single "embedding" feature per nodeset (and per
+      edgeset that has input features), of the dimension of the encoder GNN.
     """
     embedded_schema = self.embed_graph.output_schema(schema)
     pre_mlp = self.pre_mlp.make()
     gnn_dims = self.algorithm.get_gnn_dims()
-    node_sets = {}
-    for nodeset_name, nodeset_schema in embedded_schema.node_sets.items():
-      feature_schema = nodeset_schema.features[graphmae_lib.EMBEDDING_FEATURE]
+
+    def _project_embedding(
+        set_kind: str,
+        set_name: str,
+        feature_schema: schema_lib.FeatureSchema,
+    ) -> schema_lib.FeatureSchema:
       if feature_schema.shape is None:
         raise ValueError(
-            f"The embedding of nodeset {nodeset_name!r} has an unknown shape."
+            f"The embedding of {set_kind} {set_name!r} has an unknown shape."
         )
       projected, _ = jax.eval_shape(
           functools.partial(pre_mlp.init_with_output, training=False),
@@ -167,21 +170,38 @@ class CoreModelConfig(common.ArchitectureProvider):
       projected_shape = tuple(projected.shape[1:])
       if projected_shape != (gnn_dims,):
         raise ValueError(
-            f"`pre_mlp` must project the embedding of nodeset {nodeset_name!r}"
+            f"pre_mlp must project the embedding of {set_kind} {set_name!r}"
             f" to the GNN dimension encoder_conv.dims ({gnn_dims})."
             f" Got output shape {projected_shape} for input shape"
             f" {tuple(feature_schema.shape)}."
         )
+      return dataclasses.replace(feature_schema, shape=projected_shape)
+
+    node_sets = {}
+    for nodeset_name, nodeset_schema in embedded_schema.node_sets.items():
+      feature_schema = nodeset_schema.features[graphmae_lib.EMBEDDING_FEATURE]
       node_sets[nodeset_name] = schema_lib.NodeSchema(
           features={
-              graphmae_lib.EMBEDDING_FEATURE: dataclasses.replace(
-                  feature_schema, shape=projected_shape
+              graphmae_lib.EMBEDDING_FEATURE: _project_embedding(
+                  "nodeset", nodeset_name, feature_schema
               )
           }
       )
-    return schema_lib.GraphSchema(
-        node_sets=node_sets, edge_sets=embedded_schema.edge_sets
-    )
+    edge_sets = {}
+    for edgeset_name, edgeset_schema in embedded_schema.edge_sets.items():
+      if graphmae_lib.EMBEDDING_FEATURE in edgeset_schema.features:
+        feature_schema = edgeset_schema.features[graphmae_lib.EMBEDDING_FEATURE]
+        edge_sets[edgeset_name] = dataclasses.replace(
+            edgeset_schema,
+            features={
+                graphmae_lib.EMBEDDING_FEATURE: _project_embedding(
+                    "edgeset", edgeset_name, feature_schema
+                )
+            },
+        )
+      else:
+        edge_sets[edgeset_name] = edgeset_schema
+    return schema_lib.GraphSchema(node_sets=node_sets, edge_sets=edge_sets)
 
   def architecture(self) -> str:
     return "\n".join([
@@ -212,8 +232,8 @@ class CoreModelConfig(common.ArchitectureProvider):
 class CoreModel(nn.Module):
   """Core JAX/Flax node embedding module.
 
-  Wraps EmbedGraph, a projection of each nodeset to the GNN dimension, and
-  the self-supervised layer.
+  Wraps EmbedGraph, projections of each node set and featured edge set to the
+  GNN dimension, and the self-supervised layer.
   """
 
   config: CoreModelConfig
@@ -231,6 +251,13 @@ class CoreModel(nn.Module):
         nodeset_name: self.config.pre_mlp.make(name=f"pre_mlp_{nodeset_name}")
         for nodeset_name in projected_schema.node_sets
     }
+    self.pre_mlps_edge = {
+        edgeset_name: self.config.pre_mlp.make(
+            name=f"pre_mlp_edge_{edgeset_name}"
+        )
+        for edgeset_name, edgeset_schema in projected_schema.edge_sets.items()
+        if graphmae_lib.EMBEDDING_FEATURE in edgeset_schema.features
+    }
     self.algorithm = self.config.algorithm.make(
         schema=projected_schema, name="algorithm", feature_schema=self.schema
     )
@@ -241,7 +268,7 @@ class CoreModel(nn.Module):
       seed_node_idxs: jax.Array,
       training: bool,
   ) -> jax_in_memory_graph_lib.JaxInMemoryGraph:
-    """Embeds raw node features and projects each nodeset to `dims`."""
+    """Embeds raw features and projects each set to the GNN dimension."""
     embedded = self.embed_graph(graph, training=training)
     embedded = self.drop_feature_values(
         embedded, seed_node_idxs, training=training
@@ -257,9 +284,20 @@ class CoreModel(nn.Module):
           num_nodes=nodeset_value.num_nodes,
           features={graphmae_lib.EMBEDDING_FEATURE: proj},
       )
+    new_edge_sets = dict(embedded.edge_sets)
+    for edgeset_name, pre_mlp_edge in self.pre_mlps_edge.items():
+      edgeset_value = embedded.edge_sets[edgeset_name]
+      proj = pre_mlp_edge(
+          edgeset_value.features[graphmae_lib.EMBEDDING_FEATURE],
+          training=training,
+      )
+      new_edge_sets[edgeset_name] = jax_in_memory_graph_lib.JaxInMemoryEdgeSet(
+          adjacency=edgeset_value.adjacency,
+          features={graphmae_lib.EMBEDDING_FEATURE: proj},
+      )
     return jax_in_memory_graph_lib.JaxInMemoryGraph(
         node_sets=new_node_sets,
-        edge_sets=embedded.edge_sets,
+        edge_sets=new_edge_sets,
     )
 
   def __call__(self, batch: Batch, training: bool) -> Any:

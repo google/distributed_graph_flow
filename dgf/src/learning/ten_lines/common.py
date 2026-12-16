@@ -26,6 +26,7 @@ import uuid
 import dataclasses_json
 from dgf.src.analyse import padding as analyse_padding_lib
 from dgf.src.data import in_memory_graph
+from dgf.src.data import jax_in_memory_graph as jax_in_memory_graph_lib
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import feature_format as feature_format_lib
@@ -39,6 +40,7 @@ from dgf.src.learning.jax.layers import timeseries_transformer
 from dgf.src.learning.ten_lines import dataset
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.transform import merge as merge_lib
+from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import filesystem as fs
 from dgf.src.util import log
 from dgf.src.util import util
@@ -1603,3 +1605,59 @@ def schema_to_serving_signature_dict(
 
   signature["required"] = list(properties.keys())
   return signature
+
+
+def project_embedded_graph(
+    graph: jax_in_memory_graph_lib.JaxInMemoryGraph,
+    embedded_schema: schema_lib.GraphSchema,
+    pre_mlp_config: jax_common.GenericLayer,
+    *,
+    node_prefix: str,
+    edge_prefix: str,
+    training: bool,
+) -> jax_in_memory_graph_lib.JaxInMemoryGraph:
+  """Projects embedded node and edge features into the shared hidden space."""
+  node_sets = {}
+  for nodeset_name in embedded_schema.node_sets:
+    nodeset_value = graph.node_sets[nodeset_name]
+    pre_mlp = pre_mlp_config.make(name=f"{node_prefix}{nodeset_name}")
+    node_sets[nodeset_name] = dataclasses.replace(
+        nodeset_value,
+        features={
+            **nodeset_value.features,
+            "embedding": pre_mlp(
+                nodeset_value.features["embedding"], training=training
+            ),
+        },
+    )
+  edge_sets = {}
+  for edgeset_name, edgeset_schema in embedded_schema.edge_sets.items():
+    edgeset_value = graph.edge_sets[edgeset_name]
+    if "embedding" in edgeset_schema.features:
+      pre_mlp_edge = pre_mlp_config.make(name=f"{edge_prefix}{edgeset_name}")
+      edge_sets[edgeset_name] = dataclasses.replace(
+          edgeset_value,
+          features={
+              **edgeset_value.features,
+              "embedding": pre_mlp_edge(
+                  edgeset_value.features["embedding"], training=training
+              ),
+          },
+      )
+    else:
+      edge_sets[edgeset_name] = edgeset_value
+  return dataclasses.replace(graph, node_sets=node_sets, edge_sets=edge_sets)
+
+
+def check_tf_function_normalizers(
+    *normalizers: normalize_lib.GraphNormalizer,
+) -> None:
+  """Checks that none of normalizers requires runtime seed_timestamps."""
+  for normalizer in normalizers:
+    if "seed_timestamps" in normalizer.accepted_kwargs:
+      # Relative timestamp normalizers need per-query seed timestamps that the
+      # static TF graph signature does not accept.
+      raise ValueError(
+          "to_tensorflow_function is not supported when the normalizer"
+          " requires seed_timestamps."
+      )
