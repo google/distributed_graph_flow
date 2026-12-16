@@ -15,15 +15,18 @@
 """Ten-lines-of-code interface."""
 
 import abc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import contextlib
+import copy
 import dataclasses
 import enum
 import os
 from typing import Any, Literal, Optional, TypeAlias
 import uuid
 import dataclasses_json
+from dgf.src.analyse import padding as analyse_padding_lib
 from dgf.src.data import in_memory_graph
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import feature_format as feature_format_lib
 from dgf.src.io import tf as io_tf_lib
@@ -260,6 +263,25 @@ class TFFunctionInputFormat(enum.Enum):
   SERIALIZED_TFGNN_GRAPHS = "SERIALIZED_TFGNN_GRAPHS"
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AdvancedToTensorflowFunction:
+  """Advanced hooks for to_tensorflow_function.
+
+  Attributes:
+    preprocess_parsed_example: Optional TensorFlow callable applied to the
+      parsed features of each graph sample, before they are converted into a
+      graph. Only for the SERIALIZED_TFGNN_GRAPHS input format.
+    postprocess_logits: Optional TensorFlow callable applied to the logits of
+      the seed nodes. The function returns its result instead of the
+      predictions.
+  """
+
+  preprocess_parsed_example: (
+      Callable[[dict[str, Any]], dict[str, Any]] | None
+  ) = None
+  postprocess_logits: Callable[["tf.Tensor"], "tf.Tensor"] | None = None
+
+
 DEFAULT_TF_FUNCTION_INPUT_FORMAT = TFFunctionInputFormat.TF_GRAPH
 
 
@@ -324,6 +346,54 @@ def resolve_tf_function_input_format(
   if consume_tf_graph_dict:
     return TFFunctionInputFormat.TF_GRAPH_DICT
   return TFFunctionInputFormat.TF_GRAPH
+
+
+def tf_function_padding(
+    padding: padding_lib.Padding,
+    schema: schema_lib.GraphSchema,
+    sampling_plan: sampling_config_lib.SamplingPlan | None,
+    batch_size: int | None,
+) -> padding_lib.Padding:
+  """Computes the padding of the graphs consumed by to_tensorflow_function.
+
+  Args:
+    padding: Padding of the training.
+    schema: Graph schema.
+    sampling_plan: Sampling plan of the graph samples, or None if unknown.
+    batch_size: Maximum number of samples the model can consume in a batch. If
+      None, returns the padding from the training data.
+
+  Returns:
+    The padding of batch_size graph samples of the sampling plan, never larger
+    than the padding of the training, or the training padding if batch_size is
+    None.
+  """
+  if batch_size is None:
+    return padding
+  if batch_size < 1:
+    raise ValueError(f"batch_size must be >= 1. Got {batch_size}.")
+  if sampling_plan is None:
+    raise ValueError(
+        "batch_size requires the sampling plan of the graph samples, and this"
+        " model does not have one: It was trained on already sampled graph"
+        " samples without a sampling_plan argument. Re-train the model with"
+        " the sampling_plan argument, or set batch_size=None."
+    )
+  plan_padding = analyse_padding_lib.padding_from_sampling_plan(
+      schema, sampling_plan, batch_size
+  )
+  padding = copy.deepcopy(padding)
+  for nodeset_name in schema.node_sets:
+    nodeset_padding = padding.node_sets[nodeset_name]
+    num_nodes = plan_padding.node_sets[nodeset_name].num_nodes
+    assert num_nodes is not None and nodeset_padding.num_nodes is not None
+    nodeset_padding.num_nodes = min(nodeset_padding.num_nodes, num_nodes)
+  for edgeset_name in schema.edge_sets:
+    edgeset_padding = padding.edge_sets[edgeset_name]
+    num_edges = plan_padding.edge_sets[edgeset_name].num_edges
+    assert num_edges is not None and edgeset_padding.num_edges is not None
+    edgeset_padding.num_edges = min(edgeset_padding.num_edges, num_edges)
+  return padding
 
 
 def save_tf_module_as_saved_model(
@@ -594,9 +664,12 @@ class Model(abc.ABC):
           TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
       ),
       output_name: str = DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME,
+      batch_size: int | None = 1,
   ) -> None:
     """Exports the model as a single-signature TensorFlow SavedModel."""
-    tf_module = self.to_tensorflow_function(input_format=input_format)
+    tf_module = self.to_tensorflow_function(
+        input_format=input_format, batch_size=batch_size
+    )
     save_tf_module_as_saved_model(tf_module, path, output_name)
 
   def _extract_serving_schemata(

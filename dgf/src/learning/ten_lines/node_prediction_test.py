@@ -598,10 +598,14 @@ class NodePredictionRealLooking(parameterized.TestCase):
     )
 
   @parameterized.parameters(
-      {"input_format": "TF_GRAPH"},
-      {"input_format": "TF_GRAPH_DICT"},
+      {"input_format": "TF_GRAPH", "batch_size": None},
+      {"input_format": "TF_GRAPH_DICT", "batch_size": None},
+      {"input_format": "TF_GRAPH", "batch_size": 1},
+      {"input_format": "TF_GRAPH_DICT", "batch_size": 1},
   )
-  def test_to_tensorflow_function(self, input_format: str):
+  def test_to_tensorflow_function(
+      self, input_format: str, batch_size: int | None
+  ):
     consume_tf_graph_dict = input_format == "TF_GRAPH_DICT"
 
     sampler = in_memory_sampler_lib.create_sampler(
@@ -635,7 +639,9 @@ class NodePredictionRealLooking(parameterized.TestCase):
       kwargs_call_1 = {"graph": tf_sample_1, "seed_node_idxs": tf.constant([0])}
       kwargs_call_2 = {"graph": tf_sample_2, "seed_node_idxs": tf.constant([0])}
 
-    tf_predict_fn = self.model.to_tensorflow_function(input_format=input_format)
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format=input_format, batch_size=batch_size
+    )
 
     prediction_sample_1 = tf_predict_fn(**kwargs_call_1)
 
@@ -724,7 +730,141 @@ class NodePredictionRealLooking(parameterized.TestCase):
         atol=1e-5,
     )
 
-  def test_to_tensorflow_function_serialized_tfgnn_graphs(self):
+  def test_to_tensorflow_function_batch_size(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    samples = sampler.sample([0, 1, 2])
+    merger = merge_lib.GraphMerger(schema)
+    merged_samples, offsets = merger(samples)
+    kwargs_call = {
+        "graph": tf_io.graph_to_tf_graph(merged_samples, schema=schema),
+        "seed_node_idxs": tf.constant(offsets["client"][:-1], dtype=tf.int32),
+    }
+
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=3
+    )
+    predictions = tf_predict_fn(**kwargs_call)
+    np.testing.assert_allclose(
+        predictions.numpy(),
+        np.concatenate([self.model.predict(sample, [0]) for sample in samples]),
+        atol=1e-5,
+    )
+
+    # Three graph samples do not fit in the padding of one.
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=1
+    )
+    with self.assertRaises(tf.errors.InvalidArgumentError):
+      tf_predict_fn(**kwargs_call)
+
+  def test_to_tensorflow_function_postprocess_logits(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    sample = sampler.sample(0)
+
+    # The softmax of the logits are the predictions of the model.
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH",
+        experimental=common_lib.AdvancedToTensorflowFunction(
+            postprocess_logits=lambda logits: 2.0 * tf.nn.softmax(logits)
+        ),
+    )
+    predictions = tf_predict_fn(
+        graph=tf_io.graph_to_tf_graph(sample, schema=schema),
+        seed_node_idxs=tf.constant([0]),
+    )
+    np.testing.assert_allclose(
+        predictions.numpy(), 2.0 * self.model.predict(sample, [0]), atol=1e-5
+    )
+
+  def test_to_tensorflow_function_preprocess_parsed_example(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    sample = sampler.sample(0)
+    age_key = tf_io.tfgnn_node_key("client", "age")
+
+    def set_age_to_zero(parsed_example):
+      parsed_example = dict(parsed_example)
+      parsed_example[age_key] = tf.zeros_like(
+          tf.sparse.to_dense(parsed_example[age_key])
+      )
+      return parsed_example
+
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="SERIALIZED_TFGNN_GRAPHS",
+        experimental=common_lib.AdvancedToTensorflowFunction(
+            preprocess_parsed_example=set_age_to_zero
+        ),
+    )
+    predictions = tf_predict_fn(
+        tf.constant([
+            tf_graph_sample_lib.graph_to_tfgnn_graph(
+                sample, schema=schema
+            ).SerializeToString()
+        ])
+    )
+
+    sample_without_age = copy.deepcopy(sample)
+    client_features = sample_without_age.node_sets["client"].features
+    client_features["age"] = np.zeros_like(client_features["age"])
+    expected_predictions = self.model.predict(sample_without_age, [0])
+    np.testing.assert_allclose(
+        predictions.numpy(), expected_predictions, atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(expected_predictions, self.model.predict(sample, [0]))
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      self.model.to_tensorflow_saved_model(
+          tmpdir,
+          experimental=common_lib.AdvancedToTensorflowFunction(
+              preprocess_parsed_example=set_age_to_zero,
+              postprocess_logits=lambda logits: 2.0 * tf.nn.softmax(logits),
+          ),
+      )
+      loaded = tf.saved_model.load(tmpdir)
+      saved_predictions = loaded.signatures["serving_default"](
+          examples=tf.constant([
+              tf_graph_sample_lib.graph_to_tfgnn_graph(
+                  sample, schema=schema
+              ).SerializeToString()
+          ])
+      )["predictions"]
+    np.testing.assert_allclose(
+        saved_predictions.numpy(), 2.0 * expected_predictions, atol=1e-5
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "requires the SERIALIZED_TFGNN_GRAPHS input format"
+    ):
+      self.model.to_tensorflow_function(
+          input_format="TF_GRAPH",
+          experimental=common_lib.AdvancedToTensorflowFunction(
+              preprocess_parsed_example=set_age_to_zero
+          ),
+      )
+
+  @parameterized.parameters(1, None)
+  def test_to_tensorflow_function_serialized_tfgnn_graphs(
+      self, batch_size: int | None
+  ):
     schema = self.model.data().schema
     sampler = in_memory_sampler_lib.create_sampler(
         graph=self.graph,
@@ -748,7 +888,7 @@ class NodePredictionRealLooking(parameterized.TestCase):
     )
 
     tf_predict_fn = self.model.to_tensorflow_function(
-        input_format="SERIALIZED_TFGNN_GRAPHS"
+        input_format="SERIALIZED_TFGNN_GRAPHS", batch_size=batch_size
     )
 
     predictions = tf_predict_fn(serialized_samples)
@@ -1152,12 +1292,16 @@ class NodePredictionGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
     ])
 
     tf_predict_fn = self.model.to_tensorflow_function(
-        input_format="SERIALIZED_TFGNN_GRAPHS"
+        input_format="SERIALIZED_TFGNN_GRAPHS", batch_size=None
     )
     predictions = tf_predict_fn(serialized_samples)
     np.testing.assert_allclose(
         predictions.numpy(), expected_predictions, atol=1e-5
     )
+
+  def test_to_tensorflow_function_batch_size_raises(self):
+    with self.assertRaisesRegex(ValueError, "requires the sampling plan"):
+      self.model.to_tensorflow_function(input_format="TF_GRAPH")
 
   def test_save_and_load(self):
     with tempfile.TemporaryDirectory() as tmpdir:

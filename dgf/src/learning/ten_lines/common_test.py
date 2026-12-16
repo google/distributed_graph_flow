@@ -19,6 +19,7 @@ import os
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning import early_stopping_monitor
 from dgf.src.learning.jax.layers import hetero_gnn
@@ -938,6 +939,97 @@ def _training_logs(
       num_train_step=len(valid_losses) * 100,
       stop_reason=stop_reason,
   )
+
+
+class TfFunctionPaddingTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    # In the test schema, e1 connects n1 to n1 and e2 connects n1 to n2. A
+    # graph sample of the plan has 1 n1 node, 4 n2 nodes and 4 e2 edges.
+    self._schema = gen_test_graph.generate_schema()
+    self._plan = sampling_config_lib.SamplingPlan(
+        root=sampling_config_lib.PlanNode(
+            nodeset="n1",
+            children=[
+                sampling_config_lib.PlanEdge(
+                    edgeset="e2",
+                    reversed=False,
+                    hop_width=4,
+                    node=sampling_config_lib.PlanNode(nodeset="n2"),
+                )
+            ],
+        )
+    )
+    self._train_padding = self._padding(n1=10, n2=10, e1=10, e2=10)
+
+  def _padding(self, n1: int, n2: int, e1: int, e2: int) -> padding_lib.Padding:
+    return padding_lib.Padding(
+        node_sets={
+            "n1": padding_lib.NodeSetPadding(
+                num_nodes=n1,
+                features={"ts": padding_lib.FeaturePadding(max_timeseries_len=8)},
+            ),
+            "n2": padding_lib.NodeSetPadding(num_nodes=n2),
+        },
+        edge_sets={
+            "e1": padding_lib.EdgeSetPadding(num_edges=e1),
+            "e2": padding_lib.EdgeSetPadding(num_edges=e2),
+        },
+    )
+
+  @parameterized.named_parameters(
+      # One graph sample, and one padding node per node set.
+      dict(
+          testcase_name="single_sample",
+          batch_size=1,
+          expected=dict(n1=2, n2=5, e1=1, e2=4),
+      ),
+      # Two graph samples, and one padding node per node set.
+      dict(
+          testcase_name="batch_size",
+          batch_size=2,
+          expected=dict(n1=3, n2=9, e1=1, e2=8),
+      ),
+      # n2 and e2 are limited by the padding of the training.
+      dict(
+          testcase_name="large_batch_size",
+          batch_size=5,
+          expected=dict(n1=6, n2=10, e1=1, e2=10),
+      ),
+      dict(
+          testcase_name="training_padding",
+          batch_size=None,
+          expected=dict(n1=10, n2=10, e1=10, e2=10),
+      ),
+  )
+  def test_padding(
+      self,
+      batch_size: int | None,
+      expected: dict[str, int],
+  ):
+    padding = common.tf_function_padding(
+        self._train_padding, self._schema, self._plan, batch_size
+    )
+    test_util.assert_are_equal(self, padding, self._padding(**expected))
+    # The padding of the training is not modified.
+    test_util.assert_are_equal(
+        self, self._train_padding, self._padding(n1=10, n2=10, e1=10, e2=10)
+    )
+
+  def test_without_sampling_plan(self):
+    padding = common.tf_function_padding(
+        self._train_padding, self._schema, None, None
+    )
+    test_util.assert_are_equal(self, padding, self._train_padding)
+    with self.assertRaisesRegex(ValueError, "requires the sampling plan"):
+      common.tf_function_padding(self._train_padding, self._schema, None, 1)
+
+  def test_invalid_batch_size(self):
+    with self.assertRaisesRegex(ValueError, "batch_size must be >= 1"):
+      common.tf_function_padding(
+          self._train_padding, self._schema, self._plan, 0
+      )
 
 
 class ConvergenceTest(parameterized.TestCase):
