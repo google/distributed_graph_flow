@@ -22,12 +22,14 @@ comparisons against dense reference implementations in
 
 from collections.abc import Callable
 import logging
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import graph_attention
 from dgf.src.learning.jax.layers import hetero_gnn
+from dgf.src.learning.jax.layers import message_passing_ops
 from dgf.src.learning.jax.layers import standard
 import jax
 import jax.numpy as jnp
@@ -159,7 +161,8 @@ def permute_edges(
         jax.random.PRNGKey(seed), edge_set.adjacency.shape[1]
     )
     edge_sets[name] = jax_in_memory_graph.JaxInMemoryEdgeSet(
-        adjacency=edge_set.adjacency[:, perm]
+        adjacency=edge_set.adjacency[:, perm],
+        features={k: v[perm] for k, v in edge_set.features.items()},
     )
   return jax_in_memory_graph.JaxInMemoryGraph(
       node_sets=graph.node_sets, edge_sets=edge_sets
@@ -214,9 +217,13 @@ def fast_to_basic_params(
     src = params.pop(f"msg_{relation_name}_src")
     dst = params.pop(f"msg_{relation_name}_dst")
     out = params.pop(f"msg_{relation_name}_out")
+    kernels = [src["kernel"], dst["kernel"]]
+    edge_key = f"msg_{relation_name}_edge"
+    if edge_key in params:
+      kernels.append(params.pop(edge_key)["kernel"])
     params[f"msg_{relation_name}"] = {
         "dense_0": {
-            "kernel": jnp.concatenate([src["kernel"], dst["kernel"]], axis=0),
+            "kernel": jnp.concatenate(kernels, axis=0),
             "bias": dst["bias"],
         },
         "dense_2": {
@@ -365,6 +372,13 @@ class HeteroGNNTest(parameterized.TestCase):
           relation_aggregation=RelationAggregation.CONCAT,
           combine=hetero_gnn.Combine.SUM,
       )
+    with self.assertRaisesRegex(ValueError, "edge_features='ATTENTION'"):
+      Config(edge_features=hetero_gnn.EdgeFeatureUsage.ATTENTION)
+
+    mutated = Config.graphsage(dims=DIMS)
+    mutated.edge_features = hetero_gnn.EdgeFeatureUsage.ATTENTION
+    with self.assertRaisesRegex(ValueError, "edge_features='ATTENTION'"):
+      mutated.make(SCHEMA)
 
   def test_deprecated_message_pooling_alias(self):
     config = Config(message_pooling="mean")
@@ -741,6 +755,296 @@ class HeteroGNNTest(parameterized.TestCase):
     )
     other_layer = config.make(other_schema)
     self.assertEqual(set(other_layer.sorted_plan.keys()), {"a", "b"})
+
+  def _schema_and_graph_with_edge_features(
+      self, num_edges: int
+  ) -> tuple[schema_lib.GraphSchema, jax_in_memory_graph.JaxInMemoryGraph]:
+    """Creates a test schema and graph with edge embeddings on e1."""
+    edge_dims = 6
+    schema = schema_lib.GraphSchema(
+        node_sets={},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={
+                    "embedding": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        shape=(edge_dims,),
+                    )
+                },
+            ),
+            "e2": schema_lib.EdgeSchema(source="n2", target="n2"),
+        },
+    )
+    base = make_graph(num_edges=num_edges, seed=3)
+    e1_emb = jax.random.normal(jax.random.PRNGKey(103), (num_edges, edge_dims))
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets=base.node_sets,
+        edge_sets={
+            "e1": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=base.edge_sets["e1"].adjacency,
+                features={"embedding": e1_emb},
+            ),
+            "e2": base.edge_sets["e2"],
+        },
+    )
+    return schema, graph
+
+  def test_edge_features_json_round_trip_and_default(self):
+    config = Config.gatv2(dims=DIMS)
+    self.assertEqual(config.edge_features, hetero_gnn.EdgeFeatureUsage.ALL)
+    config.edge_features = hetero_gnn.EdgeFeatureUsage.ATTENTION
+    restored = Config.from_json(config.to_json())  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(restored, config)
+
+    # Old serialized configs without the edge_features key still deserialize.
+    raw = config.to_dict()  # pyrefly: ignore[missing-attribute]
+    del raw["edge_features"]
+    legacy = Config.from_dict(raw)  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(legacy.edge_features, hetero_gnn.EdgeFeatureUsage.ALL)
+
+  @parameterized.product(
+      config=list(CONFIGS) + ["graphsage", "gcn", "mtalbis"],
+      num_edges=[2, 30],
+  )
+  def test_optimized_matches_basic_with_edge_features(
+      self, config: str, num_edges: int
+  ):
+    schema, graph = self._schema_and_graph_with_edge_features(num_edges)
+    if config in CONFIGS:
+      fast_config = CONFIGS[config](plan=SINGLE_RELATION_PLAN)
+      basic_config = CONFIGS[config](plan=SINGLE_RELATION_PLAN)
+    else:
+      fast_config = TEMPLATES[config](dims=DIMS, plan=SINGLE_RELATION_PLAN)
+      basic_config = TEMPLATES[config](dims=DIMS, plan=SINGLE_RELATION_PLAN)
+    basic_config.force_basic_implementation = True
+    fast = fast_config.make(schema)
+    basic = basic_config.make(schema)
+
+    fast_vars = fast.init(jax.random.PRNGKey(0), graph, training=False)
+    basic_vars = fast_vars
+    if fast_config.message_consumes_target and (
+        isinstance(fast_config.message, standard.GenericBlockConfig)
+        and fast_config.message.as_linear_activation_linear() is not None
+    ):
+      basic_vars = {
+          **fast_vars,
+          "params": fast_to_basic_params(
+              fast_vars["params"],
+              ["e1_fwd"],
+              use_out_bias=fast_config.message_aggregation in (
+                  MessageAggregation.ATTENTION,
+                  MessageAggregation.MEAN_STD_COUNT,
+              ),
+          ),
+      }
+    loss_fast, out_fast, grads_fast = loss_and_grads(fast, fast_vars, graph)
+    loss_basic, out_basic, grads_basic = loss_and_grads(
+        basic, basic_vars, graph
+    )
+    np.testing.assert_allclose(loss_fast, loss_basic, rtol=1e-4)
+    self.assert_graphs_close(out_fast, out_basic, tolerance=1e-4)
+    self.assert_graphs_close(grads_fast, grads_basic, tolerance=1e-4)
+    np.testing.assert_allclose(
+        grads_fast.edge_sets["e1"].features["embedding"],
+        grads_basic.edge_sets["e1"].features["embedding"],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+  @parameterized.parameters(list(CONFIGS) + ["graphsage", "gcn", "mtalbis"])
+  def test_zero_edges_with_edge_features(self, config: str):
+    schema, graph = self._schema_and_graph_with_edge_features(num_edges=0)
+    gnn_config = (
+        CONFIGS[config]()
+        if config in CONFIGS
+        else TEMPLATES[config](dims=DIMS)
+    )
+    gnn = gnn_config.make(schema)
+    variables = gnn.init(jax.random.PRNGKey(0), graph, training=False)
+    out = gnn.apply(variables, graph, training=False)
+    for nodeset_name, nodeset in out.node_sets.items():
+      self.assertTrue(
+          np.all(np.isfinite(np.asarray(nodeset.features["embedding"]))),
+          f"Non-finite output for {nodeset_name}",
+      )
+
+  @parameterized.parameters("sum", "gatv2", "dot_product_attention", "mtalbis")
+  def test_cross_regime_and_edge_permutation_with_edge_features(
+      self, config: str
+  ):
+    schema, small_graph = self._schema_and_graph_with_edge_features(num_edges=2)
+    _, large_graph = self._schema_and_graph_with_edge_features(num_edges=30)
+    gnn_config = (
+        CONFIGS[config]()
+        if config in CONFIGS
+        else TEMPLATES[config](dims=DIMS)
+    )
+    gnn = gnn_config.make(schema)
+    variables = gnn.init(jax.random.PRNGKey(0), small_graph, training=False)
+    out_orig = gnn.apply(variables, large_graph, training=False)
+    out_perm = gnn.apply(variables, permute_edges(large_graph), training=False)
+    self.assert_graphs_close(out_orig, out_perm, tolerance=1e-4)
+
+  @parameterized.product(
+      config=["sum", "gatv2", "dot_product_attention"],
+      edge_features=list(hetero_gnn.EdgeFeatureUsage),
+  )
+  def test_sorted_edges_with_edge_features_matches_unsorted(
+      self, config: str, edge_features: hetero_gnn.EdgeFeatureUsage
+  ):
+    if config == "sum" and edge_features == hetero_gnn.EdgeFeatureUsage.ATTENTION:
+      return
+    schema, graph = self._schema_and_graph_with_edge_features(num_edges=30)
+    gnn_config = CONFIGS[config](edge_features=edge_features)
+    gnn = gnn_config.make(schema)
+    variables = gnn.init(jax.random.PRNGKey(0), graph, training=False)
+    with mock.patch.object(
+        message_passing_ops, "should_sort_edges", return_value=False
+    ):
+      loss_unsorted, out_unsorted, grads_unsorted = loss_and_grads(
+          gnn, variables, graph
+      )
+    with mock.patch.object(
+        message_passing_ops, "should_sort_edges", return_value=True
+    ):
+      loss_sorted, out_sorted, grads_sorted = loss_and_grads(
+          gnn, variables, graph
+      )
+    np.testing.assert_allclose(loss_unsorted, loss_sorted, rtol=1e-5)
+    self.assert_graphs_close(out_unsorted, out_sorted)
+    self.assert_graphs_close(grads_unsorted, grads_sorted, tolerance=1e-4)
+    np.testing.assert_allclose(
+        grads_unsorted.edge_sets["e1"].features["embedding"],
+        grads_sorted.edge_sets["e1"].features["embedding"],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+  @parameterized.parameters("sum", "mean", "gatv2", "dot_product_attention")
+  def test_padding_edges_do_not_affect_real_nodes(self, config: str):
+    schema, graph = self._schema_and_graph_with_edge_features(num_edges=10)
+    gnn = CONFIGS[config](plan=SINGLE_RELATION_PLAN).make(schema)
+    variables = gnn.init(jax.random.PRNGKey(0), graph, training=False)
+    out_real = gnn.apply(variables, graph, training=False)
+
+    # Add one padding node to each node set and padding edges connecting them.
+    pad_n1 = jnp.concatenate(
+        [graph.node_sets["n1"].features["embedding"], jnp.zeros((1, DIMS))]
+    )
+    pad_n2 = jnp.concatenate(
+        [graph.node_sets["n2"].features["embedding"], jnp.zeros((1, DIMS))]
+    )
+    pad_adj = jnp.concatenate(
+        [
+            graph.edge_sets["e1"].adjacency,
+            jnp.array(
+                [[NUM_N1_NODES, NUM_N1_NODES], [NUM_N2_NODES, NUM_N2_NODES]]
+            ),
+        ],
+        axis=1,
+    )
+    pad_edge_emb = jnp.concatenate(
+        [
+            graph.edge_sets["e1"].features["embedding"],
+            jnp.full((2, 6), 100.0, dtype=jnp.float32),
+        ]
+    )
+    padded_graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "n1": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=NUM_N1_NODES + 1, features={"embedding": pad_n1}
+            ),
+            "n2": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=NUM_N2_NODES + 1, features={"embedding": pad_n2}
+            ),
+        },
+        edge_sets={
+            "e1": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=pad_adj, features={"embedding": pad_edge_emb}
+            ),
+            "e2": graph.edge_sets["e2"],
+        },
+    )
+    out_padded = gnn.apply(variables, padded_graph, training=False)
+    np.testing.assert_allclose(
+        out_padded.node_sets["n2"].features["embedding"][:NUM_N2_NODES],
+        out_real.node_sets["n2"].features["embedding"],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def test_no_edge_features_has_no_edge_params(self):
+    graph = make_graph(num_edges=10)
+    all_configs = [
+        ("sum", CONFIGS["sum"]),
+        ("mean_std_count", CONFIGS["mean_std_count"]),
+        ("gat", CONFIGS["gat"]),
+        ("gatv2", CONFIGS["gatv2"]),
+        ("dot_product_attention", CONFIGS["dot_product_attention"]),
+        ("graphsage", lambda **kw: Config.graphsage(dims=DIMS, **kw)),
+        ("gcn", lambda **kw: Config.gcn(dims=DIMS, **kw)),
+        ("mtalbis", lambda **kw: Config.mtalbis(dims=DIMS, **kw)),
+    ]
+    for name, make_config in all_configs:
+      usages = [
+          hetero_gnn.EdgeFeatureUsage.ALL,
+          hetero_gnn.EdgeFeatureUsage.MESSAGE,
+      ]
+      if name in ("gat", "gatv2", "dot_product_attention"):
+        usages.append(hetero_gnn.EdgeFeatureUsage.ATTENTION)
+      base_cfg = make_config()
+      base_cfg.edge_features = hetero_gnn.EdgeFeatureUsage.ALL
+      gnn_all = base_cfg.make(SCHEMA)
+      vars_all = gnn_all.init(jax.random.PRNGKey(0), graph, training=False)
+      out_all = gnn_all.apply(vars_all, graph, training=False)
+      flat_keys = [
+          "/".join(str(k) for k in path)
+          for path, _ in jax.tree_util.tree_leaves_with_path(vars_all)
+      ]
+      for key in flat_keys:
+        self.assertNotIn("_edge", key)
+        self.assertNotIn("k_edge_", key)
+      for usage in usages[1:]:
+        cfg = make_config()
+        cfg.edge_features = usage
+        gnn_other = cfg.make(SCHEMA)
+        vars_other = gnn_other.init(
+            jax.random.PRNGKey(0), graph, training=False
+        )
+        self.assertEqual(
+            jax.tree_util.tree_structure(vars_all),
+            jax.tree_util.tree_structure(vars_other),
+        )
+        for leaf_all, leaf_other in zip(
+            jax.tree_util.tree_leaves(vars_all),
+            jax.tree_util.tree_leaves(vars_other),
+        ):
+          np.testing.assert_array_equal(leaf_all, leaf_other)
+        self.assert_graphs_close(
+            out_all, gnn_other.apply(vars_other, graph, training=False)
+        )
+
+  def test_invalid_edge_features_raises(self):
+    with self.assertRaisesRegex(ValueError, "EdgeFeatureUsage"):
+      Config(dims=DIMS, edge_features="invalid")  # pytype: disable=wrong-arg-types
+
+  def test_architecture_edge_features(self):
+    default_arch = Config(dims=DIMS).architecture()
+    self.assertNotIn("EdgeFeatures", default_arch)
+    msg_only_arch = Config(
+        dims=DIMS, edge_features=hetero_gnn.EdgeFeatureUsage.MESSAGE
+    ).architecture()
+    self.assertIn("EdgeFeatures(MESSAGE)", msg_only_arch)
+    attn_only_arch = Config(
+        dims=DIMS,
+        message_aggregation=MessageAggregation.ATTENTION,
+        attention=graph_attention.GatAttentionConfig(num_heads=4),
+        edge_features=hetero_gnn.EdgeFeatureUsage.ATTENTION,
+    ).architecture()
+    self.assertIn("EdgeFeatures(ATTENTION)", attn_only_arch)
 
 
 if __name__ == "__main__":

@@ -201,6 +201,37 @@ def _single_feature_issues(
   )
 
 
+def _feature_count_issues(
+    featureset_data: in_memory_graph.Features,
+    featureset_schema: schema_lib.FeatureSetSchema,
+    expected_count: int,
+    count_label: str,
+    source: str,
+) -> Iterator[validate_lib.Issue]:
+  """Yields issues when a feature array's first dimension mismatches count."""
+  for feature_name in featureset_schema:
+    if feature_name not in featureset_data:
+      continue
+    feature_value = featureset_data[feature_name]
+    if not isinstance(feature_value, np.ndarray):
+      continue
+    if not feature_value.shape:
+      # Non-object 0-D arrays already get a rank issue in _single_feature_issues.
+      if feature_value.dtype == np.object_:
+        yield Issue.error(
+            f"The {source} has feature {feature_name!r} with shape"
+            f" {feature_value.shape}, but expected the first dimension to be"
+            f" equal to {count_label} ({expected_count})."
+        )
+      continue
+    if feature_value.shape[0] != expected_count:
+      yield Issue.error(
+          f"The {source} has feature {feature_name!r} with shape"
+          f" {feature_value.shape}, but expected the first dimension to be"
+          f" equal to {count_label} ({expected_count})."
+      )
+
+
 def _timeseries_group_varlen_length_issues(
     feature_name: str,
     feat_shape: Sequence[int | None],
@@ -428,19 +459,15 @@ def issues(
           )
       )
 
-    for feature_name, feature_value in nodeset_data.features.items():
-      if (
-          isinstance(feature_value, np.ndarray)
-          and feature_value.shape[0] != nodeset_data.num_nodes
-      ):
-        items.append(
-            Issue.error(
-                f"The nodeset {nodeset_name!r} has feature"
-                f" {feature_name!r} with shape {feature_value.shape}, but"
-                " expected the first dimension to be equal to `num_nodes`"
-                f" ({nodeset_data.num_nodes})."
-            )
+    items.extend(
+        _feature_count_issues(
+            nodeset_data.features,
+            nodeset_schema.features,
+            nodeset_data.num_nodes,
+            "`num_nodes`",
+            f"nodeset {nodeset_name!r}",
         )
+    )
 
   for edgeset_name, edgeset_schema in schema.edge_sets.items():
     if edgeset_name not in graph.edge_sets:
@@ -493,6 +520,15 @@ def issues(
       )
       continue
     num_edges = edgeset_data.adjacency.shape[1]
+    items.extend(
+        _feature_count_issues(
+            edgeset_data.features,
+            edgeset_schema.features,
+            num_edges,
+            "the number of edges",
+            f"edgeset {edgeset_name!r}",
+        )
+    )
     if (
         num_edges > 0
         and edgeset_schema.source in graph.node_sets

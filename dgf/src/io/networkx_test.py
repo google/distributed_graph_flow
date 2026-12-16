@@ -45,6 +45,28 @@ class NetworkXTest(parameterized.TestCase):
     self.assertIn("n1", recovered_schema.node_sets)
     self.assertIn("e1", recovered_schema.edge_sets)
 
+  def test_graph_to_networkx_and_back_with_edge_features(self):
+    in_memory_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        variable_length=False, edge_features=True
+    )
+
+    nx_graph = networkx_io_lib.graph_to_networkx(
+        in_memory_graph=in_memory_graph,
+        schema=schema,
+    )
+    recovered_graph, recovered_schema = networkx_io_lib.networkx_to_graph(
+        nx_graph=nx_graph,
+    )
+
+    test_util.assert_are_equal(self, in_memory_graph, recovered_graph)
+    self.assertCountEqual(
+        recovered_schema.edge_sets["e1"].features, ["weight", "kind"]
+    )
+    self.assertCountEqual(recovered_schema.edge_sets["e2"].features, ["pair"])
+
   def test_graph_to_networkx_for_graphml(self):
     """Verifies graph generation behavior when for_graphml is True."""
     in_memory_graph = gen_test_graph.generate_in_memory_graph(

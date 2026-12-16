@@ -272,8 +272,9 @@ struct Sampler : SamplerIndex {
   absl::StatusOr<int> EdgesetNameToEdgesetIdx(std::string& name);
 
   // Index the edgeset data.
-  absl::Status IndexEdgeSets(const nb::object& py_graph,
-                             nb::dict edgeset_timestamp_features);
+  absl::Status IndexEdgeSets(
+      const nb::object& py_graph, nb::dict edgeset_timestamp_features,
+      const std::vector<std::string>& edgesets_with_edge_idxs);
 };
 
 // Pre-computed configuration of `Sampler::SampleMerged` and
@@ -1094,6 +1095,45 @@ absl::StatusOr<nb::object> Sampler::SubGraph(
   return ExportToInMemoryGraph(builder);
 }
 
+template <bool HasTimestamp, bool HasEdgeIdx, typename GetEdgeFn>
+absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndexTyped(
+    std::size_t num_edges, const GetEdgeFn& get_and_validate_edge,
+    const std::optional<TimestampsArray>& py_timestamps,
+    std::size_t num_source_nodes, std::size_t num_target_nodes) {
+  if constexpr (HasTimestamp) {
+    if (py_timestamps->shape(0) != num_edges) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected ", num_edges,
+                       " edge timestamps to match adjacency, got ",
+                       py_timestamps->shape(0), "."));
+    }
+  }
+  const auto timestamps_view = [&]() {
+    if constexpr (HasTimestamp) {
+      return py_timestamps->view();
+    } else {
+      return 0;
+    }
+  }();
+  std::vector<Edge<HasTimestamp, HasEdgeIdx>> edges;
+  edges.reserve(num_edges);
+  for (std::size_t i = 0; i < num_edges; i++) {
+    DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
+    Edge<HasTimestamp, HasEdgeIdx> e;
+    e.source = edge.first;
+    e.target = edge.second;
+    if constexpr (HasTimestamp) {
+      e.timestamp = static_cast<Timestamp>(timestamps_view(i));
+    }
+    if constexpr (HasEdgeIdx) {
+      e.edge_idx = static_cast<InputIdx>(i);
+    }
+    edges.push_back(e);
+  }
+  return AdjacencyIndex::CreateFromEdgeList<HasTimestamp, HasEdgeIdx>(
+      std::move(edges), num_source_nodes, num_target_nodes);
+}
+
 // Builds an AdjacencyIndex from a numpy adjacency matrix.
 absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndex(
     const Adjacency& py_adjacency, std::optional<TimestampsArray> py_timestamps,
@@ -1126,52 +1166,28 @@ absl::StatusOr<AdjacencyIndex> BuildAdjacencyIndex(
                           static_cast<InputIdx>(target_node));
   };
 
-  if (py_timestamps.has_value()) {
-    DGF_STATUS_CHECK(!populate_edge_idxs);
-    const auto timestamps_view = py_timestamps->view();
-    std::vector<Edge<true, false>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<true, false> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      e.timestamp = static_cast<Timestamp>(timestamps_view(i));
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<true, false>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+  if (py_timestamps.has_value() && populate_edge_idxs) {
+    return BuildAdjacencyIndexTyped<true, true>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
+  } else if (py_timestamps.has_value()) {
+    return BuildAdjacencyIndexTyped<true, false>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   } else if (populate_edge_idxs) {
-    DGF_STATUS_CHECK(!py_timestamps.has_value());
-    std::vector<Edge<false, true>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<false, true> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      e.edge_idx = static_cast<InputIdx>(i);
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<false, true>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+    return BuildAdjacencyIndexTyped<false, true>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   } else {
-    std::vector<Edge<false, false>> edges;
-    edges.reserve(num_edges);
-    for (std::size_t i = 0; i < num_edges; ++i) {
-      DGF_ASSIGN_OR_RETURN(const auto edge, get_and_validate_edge(i));
-      Edge<false, false> e;
-      e.source = edge.first;
-      e.target = edge.second;
-      edges.push_back(e);
-    }
-    return AdjacencyIndex::CreateFromEdgeList<false, false>(
-        std::move(edges), num_source_nodes, num_target_nodes);
+    return BuildAdjacencyIndexTyped<false, false>(
+        num_edges, get_and_validate_edge, py_timestamps, num_source_nodes,
+        num_target_nodes);
   }
 }
 
-absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
-                                    nb::dict edgeset_timestamp_features) {
+absl::Status Sampler::IndexEdgeSets(
+    const nb::object& py_graph, nb::dict edgeset_timestamp_features,
+    const std::vector<std::string>& edgesets_with_edge_idxs) {
   for (auto item : edgeset_timestamp_features) {
     std::string edgeset_name = nb::cast<std::string>(item.first);
     if (schema_->edgeset_name_to_idx.find(edgeset_name) ==
@@ -1179,6 +1195,15 @@ absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
       return absl::InvalidArgumentError(absl::StrCat(
           "Edgeset '", edgeset_name, "' does not exist in schema"));
     }
+  }
+  std::vector<bool> need_edge_idxs(schema_->edgeset_name_to_idx.size(), false);
+  for (const std::string& edgeset_name : edgesets_with_edge_idxs) {
+    auto it = schema_->edgeset_name_to_idx.find(edgeset_name);
+    if (it == schema_->edgeset_name_to_idx.end()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Edgeset '", edgeset_name, "' does not exist in schema"));
+    }
+    need_edge_idxs[it->second] = true;
   }
   if (!edgeset_timestamp_features.empty()) {
     has_temporal_edgesets_ = true;
@@ -1273,7 +1298,9 @@ absl::Status Sampler::IndexEdgeSets(const nb::object& py_graph,
     }
 
     // Index the adjacency.
-    bool populate_edge_idxs = (edgeset_idx == edgeset_to_mask_idx_);
+    const bool populate_edge_idxs =
+        (edgeset_idx == edgeset_to_mask_idx_) || need_edge_idxs[edgeset_idx];
+    edgeset.has_edge_idxs = populate_edge_idxs;
     if (edgeset.need_forward) {
       DGF_ASSIGN_OR_RETURN(
           edgeset.forward_index,
@@ -1298,7 +1325,8 @@ absl::StatusOr<std::unique_ptr<Sampler>> CreateSampler(
     const nb::object& graph, const nb::object& plan, const bool debug_sampling,
     const size_t num_threads, const int64_t seed, const nb::object& py_schema,
     std::optional<std::string> edgeset_to_mask = std::nullopt,
-    nb::dict edgeset_timestamp_features = nb::dict()) {
+    nb::dict edgeset_timestamp_features = nb::dict(),
+    std::vector<std::string> edgesets_with_edge_idxs = {}) {
   auto sampler = std::make_unique<Sampler>(num_threads);
 
   // Import the schema
@@ -1315,8 +1343,8 @@ absl::StatusOr<std::unique_ptr<Sampler>> CreateSampler(
     sampler->edgeset_to_mask_idx_ = it->second;
   }
 
-  DGF_RETURN_IF_ERROR(
-      sampler->IndexEdgeSets(graph, edgeset_timestamp_features));
+  DGF_RETURN_IF_ERROR(sampler->IndexEdgeSets(graph, edgeset_timestamp_features,
+                                             edgesets_with_edge_idxs));
   sampler->ComputeStepSlots();
   if (seed >= 0) {
     sampler->rng_ = MakeRng(seed);
@@ -1369,7 +1397,8 @@ NB_MODULE(_in_memory_sampler_ext, m) {
         nb::arg("plan"), nb::arg("debug_sampling"), nb::arg("num_threads"),
         nb::arg("seed"), nb::arg("py_schema"),
         nb::arg("edgeset_to_mask") = nb::none(),
-        nb::arg("edgeset_timestamp_features") = nb::dict());
+        nb::arg("edgeset_timestamp_features") = nb::dict(),
+        nb::arg("edgesets_with_edge_idxs") = std::vector<std::string>{});
 
   m.def("BuildAdjacencyIndex", ValueOrThrowWrapper(BuildAdjacencyIndex),
         nb::arg("py_adjacency"), nb::arg("py_timestamps") = nb::none(),

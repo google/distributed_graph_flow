@@ -121,6 +121,40 @@ class MessagePassingOpsTest(parameterized.TestCase):
         zip(sorted_sources.tolist(), sorted_targets.tolist()),
     )
 
+  @parameterized.parameters(5, message_passing_ops.UINT16_MAX_NODES + 10)
+  def test_edge_order_by_dst(self, num_dst_nodes: int):
+    source_idxs, target_idxs = random_edges(50, 7, 5)
+    edge_values = jax.random.normal(jax.random.PRNGKey(9), (50, 4))
+    order = message_passing_ops.edge_order_by_dst(target_idxs, num_dst_nodes)
+    self.assertEqual(order.dtype, jnp.int32)
+    sorted_targets = target_idxs[order]
+    sorted_sources = source_idxs[order]
+    sorted_values = edge_values[order]
+    np.testing.assert_array_equal(sorted_targets, np.sort(target_idxs))
+    # Every (source, target, edge_value) triple is preserved.
+    expected_triples = sorted(
+        zip(
+            source_idxs.tolist(),
+            target_idxs.tolist(),
+            edge_values.tolist(),
+        )
+    )
+    actual_triples = sorted(
+        zip(
+            sorted_sources.tolist(),
+            sorted_targets.tolist(),
+            sorted_values.tolist(),
+        )
+    )
+    self.assertEqual(actual_triples, expected_triples)
+
+  def test_edge_order_by_dst_zero_edges(self):
+    order = message_passing_ops.edge_order_by_dst(
+        jnp.zeros((0,), dtype=jnp.int32), num_dst_nodes=5
+    )
+    self.assertEqual(order.dtype, jnp.int32)
+    self.assertEqual(order.shape, (0,))
+
   def test_should_sort_edges_small_graph(self):
     self.assertFalse(
         message_passing_ops.should_sort_edges(
