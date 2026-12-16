@@ -33,6 +33,7 @@ def validate_seed_args(
     input_seed_container: str,
     filter_seed_node: str | None = None,
     input_seeds: str | None = None,
+    input_seeds_have_timestamps: bool = False,
 ) -> None:
   """Validates the arguments controlling the selection of the seeds.
 
@@ -42,6 +43,8 @@ def validate_seed_args(
     input_seed_container: Container of the input seeds.
     filter_seed_node: Optional filter on the seed nodes.
     input_seeds: Optional path to input seeds.
+    input_seeds_have_timestamps: Whether input seeds contain per-sample
+      #seed_timestamp values.
 
   Raises:
     ValueError: If the arguments are inconsistent.
@@ -70,6 +73,10 @@ def validate_seed_args(
         "filter_seed_node and input_seeds are exclusive: filter_seed_node only"
         " applies to the seed nodes taken from the root nodeset of the sampling"
         " plan."
+    )
+  if input_seeds_have_timestamps and input_seeds is None:
+    raise ValueError(
+        "input_seeds_have_timestamps requires input_seeds to be set."
     )
 
 

@@ -161,6 +161,7 @@ class OfflineDistributedSamplingConfig:
   num_samples_per_seed: int | None = None
   input_seeds: str | None = None
   input_seed_container: str | None = None
+  input_seeds_have_timestamps: bool | None = None
   filter_seed_node: str | None = None
   debug_sampling: bool | None = None
   random_seed: int | None = None
@@ -179,6 +180,7 @@ def _create_custom_job(
     num_samples_per_seed: int,
     input_seeds: str | None,
     input_seed_container: str,
+    input_seeds_have_timestamps: bool,
     random_seed: int,
     num_output_shards: int,
     output_container: str,
@@ -203,6 +205,9 @@ def _create_custom_job(
       input_seeds=input_seeds,
       input_seed_container=(
           input_seed_container if input_seeds is not None else None
+      ),
+      input_seeds_have_timestamps=(
+          True if input_seeds_have_timestamps else None
       ),
       filter_seed_node=filter_seed_node,
       debug_sampling=debug_sampling,
@@ -350,6 +355,7 @@ def offline_distributed_sampler_gcp(
     num_samples_per_seed: int = 1,
     input_seeds: str | None = None,
     input_seed_container: str = "TFRECORD",
+    input_seeds_have_timestamps: bool = False,
     filter_seed_node: str | None = None,
     num_output_shards: int = 20,
     output_container: str = "TFRECORD",
@@ -418,7 +424,11 @@ def offline_distributed_sampler_gcp(
       column, and may have a `#sample_id` column; missing sample ids are
       generated. If None, the seeds are all the nodes of the seed nodeset of the
       sampling plan.
-    input_seed_container: Container of `input_seeds`: "TFRECORD" or "RECORDIO".
+    input_seed_container: Container of input_seeds: "TFRECORD" or "RECORDIO".
+    input_seeds_have_timestamps: If True, each example in input_seeds must have
+      a single-valued int64 #seed_timestamp column used as the per-sample
+      temporal cutoff instead of the root nodeset creation time. Requires
+      input_seeds and temporal_sampling=True.
     filter_seed_node: Optional filter on the seed nodes of the root nodeset of
       the sampling plan, with the syntax '<feature name>=<required value>' (e.g.
       '#split=train'). Only the nodes whose feature is equal to the required
@@ -453,7 +463,13 @@ def offline_distributed_sampler_gcp(
       input_seed_container=input_seed_container,
       filter_seed_node=filter_seed_node,
       input_seeds=input_seeds,
+      input_seeds_have_timestamps=input_seeds_have_timestamps,
   )
+  if input_seeds_have_timestamps and not plan.temporal_sampling:
+    raise ValueError(
+        "input_seeds_have_timestamps requires temporal_sampling=True in the"
+        " sampling plan."
+    )
   if num_output_shards < 1:
     raise ValueError(
         f"num_output_shards cannot be less than one, got {num_output_shards}."
@@ -494,6 +510,7 @@ def offline_distributed_sampler_gcp(
       num_samples_per_seed=num_samples_per_seed,
       input_seeds=input_seeds,
       input_seed_container=input_seed_container,
+      input_seeds_have_timestamps=input_seeds_have_timestamps,
       random_seed=random_seed,
       num_output_shards=num_output_shards,
       output_container=output_container,

@@ -357,6 +357,57 @@ class OfflineDistributedGcpTest(absltest.TestCase):
 
   @mock.patch.object(common.filesystem, "open_write")
   @mock.patch.object(aiplatform, "CustomJob")
+  def test_input_seeds_have_timestamps(
+      self, mock_custom_job_cls, mock_open_write
+  ):
+    mock_open_write.return_value.__enter__.return_value = mock.MagicMock()
+    mock_custom_job_cls.return_value = mock.MagicMock()
+
+    temporal_plan = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=1, hop_width=5, temporal_sampling=True
+    )
+    offline_distributed_gcp.offline_distributed_sampler_gcp(
+        input_path="gs://my_bucket/graph",
+        output_path="gs://my_bucket/samples",
+        plan=temporal_plan,
+        schema=self.mock_schema,
+        project="test-proj",
+        input_seeds="gs://my_bucket/seeds@10.tfrecord.gz",
+        input_seeds_have_timestamps=True,
+        blocking=False,
+    )
+
+    _, kwargs = mock_custom_job_cls.call_args
+    container_args = kwargs["worker_pool_specs"][0]["container_spec"]["args"]
+    config = _get_dgf_config(container_args)
+    self.assertTrue(config["input_seeds_have_timestamps"])
+
+  def test_input_seeds_have_timestamps_validation_errors(self):
+    temporal_plan = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=1, hop_width=5, temporal_sampling=True
+    )
+    with self.assertRaisesRegex(ValueError, "requires input_seeds"):
+      offline_distributed_gcp.offline_distributed_sampler_gcp(
+          input_path="gs://my_bucket/graph",
+          output_path="gs://my_bucket/samples",
+          plan=temporal_plan,
+          schema=self.mock_schema,
+          project="test-proj",
+          input_seeds_have_timestamps=True,
+      )
+    with self.assertRaisesRegex(ValueError, "temporal_sampling=True"):
+      offline_distributed_gcp.offline_distributed_sampler_gcp(
+          input_path="gs://my_bucket/graph",
+          output_path="gs://my_bucket/samples",
+          plan=self.simple_plan,
+          schema=self.mock_schema,
+          project="test-proj",
+          input_seeds="gs://my_bucket/seeds@10.tfrecord.gz",
+          input_seeds_have_timestamps=True,
+      )
+
+  @mock.patch.object(common.filesystem, "open_write")
+  @mock.patch.object(aiplatform, "CustomJob")
   def test_num_samples_per_seed(self, mock_custom_job_cls, mock_open_write):
     mock_open_write.return_value.__enter__.return_value = mock.MagicMock()
     mock_custom_job_cls.return_value = mock.MagicMock()
