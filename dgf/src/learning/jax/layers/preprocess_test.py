@@ -25,6 +25,7 @@ from dgf.src.io import jax as jax_io_lib
 from dgf.src.learning.jax.layers import preprocess as lib
 from dgf.src.learning.jax.layers import timeseries_cnn
 from dgf.src.transform import merge as merge_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import flax.linen as nn
@@ -41,15 +42,11 @@ class LayersTest(parameterized.TestCase):
     categorical_embed_dim = 64
 
     input_schema = {
-        "embedding_feature": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(embedding_dim,),
+        "embedding_feature": schema_util.float32_embedding(
+            shape=(embedding_dim,)
         ),
-        "categorical_feature": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "categorical_feature": schema_util.int32_categorical(
+            num_categorical_values=10
         ),
     }
 
@@ -78,11 +75,7 @@ class LayersTest(parameterized.TestCase):
     test_util.assert_are_equal(
         self,
         config.output_schema(input_schema),
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(expected_output_dim,),
-        ),
+        schema_util.float32_embedding(shape=(expected_output_dim,)),
     )
 
   def test_embed_graph(self):
@@ -96,15 +89,11 @@ class LayersTest(parameterized.TestCase):
         node_sets={
             "nodes_a": schema_lib.NodeSchema(
                 features={
-                    "embed_a": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(embedding_dim_a,),
+                    "embed_a": schema_util.float32_embedding(
+                        shape=(embedding_dim_a,)
                     ),
-                    "cat_a": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_32,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=5,
+                    "cat_a": schema_util.int32_categorical(
+                        num_categorical_values=5
                     ),
                 }
             ),
@@ -163,23 +152,17 @@ class LayersTest(parameterized.TestCase):
             node_sets={
                 "nodes_a": schema_lib.NodeSchema(
                     features={
-                        "embedding": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+                        "embedding": schema_util.float32_embedding(
                             shape=(
                                 embedding_dim_a
                                 + categorical_feature_embedding_dim,
-                            ),
+                            )
                         )
                     }
                 ),
                 "nodes_b": schema_lib.NodeSchema(
                     features={
-                        "embedding": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(1,),
-                        )
+                        "embedding": schema_util.float32_embedding(shape=(1,))
                     }
                 ),
             },
@@ -196,29 +179,19 @@ class LayersTest(parameterized.TestCase):
     timeseries_embedding_dim = 8
 
     input_schema = {
-        "cat_static": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=5,
-            is_timeseries=False,
+        "cat_static": schema_util.int32_categorical(
+            num_categorical_values=5, is_timeseries=False
         ),
-        "embed_static": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(static_feature_dim,),
-            is_timeseries=False,
+        "embed_static": schema_util.float32_embedding(
+            shape=(static_feature_dim,), is_timeseries=False
         ),
-        "cat_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "cat_ts": schema_util.int32_categorical(
             shape=(seq_len,),
+            num_categorical_values=10,
             is_timeseries=True,
             group="events",
         ),
-        "embed_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+        "embed_ts": schema_util.float32_embedding(
             shape=(seq_len, ts_feature_dim),
             is_timeseries=True,
             group="events",
@@ -265,11 +238,7 @@ class LayersTest(parameterized.TestCase):
     test_util.assert_are_equal(
         self,
         out_schema,
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(expected_dim,),
-        ),
+        schema_util.float32_embedding(shape=(expected_dim,)),
     )
 
   def test_embed_feature_set_timeseries_only_multiple_groups(self):
@@ -281,19 +250,11 @@ class LayersTest(parameterized.TestCase):
     timeseries_embedding_dim = 8
 
     input_schema = {
-        "feat_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len_a, dim_a),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a": schema_util.float32_embedding(
+            shape=(seq_len_a, dim_a), is_timeseries=True, group="group_a"
         ),
-        "feat_b": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len_b, dim_b),
-            is_timeseries=True,
-            group="group_b",
+        "feat_b": schema_util.float32_embedding(
+            shape=(seq_len_b, dim_b), is_timeseries=True, group="group_b"
         ),
     }
 
@@ -326,11 +287,7 @@ class LayersTest(parameterized.TestCase):
     test_util.assert_are_equal(
         self,
         out_schema,
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(expected_dim,),
-        ),
+        schema_util.float32_embedding(shape=(expected_dim,)),
     )
 
   def test_embed_feature_set_timeseries_with_mask(self):
@@ -340,19 +297,11 @@ class LayersTest(parameterized.TestCase):
     timeseries_embedding_dim = 8
 
     input_schema = {
-        "feat_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, dim_a),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a": schema_util.float32_embedding(
+            shape=(seq_len, dim_a), is_timeseries=True, group="group_a"
         ),
-        "feat_a_mask": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BOOL,
-            semantic=schema_lib.FeatureSemantic.MASK,
-            shape=(seq_len,),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a_mask": schema_util.bool_mask(
+            shape=(seq_len,), is_timeseries=True, group="group_a"
         ),
     }
 
@@ -401,11 +350,7 @@ class LayersTest(parameterized.TestCase):
   def test_embed_feature_set_invalid_static_embedding_shape(self, shape):
     config = lib.EmbedFeatureSetConfig()
     bad_groups_schema = {
-        "embedding": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=shape,
-        )
+        "embedding": schema_util.float32_embedding(shape=shape)
     }
     with mock.patch.object(
         lib.EmbedFeatureGroupsConfig,
@@ -425,40 +370,25 @@ class LayersTest(parameterized.TestCase):
     categorical_embed_dim = 32
 
     input_schema = {
-        "cat_static": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=5,
-            is_timeseries=False,
+        "cat_static": schema_util.int32_categorical(
+            num_categorical_values=5, is_timeseries=False
         ),
-        "cat_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "cat_ts": schema_util.int32_categorical(
             shape=(seq_len,),
+            num_categorical_values=10,
             is_timeseries=True,
             group="group_a",
         ),
-        "embed_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
+        "embed_ts": schema_util.float32_embedding(
             shape=(seq_len, embedding_dim),
             is_timeseries=True,
             group="group_a",
         ),
-        "embed_ts_2d": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, 1),
-            is_timeseries=True,
-            group="group_a",
+        "embed_ts_2d": schema_util.float32_embedding(
+            shape=(seq_len, 1), is_timeseries=True, group="group_a"
         ),
-        "embed_ts_univariate": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len,),
-            is_timeseries=True,
-            group="group_a",
+        "embed_ts_univariate": schema_util.float32_embedding(
+            shape=(seq_len,), is_timeseries=True, group="group_a"
         ),
     }
 
@@ -506,24 +436,16 @@ class LayersTest(parameterized.TestCase):
         self,
         out_schema,
         {
-            "embedding": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                shape=(categorical_embed_dim,),
+            "embedding": schema_util.float32_embedding(
+                shape=(categorical_embed_dim,)
             ),
-            "embedding_group_a": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            "embedding_group_a": schema_util.float32_embedding(
                 shape=(seq_len, expected_ts_dim),
                 is_timeseries=True,
                 group="group_a",
             ),
-            "mask_group_a": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.BOOL,
-                semantic=schema_lib.FeatureSemantic.MASK,
-                shape=(seq_len,),
-                is_timeseries=True,
-                group="group_a",
+            "mask_group_a": schema_util.bool_mask(
+                shape=(seq_len,), is_timeseries=True, group="group_a"
             ),
         },
     )
@@ -534,19 +456,11 @@ class LayersTest(parameterized.TestCase):
     dim_a = 3
 
     input_schema = {
-        "feat_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, dim_a),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a": schema_util.float32_embedding(
+            shape=(seq_len, dim_a), is_timeseries=True, group="group_a"
         ),
-        "feat_a_mask": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BOOL,
-            semantic=schema_lib.FeatureSemantic.MASK,
-            shape=(seq_len,),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a_mask": schema_util.bool_mask(
+            shape=(seq_len,), is_timeseries=True, group="group_a"
         ),
     }
 
@@ -591,19 +505,11 @@ class LayersTest(parameterized.TestCase):
     dim_b = 5
 
     input_schema = {
-        "feat_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len_a, dim_a),
-            is_timeseries=True,
-            group="group_a",
+        "feat_a": schema_util.float32_embedding(
+            shape=(seq_len_a, dim_a), is_timeseries=True, group="group_a"
         ),
-        "feat_b": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len_b, dim_b),
-            is_timeseries=True,
-            group="group_b",
+        "feat_b": schema_util.float32_embedding(
+            shape=(seq_len_b, dim_b), is_timeseries=True, group="group_b"
         ),
     }
 
@@ -636,20 +542,14 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_mismatched_sequence_length(self):
     input_schema = {
-        "cat_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "cat_ts": schema_util.int32_categorical(
             shape=(10,),
+            num_categorical_values=10,
             is_timeseries=True,
             group="events",
         ),
-        "embed_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(12, 8),
-            is_timeseries=True,
-            group="events",
+        "embed_ts": schema_util.float32_embedding(
+            shape=(12, 8), is_timeseries=True, group="events"
         ),
     }
 
@@ -659,21 +559,13 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_none_sequence_length(self):
     input_schema_none_shape = {
-        "ts_feat": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=None,
-            is_timeseries=True,
-            group="events",
+        "ts_feat": schema_util.float32_embedding(
+            shape=None, is_timeseries=True, group="events"
         ),
     }
     input_schema_none_seq_len = {
-        "ts_feat": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(None, 8),
-            is_timeseries=True,
-            group="events",
+        "ts_feat": schema_util.float32_embedding(
+            shape=(None, 8), is_timeseries=True, group="events"
         ),
     }
 
@@ -690,12 +582,8 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_unsupported_shape_dimensions(self):
     input_schema = {
-        "ts_3d": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(10, 2, 3),
-            is_timeseries=True,
-            group="events",
+        "ts_3d": schema_util.float32_embedding(
+            shape=(10, 2, 3), is_timeseries=True, group="events"
         ),
     }
     config = lib.EmbedFeatureGroupsConfig()
@@ -704,11 +592,9 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_invalid_categorical_shape(self):
     input_schema = {
-        "cat_ts_2d": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "cat_ts_2d": schema_util.int32_categorical(
             shape=(10, 2),
+            num_categorical_values=10,
             is_timeseries=True,
             group="events",
         ),
@@ -719,21 +605,13 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_invalid_embedding_feature_dim(self):
     input_schema_none_dim = {
-        "ts_embed": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(10, None),
-            is_timeseries=True,
-            group="events",
+        "ts_embed": schema_util.float32_embedding(
+            shape=(10, None), is_timeseries=True, group="events"
         ),
     }
     input_schema_zero_dim = {
-        "ts_embed": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(10, 0),
-            is_timeseries=True,
-            group="events",
+        "ts_embed": schema_util.float32_embedding(
+            shape=(10, 0), is_timeseries=True, group="events"
         ),
     }
     config = lib.EmbedFeatureGroupsConfig()
@@ -744,11 +622,9 @@ class LayersTest(parameterized.TestCase):
 
   def test_embed_feature_groups_invalid_categorical_ndim(self):
     input_schema = {
-        "cat_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=10,
+        "cat_ts": schema_util.int32_categorical(
             shape=(10,),
+            num_categorical_values=10,
             is_timeseries=True,
             group="events",
         ),
@@ -767,19 +643,11 @@ class LayersTest(parameterized.TestCase):
 
     # timeseries features without explicit group specified (group=None)
     input_schema = {
-        "ts_feature_one": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, embedding_dim),
-            is_timeseries=True,
-            group=None,
+        "ts_feature_one": schema_util.float32_embedding(
+            shape=(seq_len, embedding_dim), is_timeseries=True, group=None
         ),
-        "ts_feature_two": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, embedding_dim),
-            is_timeseries=True,
-            group=None,
+        "ts_feature_two": schema_util.float32_embedding(
+            shape=(seq_len, embedding_dim), is_timeseries=True, group=None
         ),
     }
     input_data = {
@@ -806,30 +674,22 @@ class LayersTest(parameterized.TestCase):
         self,
         out_schema,
         {
-            "embedding_ts_feature_one": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            "embedding_ts_feature_one": schema_util.float32_embedding(
                 shape=(seq_len, embedding_dim),
                 is_timeseries=True,
                 group="ts_feature_one",
             ),
-            "mask_ts_feature_one": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.BOOL,
-                semantic=schema_lib.FeatureSemantic.MASK,
+            "mask_ts_feature_one": schema_util.bool_mask(
                 shape=(seq_len,),
                 is_timeseries=True,
                 group="ts_feature_one",
             ),
-            "embedding_ts_feature_two": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            "embedding_ts_feature_two": schema_util.float32_embedding(
                 shape=(seq_len, embedding_dim),
                 is_timeseries=True,
                 group="ts_feature_two",
             ),
-            "mask_ts_feature_two": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.BOOL,
-                semantic=schema_lib.FeatureSemantic.MASK,
+            "mask_ts_feature_two": schema_util.bool_mask(
                 shape=(seq_len,),
                 is_timeseries=True,
                 group="ts_feature_two",
@@ -838,39 +698,18 @@ class LayersTest(parameterized.TestCase):
     )
 
   def test_is_non_mask_timeseries(self):
-    ts_embed = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-        is_timeseries=True,
-        group="g1",
-    )
-    ts_mask = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        is_timeseries=True,
-        group="g1",
-    )
-    static_embed = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-        is_timeseries=False,
-    )
+    ts_embed = schema_util.float32_embedding(is_timeseries=True, group="g1")
+    ts_mask = schema_util.bool_mask(is_timeseries=True, group="g1")
+    static_embed = schema_util.float32_embedding(is_timeseries=False)
     self.assertTrue(lib._is_non_mask_timeseries(ts_embed))
     self.assertFalse(lib._is_non_mask_timeseries(ts_mask))
     self.assertFalse(lib._is_non_mask_timeseries(static_embed))
 
   def test_unexpected_feature_warning(self):
     input_schema = {
-        "unexpected_static": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        ),
-        "unexpected_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.NUMERICAL,
-            shape=(4,),
-            is_timeseries=True,
-            group="ts_g",
+        "unexpected_static": schema_util.float32_numerical(),
+        "unexpected_ts": schema_util.float32_numerical(
+            shape=(4,), is_timeseries=True, group="ts_g"
         ),
     }
     input_data = {
@@ -895,15 +734,8 @@ class LayersTest(parameterized.TestCase):
 
   def test_static_mask_skipped_without_warning(self):
     input_schema = {
-        "static_embed": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(4,),
-        ),
-        "static_mask": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BOOL,
-            semantic=schema_lib.FeatureSemantic.MASK,
-        ),
+        "static_embed": schema_util.float32_embedding(shape=(4,)),
+        "static_mask": schema_util.bool_mask(),
     }
     input_data = {
         "static_embed": jnp.ones((2, 4), dtype=jnp.float32),
@@ -926,18 +758,11 @@ class LayersTest(parameterized.TestCase):
   def test_static_mask_sharing_timeseries_group_is_ignored(self):
     seq_len = 4
     input_schema = {
-        "feat_ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(seq_len, 3),
-            is_timeseries=True,
-            group="group_a",
+        "feat_ts": schema_util.float32_embedding(
+            shape=(seq_len, 3), is_timeseries=True, group="group_a"
         ),
-        "static_mask": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BOOL,
-            semantic=schema_lib.FeatureSemantic.MASK,
-            is_timeseries=False,
-            group="group_a",
+        "static_mask": schema_util.bool_mask(
+            is_timeseries=False, group="group_a"
         ),
     }
     input_data = {
@@ -1000,23 +825,11 @@ def _four_case_degree_schema() -> schema_lib.GraphSchema:
   return schema_lib.GraphSchema(
       node_sets={
           "paper": schema_lib.NodeSchema(
-              features={
-                  "embed": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                      shape=(3,),
-                  )
-              }
+              features={"embed": schema_util.float32_embedding(shape=(3,))}
           ),
           "author": schema_lib.NodeSchema(features={}),
           "isolated_featured": schema_lib.NodeSchema(
-              features={
-                  "embed": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                      shape=(2,),
-                  )
-              }
+              features={"embed": schema_util.float32_embedding(shape=(2,))}
           ),
           "isolated_featureless": schema_lib.NodeSchema(features={}),
       },
@@ -1174,13 +987,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "paper": schema_lib.NodeSchema(
-                features={
-                    "embed": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(3,),
-                    )
-                }
+                features={"embed": schema_util.float32_embedding(shape=(3,))}
             ),
             "author": schema_lib.NodeSchema(features={}),
         },
@@ -1270,21 +1077,9 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
 
   def test_embed_feature_groups_normalize_embeddings(self):
     input_schema = {
-        "emb_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(8,),
-        ),
-        "emb_b": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(4,),
-        ),
-        "cat_c": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=6,
-        ),
+        "emb_a": schema_util.float32_embedding(shape=(8,)),
+        "emb_b": schema_util.float32_embedding(shape=(4,)),
+        "cat_c": schema_util.int32_categorical(num_categorical_values=6),
     }
     k1, k2 = jax.random.split(jax.random.PRNGKey(11))
     input_data = {
@@ -1336,22 +1131,13 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     for schema_case, data_case in (
         ({}, {}),
         (
-            {
-                "cat": schema_lib.FeatureSchema(
-                    format=schema_lib.FeatureFormat.INTEGER_32,
-                    semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                    num_categorical_values=5,
-                )
-            },
+            {"cat": schema_util.int32_categorical(num_categorical_values=5)},
             {"cat": jnp.array([1, 2, 3], dtype=jnp.int32)},
         ),
         (
             {
-                "ts": schema_lib.FeatureSchema(
-                    format=schema_lib.FeatureFormat.FLOAT_32,
-                    semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                    shape=(4, 2),
-                    is_timeseries=True,
+                "ts": schema_util.float32_embedding(
+                    shape=(4, 2), is_timeseries=True
                 )
             },
             {"ts": jnp.ones((3, 4, 2), dtype=jnp.float32)},
@@ -1366,13 +1152,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
       self.assertNotIn("embedding_layer_norm", variables.get("params", {}))
 
     # 2. Single 1D scalar EMBEDDING feature: preserved without collapsing to 0.
-    scalar_schema = {
-        "scalar": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        )
-    }
+    scalar_schema = {"scalar": schema_util.float32_embedding(shape=())}
     scalar_values = jnp.array([1.0, -1.0, 2.0], dtype=jnp.float32)
     scalar_embedder = lib.EmbedFeatureGroupsConfig(
         normalize_embeddings=True
@@ -1394,13 +1174,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
         node_sets={
             "author": schema_lib.NodeSchema(features={}),
             "paper": schema_lib.NodeSchema(
-                features={
-                    "embed": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(4,),
-                    )
-                }
+                features={"embed": schema_util.float32_embedding(shape=(4,))}
             ),
         },
         edge_sets={
@@ -1513,21 +1287,9 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
 
   def test_pbld_scalar_vs_vector_math_grads_and_activation(self):
     input_schema = {
-        "s1": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
-        "s2": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(1,),
-        ),
-        "vec": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(3,),
-        ),
+        "s1": schema_util.float32_embedding(shape=()),
+        "s2": schema_util.float32_embedding(shape=(1,)),
+        "vec": schema_util.float32_embedding(shape=(3,)),
     }
     input_data = {
         "s1": jnp.array([0.1, -0.4, 0.5], dtype=jnp.float32),
@@ -1652,12 +1414,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     )
 
     wide_schema = {
-        f"f{i:02d}": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        )
-        for i in range(10)
+        f"f{i:02d}": schema_util.float32_embedding(shape=()) for i in range(10)
     }
     wide_data = {
         f"f{i:02d}": jnp.full((2,), float(i), dtype=jnp.float32)
@@ -1675,13 +1432,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     )
     self.assertNotIn("pbld", capped_vars.get("params", {}))
 
-    vec_only_schema = {
-        "v": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(4,),
-        )
-    }
+    vec_only_schema = {"v": schema_util.float32_embedding(shape=(4,))}
     vec_only_data = {"v": jnp.ones((3, 4), dtype=jnp.float32)}
     pbld_cfg = lib.EmbedFeatureGroupsConfig(pbld=lib.PBLDConfig())
     vec_vars = pbld_cfg.make(schema=vec_only_schema).init(
@@ -1690,16 +1441,8 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     self.assertNotIn("pbld", vec_vars.get("params", {}))
 
     zero_schema = {
-        "s0": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
-        "s1": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
+        "s0": schema_util.float32_embedding(shape=()),
+        "s1": schema_util.float32_embedding(shape=()),
     }
     zero_data = {
         "s0": jnp.zeros((0,), dtype=jnp.float32),
@@ -1717,12 +1460,8 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     # End-to-end EmbedFeatureSet with PBLD + timeseries changes output vs None.
     fs_schema = {
         "s0": zero_schema["s0"],
-        "ts": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(4,),
-            is_timeseries=True,
-            group="seq",
+        "ts": schema_util.float32_embedding(
+            shape=(4,), is_timeseries=True, group="seq"
         ),
     }
     fs_data = {
@@ -1744,21 +1483,9 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
 
   def test_pbld_with_normalize_embeddings_isolates_vector_layer_norm(self):
     input_schema = {
-        "scalar_a": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
-        "vec_b": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(6,),
-        ),
-        "cat_c": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_32,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            num_categorical_values=4,
-        ),
+        "scalar_a": schema_util.float32_embedding(shape=()),
+        "vec_b": schema_util.float32_embedding(shape=(6,)),
+        "cat_c": schema_util.int32_categorical(num_categorical_values=4),
     }
     input_data = {
         "scalar_a": jnp.array([0.2, -0.3, 0.4], dtype=jnp.float32),
@@ -1800,16 +1527,8 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
 
   def test_pbld_sentinel_padding_invariance(self):
     input_schema = {
-        "s0": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
-        "s1": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        ),
+        "s0": schema_util.float32_embedding(shape=()),
+        "s1": schema_util.float32_embedding(shape=()),
     }
     real_data = {
         "s0": jnp.array([0.25, -0.5, 10.0], dtype=jnp.float32),
@@ -1896,13 +1615,7 @@ class NodeDegreesAndNormalizeEmbeddingsTest(parameterized.TestCase):
     with self.assertRaisesRegex(AttributeError, "unknown_activation"):
       lib.PBLDConfig(activation="unknown_activation")
 
-    scalar_schema = {
-        "s": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        )
-    }
+    scalar_schema = {"s": schema_util.float32_embedding(shape=())}
     bad_scalar_embedder = lib.EmbedFeatureGroupsConfig(
         pbld=lib.PBLDConfig()
     ).make(schema=scalar_schema)

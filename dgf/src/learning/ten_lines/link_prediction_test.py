@@ -41,6 +41,7 @@ from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import normalize_text_test_util
 from dgf.src.util import filesystem as fs
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -103,52 +104,24 @@ def gen_toy_graph(
   rng = np.random.default_rng(random_seed)
 
   node_a_features_schema = {
-      "#id": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.BYTES,
-          semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-      ),
-      "f1": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.FLOAT_32,
-          semantic=schema_lib.FeatureSemantic.EMBEDDING,
-      ),
-      "f2": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.INTEGER_32,
-          semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-          num_categorical_values=num_categorical_values,
+      "#id": schema_util.bytes_primary_id(),
+      "f1": schema_util.float32_embedding(),
+      "f2": schema_util.int32_categorical(
+          num_categorical_values=num_categorical_values
       ),
   }
   node_b_features_schema = {
-      "#id": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.BYTES,
-          semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-      ),
-      "f1": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.FLOAT_32,
-          semantic=schema_lib.FeatureSemantic.EMBEDDING,
-      ),
-      "f2": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.INTEGER_32,
-          semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-          num_categorical_values=num_categorical_values,
+      "#id": schema_util.bytes_primary_id(),
+      "f1": schema_util.float32_embedding(),
+      "f2": schema_util.int32_categorical(
+          num_categorical_values=num_categorical_values
       ),
   }
   edge_features_schema = {}
   if has_timestamp_feature:
-    node_a_features_schema["timestamp"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
-    node_b_features_schema["timestamp"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
-    edge_features_schema["timestamp"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
+    node_a_features_schema["timestamp"] = schema_util.creation_time()
+    node_b_features_schema["timestamp"] = schema_util.creation_time()
+    edge_features_schema["timestamp"] = schema_util.creation_time()
 
   schema = schema_lib.GraphSchema(
       node_sets={
@@ -267,10 +240,7 @@ def gen_predictible_model_graph():
                       format=schema_lib.FeatureFormat.INTEGER_32,
                       semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                   ),
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                  ),
+                  "f": schema_util.float32_embedding(),
               }
           ),
           "B": schema_lib.NodeSchema(
@@ -279,10 +249,7 @@ def gen_predictible_model_graph():
                       format=schema_lib.FeatureFormat.INTEGER_32,
                       semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                   ),
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                  ),
+                  "f": schema_util.float32_embedding(),
               }
           ),
       },
@@ -1692,22 +1659,15 @@ class LinkPredictionTimeseriesTest(parameterized.TestCase):
             "query": schema_lib.NodeSchema(features={}),
             "sensor": schema_lib.NodeSchema(
                 features={
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        shape=(None,),
-                        group="sensor_ts",
+                    "time": schema_util.creation_time(
+                        shape=(None,), is_timeseries=True, group="sensor_ts"
                     ),
                 }
             ),
             "item": schema_lib.NodeSchema(
                 features={
-                    "item_id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_32,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=2,
+                    "item_id": schema_util.int32_categorical(
+                        num_categorical_values=2
                     ),
                 }
             ),
@@ -1726,13 +1686,7 @@ class LinkPredictionTimeseriesTest(parameterized.TestCase):
             "query_to_item": schema_lib.EdgeSchema(
                 source="query",
                 target="item",
-                features={
-                    "timestamp": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                },
+                features={"timestamp": schema_util.creation_time()},
             ),
         },
     )
@@ -1872,14 +1826,8 @@ class LinkPredictionTextFeaturesTest(absltest.TestCase):
     graph, schema = gen_toy_graph(
         num_nodes_a=20, num_nodes_b=20, num_categorical_values=3
     )
-    schema.node_sets["A"].features["bio"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.TEXT,
-    )
-    schema.node_sets["B"].features["desc"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.TEXT,
-    )
+    schema.node_sets["A"].features["bio"] = schema_util.bytes_text()
+    schema.node_sets["B"].features["desc"] = schema_util.bytes_text()
     graph.node_sets["A"].features["bio"] = np.array(
         [f"source node text {i}".encode("utf-8") for i in range(20)],
         dtype=np.bytes_,
@@ -2177,20 +2125,10 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "A": schema_lib.NodeSchema(
-                features={
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                }
+                features={"f": schema_util.float32_numerical()}
             ),
             "B": schema_lib.NodeSchema(
-                features={
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                }
+                features={"f": schema_util.float32_numerical()}
             ),
         },
         edge_sets={
@@ -2198,15 +2136,8 @@ class LinkPredictionBatchedInferenceTest(absltest.TestCase):
                 source="A",
                 target="B",
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                    "raw_id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                    ),
+                    "ts": schema_util.creation_time(),
+                    "raw_id": schema_util.bytes_text(),
                 },
             )
         },
@@ -2416,13 +2347,7 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "paper": schema_lib.NodeSchema(
-                features={
-                    "feat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(4,),
-                    ),
-                }
+                features={"feat": schema_util.float32_embedding(shape=(4,))}
             )
         },
         edge_sets={
@@ -2825,15 +2750,8 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         node_sets={
             "paper": schema_lib.NodeSchema(
                 features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(16,),
-                    ),
-                    "year": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "emb": schema_util.float32_embedding(shape=(16,)),
+                    "year": schema_util.int64_numerical(),
                 }
             )
         },
@@ -2845,14 +2763,8 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         node_sets={
             "item": schema_lib.NodeSchema(
                 features={
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "f2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "f1": schema_util.float32_numerical(),
+                    "f2": schema_util.float32_numerical(),
                 }
             )
         },
@@ -3023,12 +2935,7 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
     feat_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
-                features={
-                    "x": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    )
-                }
+                features={"x": schema_util.float32_numerical()}
             )
         },
         edge_sets={},
@@ -3111,14 +3018,8 @@ class LinkPredictionDefaultsAndLeakageTest(absltest.TestCase):
         node_sets={
             "paper": schema_lib.NodeSchema(
                 features={
-                    "score": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "topic": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                    ),
+                    "score": schema_util.float32_numerical(),
+                    "topic": schema_util.bytes_categorical(),
                 }
             )
         },

@@ -23,6 +23,7 @@ from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 import jax.numpy as jnp
 import numpy as np
 
@@ -36,19 +37,11 @@ def _make_simple_graph_and_schema(
       ),
   }
   feature_schemas: dict[str, schema_lib.FeatureSchema] = {
-      "f": schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.FLOAT_32,
-          semantic=schema_lib.FeatureSemantic.NUMERICAL,
-          shape=(2,),
-      ),
+      "f": schema_util.float32_numerical(shape=(2,)),
   }
   if with_timestamp:
     features["t"] = np.array([100, 200, 300, 400], dtype=np.int64)
-    feature_schemas["t"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
+    feature_schemas["t"] = schema_util.creation_time()
 
   graph = in_memory_graph.InMemoryGraph(
       node_sets={

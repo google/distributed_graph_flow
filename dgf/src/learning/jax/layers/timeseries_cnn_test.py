@@ -16,9 +16,9 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import timeseries_cnn as lib
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
+from dgf.src.util import schema_util
 import jax
 import jax.numpy as jnp
 
@@ -27,18 +27,10 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-        shape=(10, 16),
-        is_timeseries=True,
+    self.feature_schema = schema_util.float32_embedding(
+        shape=(10, 16), is_timeseries=True
     )
-    self.mask_2d_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
-    )
+    self.mask_2d_schema = schema_util.bool_mask(shape=(5,), is_timeseries=True)
 
   def test_forward_and_parameters(self):
     batch_size, seq_len, in_channels, out_dim = 2, 6, 8, 10
@@ -123,12 +115,7 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
   def test_all_true_mask_matches_no_mask(self):
     x = jax.random.normal(jax.random.PRNGKey(42), (2, 5, 4))
     mask = jnp.ones((2, 5), dtype=bool)
-    mask_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
-    )
+    mask_schema = schema_util.bool_mask(shape=(5,), is_timeseries=True)
     config = lib.TimeseriesCNNEncoderConfig(out_dim=16, conv_channels=32)
     encoder_with_mask = config.make(
         self.feature_schema, mask_schema=mask_schema
@@ -154,12 +141,7 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
     corruption = jnp.where(~mask[:, :, None], 999.0, 0.0)
     x_corrupted = x_clean + corruption
 
-    mask_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(3,),
-        is_timeseries=True,
-    )
+    mask_schema = schema_util.bool_mask(shape=(3,), is_timeseries=True)
     config = lib.TimeseriesCNNEncoderConfig(out_dim=16, conv_channels=32)
     encoder = config.make(self.feature_schema, mask_schema=mask_schema)
 
@@ -196,12 +178,7 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
 
   def test_unsupported_mask_schema_rank(self):
     config = lib.TimeseriesCNNEncoderConfig(out_dim=16)
-    invalid_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5, 4),
-        is_timeseries=True,
-    )
+    invalid_schema = schema_util.bool_mask(shape=(5, 4), is_timeseries=True)
     encoder = config.make(self.feature_schema, mask_schema=invalid_schema)
     x = jnp.ones((2, 5, 4), dtype=jnp.float32)
     mask = jnp.ones((2, 5), dtype=bool)
@@ -210,12 +187,7 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
 
   def test_mask_schema_none_shape(self):
     config = lib.TimeseriesCNNEncoderConfig(out_dim=16)
-    none_shape_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=None,
-        is_timeseries=True,
-    )
+    none_shape_schema = schema_util.bool_mask(shape=None, is_timeseries=True)
     encoder = config.make(self.feature_schema, mask_schema=none_shape_schema)
     x = jnp.ones((2, 5, 4), dtype=jnp.float32)
     mask = jnp.ones((2, 5), dtype=bool)
@@ -265,12 +237,7 @@ class TimeseriesCNNEncoderTest(parameterized.TestCase):
     )
     self.assertEqual(
         config.output_schema(),
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(32,),
-            is_timeseries=False,
-        ),
+        schema_util.float32_embedding(shape=(32,), is_timeseries=False),
     )
     # Serialization
     json_str = config.to_json()

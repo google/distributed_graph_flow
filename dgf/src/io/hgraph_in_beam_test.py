@@ -23,6 +23,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.io import hgraph_in_beam
 from dgf.src.io import tfexample as tfexample_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 import tensorflow as tf
@@ -204,12 +205,7 @@ class WriteHGraphTest(absltest.TestCase):
       schema = schema_lib.GraphSchema(
           node_sets={
               "n1": schema_lib.NodeSchema(
-                  features={
-                      "#id": schema_lib.FeatureSchema(
-                          format=schema_lib.FeatureFormat.BYTES,
-                          semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                      )
-                  }
+                  features={"#id": schema_util.bytes_primary_id()}
               )
           },
           edge_sets={

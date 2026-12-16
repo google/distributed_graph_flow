@@ -50,6 +50,7 @@ py_test(
         # absl/testing:absltest dep,
         "//dgf/src/data:jax_in_memory_graph",
         "//dgf/src/data:schema",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         # jax dep,
     ],

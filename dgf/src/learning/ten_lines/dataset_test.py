@@ -21,6 +21,7 @@ from dgf.src.io import tf_graph_sample
 from dgf.src.learning.ten_lines import dataset
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import numpy as np
@@ -423,31 +424,17 @@ class EvaluationTest(parameterized.TestCase):
         node_sets={
             "alerts": schema_lib.NodeSchema(
                 features={
-                    "creation_time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "creation_time": schema_util.creation_time(),
+                    "label": schema_util.float32_numerical(),
                 }
             ),
             "hardware": schema_lib.NodeSchema(
                 features={
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        shape=(None,),
+                    "time": schema_util.creation_time(
+                        shape=(None,), is_timeseries=True
                     ),
-                    "signal": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        shape=(None,),
+                    "signal": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True
                     ),
                 }
             ),

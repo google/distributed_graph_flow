@@ -16,6 +16,7 @@ from absl.testing import absltest
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 from dgf.src.validate import validate as validate_lib
@@ -219,21 +220,11 @@ class InMemoryGraphTest(absltest.TestCase):
 
   def test_multiple_creation_time_sequences_in_group(self):
     graph, schema = valid_graph()
-    schema.node_sets["n1"].features["time1"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=True,
-        is_creation_time=True,
-        group="my_group",
-        shape=(None,),
+    schema.node_sets["n1"].features["time1"] = schema_util.creation_time(
+        shape=(None,), is_timeseries=True, group="my_group"
     )
-    schema.node_sets["n1"].features["time2"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=True,
-        is_creation_time=True,
-        group="my_group",
-        shape=(None,),
+    schema.node_sets["n1"].features["time2"] = schema_util.creation_time(
+        shape=(None,), is_timeseries=True, group="my_group"
     )
     arr = np.array([[10, 20], [10, 20]], dtype=object)
     graph.node_sets["n1"].features["time1"] = arr
@@ -251,17 +242,11 @@ class InMemoryGraphTest(absltest.TestCase):
 
   def test_multiple_entity_creation_time_features(self):
     graph, schema = valid_graph()
-    schema.node_sets["n1"].features["ct1"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=False,
-        is_creation_time=True,
+    schema.node_sets["n1"].features["ct1"] = schema_util.creation_time(
+        is_timeseries=False
     )
-    schema.node_sets["n1"].features["ct2"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=False,
-        is_creation_time=True,
+    schema.node_sets["n1"].features["ct2"] = schema_util.creation_time(
+        is_timeseries=False
     )
     graph.node_sets["n1"].features["ct1"] = np.array([10, 20], dtype=np.int64)
     graph.node_sets["n1"].features["ct2"] = np.array([10, 20], dtype=np.int64)
@@ -278,20 +263,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_timeseries_length_mismatch(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(None,),
-        is_timeseries=True,
-        is_creation_time=True,
-        group="time",
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        shape=(None,), is_timeseries=True, group="time"
     )
-    schema.node_sets["n1"].features["val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(None,),
-        is_timeseries=True,
-        group="time",
+    schema.node_sets["n1"].features["val"] = schema_util.float32_numerical(
+        shape=(None,), is_timeseries=True, group="time"
     )
     graph.node_sets["n1"].features["time"] = np.array(
         [np.array([10, 20], dtype=np.int64)]
@@ -318,20 +294,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_valid_temporal_graph(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(None,),
-        is_timeseries=True,
-        is_creation_time=True,
-        group="time",
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        shape=(None,), is_timeseries=True, group="time"
     )
-    schema.node_sets["n1"].features["val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(None,),
-        is_timeseries=True,
-        group="time",
+    schema.node_sets["n1"].features["val"] = schema_util.float32_numerical(
+        shape=(None,), is_timeseries=True, group="time"
     )
     graph.node_sets["n1"].features["time"] = np.array(
         [np.array([10, 20], dtype=np.int64)]
@@ -349,11 +316,8 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_timestamps_target_not_timeseries(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=False,
-        is_creation_time=True,
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        is_timeseries=False
     )
     graph.node_sets["n1"].features["time"] = np.zeros(
         num_nodes, dtype=np.int64
@@ -393,20 +357,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_timeseries_ndarray_length_mismatch(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(5,),
-        is_timeseries=True,
-        is_creation_time=True,
-        group="time",
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        shape=(5,), is_timeseries=True, group="time"
     )
-    schema.node_sets["n1"].features["val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(3,),
-        is_timeseries=True,
-        group="time",
+    schema.node_sets["n1"].features["val"] = schema_util.float32_numerical(
+        shape=(3,), is_timeseries=True, group="time"
     )
     graph.node_sets["n1"].features["time"] = np.zeros(  # pyrefly: ignore[no-matching-overload]
         (num_nodes, 5), dtype=np.int64
@@ -429,20 +384,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_timestamps_schema_shape_incompatible(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(10, 2),
-        is_timeseries=True,
-        is_creation_time=True,
-        group="time",
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        shape=(10, 2), is_timeseries=True, group="time"
     )
-    schema.node_sets["n1"].features["val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-        is_timeseries=True,
-        group="time",
+    schema.node_sets["n1"].features["val"] = schema_util.float32_numerical(
+        shape=(), is_timeseries=True, group="time"
     )
     graph.node_sets["n1"].features["time"] = np.zeros(  # pyrefly: ignore[no-matching-overload]
         (num_nodes, 10, 2), dtype=np.int64
@@ -469,20 +415,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_static_timeseries_data_length_mismatch(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(5,),
-        is_timeseries=True,
-        is_creation_time=True,
-        group="time",
+    schema.node_sets["n1"].features["time"] = schema_util.creation_time(
+        shape=(5,), is_timeseries=True, group="time"
     )
-    schema.node_sets["n1"].features["val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(5,),
-        is_timeseries=True,
-        group="time",
+    schema.node_sets["n1"].features["val"] = schema_util.float32_numerical(
+        shape=(5,), is_timeseries=True, group="time"
     )
     graph.node_sets["n1"].features["time"] = np.zeros(  # pyrefly: ignore[no-matching-overload]
         (num_nodes, 5), dtype=np.int64
@@ -525,11 +462,8 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_mask_missing_timeseries_group(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["bad_mask"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
+    schema.node_sets["n1"].features["bad_mask"] = schema_util.bool_mask(
+        shape=(5,), is_timeseries=True
     )
     graph.node_sets["n1"].features["bad_mask"] = np.zeros(  # pyrefly: ignore[no-matching-overload]
         (num_nodes, 5), dtype=np.bool_
@@ -546,19 +480,11 @@ class InMemoryGraphTest(absltest.TestCase):
   def test_multiple_masks_in_group(self):
     graph, schema = valid_graph()
     num_nodes = graph.node_sets["n1"].num_nodes
-    schema.node_sets["n1"].features["mask1"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
-        group="my_group",
+    schema.node_sets["n1"].features["mask1"] = schema_util.bool_mask(
+        shape=(5,), is_timeseries=True, group="my_group"
     )
-    schema.node_sets["n1"].features["mask2"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
-        group="my_group",
+    schema.node_sets["n1"].features["mask2"] = schema_util.bool_mask(
+        shape=(5,), is_timeseries=True, group="my_group"
     )
 
     # Test identical masks yield warning
@@ -593,10 +519,8 @@ class InMemoryGraphTest(absltest.TestCase):
 
   def test_object_dtype_with_non_leading_dynamic_dim(self):
     graph, schema = valid_graph()
-    schema.node_sets["n1"].features["var_inner"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(2, None),
+    schema.node_sets["n1"].features["var_inner"] = (
+        schema_util.bytes_categorical(shape=(2, None))
     )
     values = np.empty((2, 2), dtype=np.object_)
     values[0, 0] = np.array([b"a", b"bc"], dtype=np.bytes_)

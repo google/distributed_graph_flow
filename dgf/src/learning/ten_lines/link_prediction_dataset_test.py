@@ -16,7 +16,6 @@ import collections
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
-from dgf.src.data import schema as schema_lib
 from dgf.src.generate import edge_neighbor_generator as edge_neighbor_generator_lib
 from dgf.src.io import jax as jax_io_lib
 from dgf.src.learning.ten_lines import link_prediction_dataset
@@ -24,6 +23,7 @@ from dgf.src.plot import network as network_lib
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import numpy as np
 
@@ -448,11 +448,8 @@ class GNNLinkDatasetPreparatorTest(parameterized.TestCase):
   def test_prepare_from_existing_one_disables_caching_with_timeseries(self):
     # Use a dedicated graph so the class-level fixtures stay unmutated.
     graph, schema = gen_test_graph.generate_recommender_like_in_memory_graph()
-    schema.node_sets["n1"].features["ts_val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        is_timeseries=True,
-        shape=(3,),
+    schema.node_sets["n1"].features["ts_val"] = schema_util.float32_numerical(
+        shape=(3,), is_timeseries=True
     )
     graph.node_sets["n1"].features["ts_val"] = np.array(
         [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0]], dtype=np.float32
@@ -661,20 +658,11 @@ class GNNLinkDatasetPreparatorTest(parameterized.TestCase):
   )
   def test_in_memory_temporal_timeseries_graph(self, mask_target_edgeset):
     graph, schema = gen_test_graph.generate_temporal_in_memory_graph(True)
-    schema.node_sets["n1"].features["ts_time"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_timeseries=True,
-        is_creation_time=True,
-        shape=(None,),
-        group="ts_group",
+    schema.node_sets["n1"].features["ts_time"] = schema_util.creation_time(
+        shape=(None,), is_timeseries=True, group="ts_group"
     )
-    schema.node_sets["n1"].features["ts_val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        is_timeseries=True,
-        shape=(None,),
-        group="ts_group",
+    schema.node_sets["n1"].features["ts_val"] = schema_util.float32_numerical(
+        shape=(None,), is_timeseries=True, group="ts_group"
     )
     ts_time = np.empty(4, dtype=object)
     ts_time[0] = np.array([5, 12], dtype=np.int64)

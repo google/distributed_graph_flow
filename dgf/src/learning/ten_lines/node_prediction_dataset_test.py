@@ -28,6 +28,7 @@ from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import jax
@@ -306,10 +307,7 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
     graph = gen_test_graph.generate_in_memory_graph(True, False)
     schema = gen_test_graph.generate_schema(True, False, True, False)
     # n1 (target) has no timestamp; add a timestamp feature to n2.
-    schema.node_sets["n2"].features["ts"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-    )
+    schema.node_sets["n2"].features["ts"] = schema_util.int64_timestamp()
     num_nodes = graph.node_sets["n2"].num_nodes
     graph.node_sets["n2"].features["ts"] = np.zeros(num_nodes, dtype=np.int64)
     sampling_plan = sampling_config_lib.simple_sampling_config_to_sampling_plan(
@@ -388,13 +386,7 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "n1": schema_lib.NodeSchema(
-                features={
-                    "t": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                }
+                features={"t": schema_util.creation_time()}
             ),
         },
         edge_sets={},
@@ -639,37 +631,17 @@ class GNNDatasetPreparatorTest(parameterized.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "static_feat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(),
+                    "static_feat": schema_util.float32_numerical(shape=()),
+                    "ts_feat": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True, group="g"
                     ),
-                    "ts_feat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(None,),
-                        is_timeseries=True,
-                        group="g",
-                    ),
-                    "cat_feat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(),
-                    ),
+                    "cat_feat": schema_util.bytes_categorical(shape=()),
+                    "label": schema_util.float32_numerical(shape=()),
                 }
             ),
             "n2": schema_lib.NodeSchema(
                 features={
-                    "aux_feat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(),
-                    ),
+                    "aux_feat": schema_util.float32_numerical(shape=()),
                 }
             ),
         },
@@ -930,41 +902,20 @@ class PrepareDatasetsTemporalStrategyTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_32,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                    ),
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
+                    "f": schema_util.float32_numerical(),
+                    "label": schema_util.int32_categorical(),
+                    "ts": schema_util.creation_time(),
                 }
             ),
             "n2": schema_lib.NodeSchema(
-                features={
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                }
+                features={"f": schema_util.float32_numerical()}
             ),
         },
         edge_sets={
             "e1": schema_lib.EdgeSchema(
                 source="n1",
                 target="n2",
-                features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                },
+                features={"ts": schema_util.creation_time()},
             ),
             "e2": schema_lib.EdgeSchema(source="n2", target="n2", features={}),
         },

@@ -51,6 +51,7 @@ from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import log
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import flax.linen as nn
 import jax
@@ -334,13 +335,7 @@ class CoreModelTest(absltest.TestCase):
     schema = schema_lib.GraphSchema(
         node_sets={
             "N1": schema_lib.NodeSchema(
-                features={
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(4,),
-                    )
-                }
+                features={"f": schema_util.float32_embedding(shape=(4,))}
             )
         },
         edge_sets={"e": schema_lib.EdgeSchema(source="N1", target="N1")},
@@ -1058,14 +1053,8 @@ class WarnOnSuspiciousFeaturesTest(parameterized.TestCase):
   def test_warns_on_edgeset_features(self):
     del self.schema.node_sets["N1"].features["label"]
     self.schema.edge_sets["N1_to_N2"].features = {
-        "weight": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        ),
-        "edge_label": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        ),
+        "weight": schema_util.float32_numerical(),
+        "edge_label": schema_util.int64_categorical(),
     }
     with log.capture_logs() as logs:
       node_embedding_train._warn_on_suspicious_features(self.schema)
@@ -1783,12 +1772,8 @@ class NodeEmbeddingTrainTest(parameterized.TestCase):
     schema = copy.deepcopy(self.schema)
     num_n1 = graph.node_sets["N1"].num_nodes
     assert num_n1 is not None
-    schema.node_sets["N1"].features["ts_val"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        is_timeseries=True,
-        shape=(None,),
-        group="ts",
+    schema.node_sets["N1"].features["ts_val"] = schema_util.float32_numerical(
+        shape=(None,), is_timeseries=True, group="ts"
     )
     ts_data = np.empty(num_n1, dtype=object)
     for i in range(num_n1):

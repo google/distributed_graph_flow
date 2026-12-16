@@ -23,6 +23,7 @@ from dgf.src.data.schema import FeatureSchema
 from dgf.src.data.schema import FeatureSemantic
 from dgf.src.data.schema import GraphSchema
 from dgf.src.data.schema import NodeSchema
+from dgf.src.util import schema_util
 import numpy as np
 
 
@@ -32,14 +33,8 @@ class SchemaTest(absltest.TestCase):
     """Schema with one primary feature."""
     schema = NodeSchema(
         features={
-            "id": FeatureSchema(
-                format=FeatureFormat.BYTES,
-                semantic=FeatureSemantic.PRIMARY_ID,
-            ),
-            "feat1": FeatureSchema(
-                format=FeatureFormat.FLOAT_32,
-                semantic=FeatureSemantic.NUMERICAL,
-            ),
+            "id": schema_util.bytes_primary_id(),
+            "feat1": schema_util.float32_numerical(),
         }
     )
     self.assertEqual(schema_lib.primary_feature("nodes", schema), "id")
@@ -48,10 +43,7 @@ class SchemaTest(absltest.TestCase):
     """Schema with no primary feature."""
     schema = NodeSchema(
         features={
-            "feat1": FeatureSchema(
-                format=FeatureFormat.FLOAT_32,
-                semantic=FeatureSemantic.NUMERICAL,
-            ),
+            "feat1": schema_util.float32_numerical(),
         }
     )
     with self.assertRaisesRegex(ValueError, "No primary feature found"):
@@ -61,14 +53,8 @@ class SchemaTest(absltest.TestCase):
     """Schema with multiple primary features."""
     schema = NodeSchema(
         features={
-            "id1": FeatureSchema(
-                format=FeatureFormat.BYTES,
-                semantic=FeatureSemantic.PRIMARY_ID,
-            ),
-            "id2": FeatureSchema(
-                format=FeatureFormat.BYTES,
-                semantic=FeatureSemantic.PRIMARY_ID,
-            ),
+            "id1": schema_util.bytes_primary_id(),
+            "id2": schema_util.bytes_primary_id(),
         }
     )
     with self.assertRaisesRegex(ValueError, "Multiple primary features found"):
@@ -164,10 +150,7 @@ class SchemaTest(absltest.TestCase):
         node_sets={
             "nodes": NodeSchema(
                 features={
-                    "id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                    )
+                    "id": schema_util.bytes_primary_id(),
                 }
             )
         },
@@ -176,10 +159,7 @@ class SchemaTest(absltest.TestCase):
                 source="nodes",
                 target="nodes",
                 features={
-                    "id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                    )
+                    "id": schema_util.bytes_primary_id(),
                 },
             )
         },
@@ -287,16 +267,8 @@ class SchemaTest(absltest.TestCase):
         node_sets={
             "nodes": NodeSchema(
                 features={
-                    "id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                        shape=(None, 1),
-                    ),
-                    "feat": FeatureSchema(
-                        format=FeatureFormat.FLOAT_32,
-                        semantic=FeatureSemantic.NUMERICAL,
-                        shape=(None, 10),
-                    ),
+                    "id": schema_util.bytes_primary_id(shape=(None, 1)),
+                    "feat": schema_util.float32_numerical(shape=(None, 10)),
                 }
             )
         },
@@ -311,10 +283,7 @@ class SchemaTest(absltest.TestCase):
         node_sets={
             "nodes": NodeSchema(
                 features={
-                    "id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "id": schema_util.bytes_primary_id(),
                     "feat_int32": FeatureSchema(
                         format=FeatureFormat.INTEGER_32,
                         semantic=FeatureSemantic.NUMERICAL,
@@ -328,18 +297,9 @@ class SchemaTest(absltest.TestCase):
                         semantic=FeatureSemantic.NUMERICAL,
                     ),
                     # Keep these as is
-                    "feat_int64": FeatureSchema(
-                        format=FeatureFormat.INTEGER_64,
-                        semantic=FeatureSemantic.NUMERICAL,
-                    ),
-                    "feat_float32": FeatureSchema(
-                        format=FeatureFormat.FLOAT_32,
-                        semantic=FeatureSemantic.NUMERICAL,
-                    ),
-                    "feat_bytes": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.CATEGORICAL,
-                    ),
+                    "feat_int64": schema_util.int64_numerical(),
+                    "feat_float32": schema_util.float32_numerical(),
+                    "feat_bytes": schema_util.bytes_categorical(),
                 }
             )
         },
@@ -410,10 +370,7 @@ class SchemaTest(absltest.TestCase):
                         semantic=FeatureSemantic.UNKNOWN,
                     ),
                     # Already set -> Ignored
-                    "already_set": FeatureSchema(
-                        format=FeatureFormat.FLOAT_32,
-                        semantic=FeatureSemantic.EMBEDDING,
-                    ),
+                    "already_set": schema_util.float32_embedding(),
                 }
             )
         },
@@ -617,9 +574,7 @@ class SchemaTest(absltest.TestCase):
             "#id": FeatureFormat.BYTES,
         }.items()
     }
-    features["already_set"] = FeatureSchema(
-        format=FeatureFormat.FLOAT_32, semantic=FeatureSemantic.EMBEDDING
-    )
+    features["already_set"] = schema_util.float32_embedding()
     # 10 different sentences are detected as text.
     sentences = [b"sentence number %d" % idx for idx in range(10)]
     schema_lib.infer_features_semantic(

@@ -21,6 +21,7 @@ from absl.testing import parameterized
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import graph_in_beam as gf_graph_in_beam_lib
 from dgf.src.io.gcp import common_beam as gcp_common_beam_lib
+from dgf.src.util import schema_util
 
 
 class CommonBeamTest(parameterized.TestCase):
@@ -42,10 +43,7 @@ class CommonBeamTest(parameterized.TestCase):
                     "p_bool": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.BOOL
                     ),
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
                 }
             )
         },
@@ -88,14 +86,8 @@ class CommonBeamTest(parameterized.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "p_ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                    ),
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "p_ts": schema_util.int64_timestamp(),
+                    "#id": schema_util.bytes_primary_id(),
                 }
             )
         },
@@ -157,10 +149,7 @@ class CommonBeamTest(parameterized.TestCase):
                         format=schema_lib.FeatureFormat.BYTES,
                         semantic=schema_lib.FeatureSemantic.UNKNOWN,
                     ),
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
                 }
             )
         },
@@ -190,10 +179,7 @@ class CommonBeamTest(parameterized.TestCase):
                         format=schema_lib.FeatureFormat.BYTES,
                         semantic=schema_lib.FeatureSemantic.UNKNOWN,
                     ),
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
                 },
             )
         },
@@ -231,10 +217,7 @@ class CommonBeamTest(parameterized.TestCase):
                     "p_bool": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.BOOL
                     ),
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
                 }
             )
         },

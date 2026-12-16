@@ -20,6 +20,7 @@ from dgf.src.data import in_memory_graph
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.transform import timeseries_padding
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -62,23 +63,6 @@ def _make_graph_and_schema(
   )
 
 
-def _ts_schema(
-    fmt: schema_lib.FeatureFormat = schema_lib.FeatureFormat.FLOAT_32,
-    sem: schema_lib.FeatureSemantic = schema_lib.FeatureSemantic.NUMERICAL,
-    group: str | None = None,
-    is_creation_time: bool = False,
-    shape: schema_lib.Shape = (None,),
-) -> schema_lib.FeatureSchema:
-  return schema_lib.FeatureSchema(
-      format=fmt,
-      semantic=sem,
-      is_timeseries=True,
-      group=group,
-      is_creation_time=is_creation_time,
-      shape=shape,
-  )
-
-
 class TimeseriesPaddingTest(parameterized.TestCase):
 
   def test_capping_and_padding_with_padding_config(self):
@@ -98,17 +82,13 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             "id": np.array([101, 102]),
         },
         schemas={
-            "time": _ts_schema(
-                fmt=schema_lib.FeatureFormat.INTEGER_64,
-                sem=schema_lib.FeatureSemantic.TIMESTAMP,
-                is_creation_time=True,
-                group="time",
+            "time": schema_util.creation_time(
+                shape=(None,), is_timeseries=True, group="time"
             ),
-            "signal": _ts_schema(group="time"),
-            "id": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.INTEGER_64,
-                semantic=schema_lib.FeatureSemantic.NUMERICAL,
+            "signal": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="time"
             ),
+            "id": schema_util.int64_numerical(),
         },
         num_nodes=2,
     )
@@ -176,10 +156,7 @@ class TimeseriesPaddingTest(parameterized.TestCase):
         node_sets={
             "user": schema_lib.NodeSchema(
                 features={
-                    "age": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    )
+                    "age": schema_util.int64_numerical(),
                 }
             )
         },
@@ -188,21 +165,16 @@ class TimeseriesPaddingTest(parameterized.TestCase):
                 source="user",
                 target="user",
                 features={
-                    "time": _ts_schema(
-                        fmt=schema_lib.FeatureFormat.INTEGER_64,
-                        sem=schema_lib.FeatureSemantic.TIMESTAMP,
-                        group="time",
-                    )
+                    "time": schema_util.int64_timestamp(
+                        shape=(None,), is_timeseries=True, group="time"
+                    ),
                 },
             ),
             "static_edge": schema_lib.EdgeSchema(
                 source="user",
                 target="user",
                 features={
-                    "weight": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    )
+                    "weight": schema_util.float32_numerical(),
                 },
             ),
         },
@@ -244,11 +216,9 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             )
         },
         schemas={
-            "emb": _ts_schema(
-                sem=schema_lib.FeatureSemantic.EMBEDDING,
-                group="emb",
-                shape=(None, 2),
-            )
+            "emb": schema_util.float32_embedding(
+                shape=(None, 2), is_timeseries=True, group="emb"
+            ),
         },
     )
     padding = padding_lib.Padding(
@@ -292,7 +262,9 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             ),
         },
         schemas={
-            "signal": _ts_schema(group="sig", shape=(None,)),
+            "signal": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="sig"
+            ),
         },
     )
     empty_features_padding = padding_lib.Padding(
@@ -317,14 +289,11 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             "signal": np.array([np.array([1.0, 2.0])], dtype=np.object_),
         },
         schemas={
-            "time": _ts_schema(
-                fmt=schema_lib.FeatureFormat.INTEGER_64,
-                sem=schema_lib.FeatureSemantic.TIMESTAMP,
-                group="sensor",
+            "time": schema_util.int64_timestamp(
+                shape=(None,), is_timeseries=True, group="sensor"
             ),
-            "signal": _ts_schema(
-                fmt=schema_lib.FeatureFormat.FLOAT_32,
-                group="sensor",
+            "signal": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="sensor"
             ),
         },
     )
@@ -352,14 +321,11 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             "signal": np.array([np.array([1.0, 2.0])], dtype=np.object_),
         },
         schemas={
-            "time": _ts_schema(
-                fmt=schema_lib.FeatureFormat.INTEGER_64,
-                sem=schema_lib.FeatureSemantic.TIMESTAMP,
-                group="sensor",
+            "time": schema_util.int64_timestamp(
+                shape=(None,), is_timeseries=True, group="sensor"
             ),
-            "signal": _ts_schema(
-                fmt=schema_lib.FeatureFormat.FLOAT_32,
-                group="sensor",
+            "signal": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="sensor"
             ),
         },
     )
@@ -389,10 +355,8 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             ),
         },
         schemas={
-            "tag": _ts_schema(
-                fmt=schema_lib.FeatureFormat.BYTES,
-                sem=schema_lib.FeatureSemantic.CATEGORICAL,
-                group="tag",
+            "tag": schema_util.bytes_categorical(
+                shape=(None,), is_timeseries=True, group="tag"
             ),
         },
         num_nodes=2,
@@ -427,7 +391,9 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             "sig": np.empty((0,), dtype=np.object_),
         },
         schemas={
-            "sig": _ts_schema(group="sig"),
+            "sig": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="sig"
+            ),
         },
         num_nodes=0,
     )
@@ -459,9 +425,8 @@ class TimeseriesPaddingTest(parameterized.TestCase):
             ),
         },
         schemas={
-            "sig": _ts_schema(
-                fmt=schema_lib.FeatureFormat.FLOAT_32,
-                group="sig",
+            "sig": schema_util.float32_numerical(
+                shape=(None,), is_timeseries=True, group="sig"
             ),
         },
         num_nodes=1,

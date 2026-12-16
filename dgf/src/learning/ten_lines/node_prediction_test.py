@@ -45,6 +45,7 @@ from dgf.src.transform import normalize_text_test_util
 from dgf.src.util import filesystem as fs
 from dgf.src.util import gen_test_graph
 from dgf.src.util import log
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -96,60 +97,29 @@ def _gen_graph_real_looking(
   """Generate a toy dataset with real looking features, but without patterns."""
   edge_features = {}
   if has_timestamp_feature:
-    edge_features["timestamp"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        is_creation_time=True,
-    )
+    edge_features["timestamp"] = schema_util.creation_time()
 
   schema = schema_lib.GraphSchema(
       node_sets={
           "client": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                  "#id": schema_util.bytes_primary_id(),
+                  "city": schema_util.bytes_categorical(
+                      num_categorical_values=10
                   ),
-                  "city": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                      num_categorical_values=10,
-                  ),
-                  "age": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                  ),
-                  "created_at": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                      is_creation_time=True,
-                  ),
-                  "categorical_label": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                      num_categorical_values=2,
+                  "age": schema_util.int64_numerical(),
+                  "created_at": schema_util.creation_time(),
+                  "categorical_label": schema_util.bytes_categorical(
+                      num_categorical_values=2
                   ),
               }
           ),
           "transaction": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                  ),
-                  "date": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                      is_creation_time=True,
-                  ),
-                  "amount": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                  ),
-                  "country": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                  ),
+                  "#id": schema_util.bytes_primary_id(),
+                  "date": schema_util.creation_time(),
+                  "amount": schema_util.int64_numerical(),
+                  "country": schema_util.bytes_categorical(),
               }
           ),
       },
@@ -179,14 +149,8 @@ def gen_predictible_model_graph():
                       format=schema_lib.FeatureFormat.INTEGER_32,
                       semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                   ),
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                  ),
-                  "label": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                  ),
+                  "f": schema_util.float32_embedding(),
+                  "label": schema_util.float32_numerical(),
               }
           ),
       },
@@ -1974,10 +1938,7 @@ class NodePredictionTemporalValidationTest(absltest.TestCase):
     graph, schema = gen_test_graph.generate_temporal_in_memory_graph(
         include_e2=False, include_edge_timeseries=True
     )
-    schema.node_sets["n1"].features["label"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    schema.node_sets["n1"].features["label"] = schema_util.float32_numerical()
     graph.node_sets["n1"].features["label"] = np.array(
         [1.0, 2.0, 3.0, 4.0], dtype=np.float32
     )
@@ -2237,22 +2198,11 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
         node_sets={
             "paper": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "title": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                    ),
-                    "abstract": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_32,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=2,
+                    "#id": schema_util.int64_primary_id(),
+                    "title": schema_util.bytes_text(),
+                    "abstract": schema_util.bytes_text(),
+                    "label": schema_util.int32_categorical(
+                        num_categorical_values=2
                     ),
                 }
             )
@@ -2337,18 +2287,9 @@ class NodePredictionTimeseriesTest(absltest.TestCase):
                         format=schema_lib.FeatureFormat.INTEGER_32,
                         semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                     ),
-                    "f": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "cat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "f": schema_util.float32_numerical(),
+                    "cat": schema_util.bytes_categorical(),
+                    "label": schema_util.float32_numerical(),
                 }
             ),
         },
@@ -2496,14 +2437,9 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
                         format=schema_lib.FeatureFormat.INTEGER_32,
                         semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                     ),
-                    "x": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "label": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=2,
+                    "x": schema_util.float32_numerical(),
+                    "label": schema_util.int64_categorical(
+                        num_categorical_values=2
                     ),
                 }
             )
@@ -2612,14 +2548,8 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
                         format=schema_lib.FeatureFormat.INTEGER_32,
                         semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
                     ),
-                    "x": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "y": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "x": schema_util.float32_numerical(),
+                    "y": schema_util.float32_numerical(),
                 }
             )
         },
@@ -2657,10 +2587,7 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
     self.assertLess(head.label_std, 10.0)
 
   def test_regression_standardization_trims_only_with_many_quantiles(self):
-    label_spec = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    label_spec = schema_util.float32_numerical()
     schema = schema_lib.GraphSchema(
         node_sets={"n": schema_lib.NodeSchema(features={"y": label_spec})},
         edge_sets={},

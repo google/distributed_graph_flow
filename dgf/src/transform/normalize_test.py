@@ -23,6 +23,7 @@ from dgf.src.data import statistics as statistics_lib
 from dgf.src.io import tf as tf_io
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 import tensorflow as tf
@@ -74,10 +75,7 @@ def _reference_soft_quantile(
 class DictionaryIndexNormalizerTest(absltest.TestCase):
 
   def test_basic(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-    )
+    input_schema = schema_util.bytes_categorical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=0,
@@ -130,9 +128,7 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
 
     output_schema = normalizer.output_schema()
     expected_output_schema = {
-        "test_feature_INDEX": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+        "test_feature_INDEX": schema_util.int64_categorical(
             shape=(),
             num_categorical_values=3,  # red, green, OOV
         )
@@ -140,10 +136,7 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
     self.assertEqual(output_schema, expected_output_schema)
 
   def test_invalid_format(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-    )
+    input_schema = schema_util.int64_categorical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3, minimum=0, maximum=10, dictionary={}, quantiles=[]
     )
@@ -153,10 +146,7 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
       )
 
   def test_missing_dictionary(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-    )
+    input_schema = schema_util.bytes_categorical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3, minimum=0, maximum=0, dictionary={}, quantiles=[]
     )
@@ -166,12 +156,8 @@ class DictionaryIndexNormalizerTest(absltest.TestCase):
       )
 
   def test_timeseries(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        is_timeseries=True,
-        group="ts_group",
-        shape=(2,),
+    input_schema = schema_util.bytes_categorical(
+        shape=(2,), is_timeseries=True, group="ts_group"
     )
     input_stats = statistics_lib.FeatureStatistics(
         count=3,
@@ -202,11 +188,8 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
   def test_no_observed_value(self):
     # The feature is present (count > 0) but has no value, e.g., a timeseries
     # whose values are all after the seed timestamps.
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(None,),
-        is_timeseries=True,
+    input_schema = schema_util.float32_numerical(
+        shape=(None,), is_timeseries=True
     )
     input_stats = statistics_lib.FeatureStatistics(count=8, quantiles=[])
     normalizer = normalize_lib.SoftQuantileNormalizer.create(
@@ -215,10 +198,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     np.testing.assert_array_equal(normalizer.quantiles, [0.0, 1.0])
 
   def test_missing_quantiles_raises(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=8, minimum=-1.0, maximum=4.0, quantiles=[]
     )
@@ -270,10 +250,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     )
 
   def test_basic(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=8,
         minimum=-1.0,
@@ -331,11 +308,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
 
     output_schema = normalizer.output_schema()
     expected_output_schema = {
-        "test_feature_SOFT_QUANTILE": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(),
-        )
+        "test_feature_SOFT_QUANTILE": schema_util.float32_embedding(shape=()),
     }
     self.assertEqual(output_schema, expected_output_schema)
 
@@ -356,10 +329,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
       )
 
   def test_missing_quantiles(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3, minimum=0, maximum=10, dictionary={}, quantiles=[]
     )
@@ -369,10 +339,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
       )
 
   def test_too_few_quantiles(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3, minimum=0, maximum=10, dictionary={}, quantiles=[5.0]
     )
@@ -390,10 +357,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
   def test_non_finite_input_is_consistent_across_backends(
       self, mask_non_finite, expected
   ):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=0,
@@ -463,12 +427,8 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     self.assertFalse(restored.nodesets["n"].normalizers[0].mask_non_finite)
 
   def test_timeseries_feature_2d(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        is_timeseries=True,
-        group="ts_group",
-        shape=(3,),
+    input_schema = schema_util.float32_numerical(
+        shape=(3,), is_timeseries=True, group="ts_group"
     )
     input_stats = statistics_lib.FeatureStatistics(
         count=12,
@@ -482,12 +442,8 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
 
     output_schema = normalizer.output_schema()
     expected_output_schema = {
-        "test_ts_feature_SOFT_QUANTILE": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(3,),
-            is_timeseries=True,
-            group="ts_group",
+        "test_ts_feature_SOFT_QUANTILE": schema_util.float32_embedding(
+            shape=(3,), is_timeseries=True, group="ts_group"
         )
     }
     self.assertEqual(output_schema, expected_output_schema)
@@ -522,10 +478,7 @@ class SoftQuantileNormalizerTest(parameterized.TestCase):
     )
 
   def test_outliers_clamp_to_100(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-    )
+    input_schema = schema_util.float32_numerical()
     input_stats = statistics_lib.FeatureStatistics(
         count=10,
         minimum=0.0,
@@ -645,10 +598,7 @@ class HashStringNormalizerTest(absltest.TestCase):
 
   def test_basic(self):
     num_buckets = 100
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-    )
+    input_schema = schema_util.bytes_categorical()
     normalizer = normalize_lib.HashStringNormalizer.create(
         "test_feature", input_schema, num_buckets=num_buckets
     )
@@ -686,20 +636,14 @@ class HashStringNormalizerTest(absltest.TestCase):
 
     output_schema = normalizer.output_schema()
     expected_output_schema = {
-        "test_feature_HASH": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            shape=(),
-            num_categorical_values=num_buckets,
+        "test_feature_HASH": schema_util.int64_categorical(
+            shape=(), num_categorical_values=num_buckets
         )
     }
     self.assertEqual(output_schema, expected_output_schema)
 
   def test_invalid_format(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-    )
+    input_schema = schema_util.int64_categorical()
     with self.assertRaisesRegex(ValueError, "only supports BYTES features"):
       normalize_lib.HashStringNormalizer.create(
           "test_feature", input_schema, num_buckets=10
@@ -863,11 +807,7 @@ class CalendarNormalizerTest(parameterized.TestCase):
 
   def _timestamp_schema(self, **schema_kwargs):
     schema_kwargs.setdefault("shape", ())
-    return schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        **schema_kwargs,
-    )
+    return schema_util.int64_timestamp(**schema_kwargs)
 
   def _rescale(self, raw_value, calendar_feature):
     """Maps a raw calendar component onto [-0.5, 0.5)."""
@@ -1306,25 +1246,16 @@ class AutoNormalierTest(absltest.TestCase):
         node_sets={
             "n2": schema_lib.NodeSchema(
                 features={
-                    "f3_SOFT_QUANTILE": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(),
-                    )
+                    "f3_SOFT_QUANTILE": schema_util.float32_embedding(
+                        shape=()
+                    ),
                 }
             ),
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(2,),
-                    ),
-                    "f1_INDEX": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=3,
-                        shape=(1,),
+                    "f2": schema_util.float32_embedding(shape=(2,)),
+                    "f1_INDEX": schema_util.int64_categorical(
+                        shape=(1,), num_categorical_values=3
                     ),
                 }
             ),
@@ -1453,25 +1384,15 @@ class AutoNormalierTest(absltest.TestCase):
         node_sets={
             "n2": schema_lib.NodeSchema(
                 features={
-                    "f3_SOFT_QUANTILE": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(),
-                    )
+                    "f3_SOFT_QUANTILE": schema_util.float32_embedding(
+                        shape=()
+                    ),
                 }
             ),
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(2,),
-                    ),
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(1,),
-                    ),
+                    "f2": schema_util.float32_embedding(shape=(2,)),
+                    "f1": schema_util.bytes_categorical(shape=(1,)),
                 }
             ),
         },
@@ -1484,10 +1405,8 @@ class AutoNormalierTest(absltest.TestCase):
 
   def _add_shared_numerical_feature(self):
     """Adds a numerical "f3" to "n1", so "f3" exists in both node sets."""
-    self.input_schema.node_sets["n1"].features["f3"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
+    self.input_schema.node_sets["n1"].features["f3"] = (
+        schema_util.int64_numerical(shape=())
     )
     self.input_stats.node_sets["n1"].features["f3"] = (
         statistics_lib.FeatureStatistics(
@@ -1538,10 +1457,8 @@ class AutoNormalierTest(absltest.TestCase):
 
   def test_keep_raw_features_scoped_to_edgeset(self):
     """An (edgeset_name, feature_name) tuple is accepted for edge sets."""
-    self.input_schema.edge_sets["e1"].features["weight"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
+    self.input_schema.edge_sets["e1"].features["weight"] = (
+        schema_util.float32_numerical(shape=())
     )
 
     normalizer = normalize_lib.auto_normalize(
@@ -1664,11 +1581,7 @@ Edge Sets:
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "created_at": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        shape=(),
-                    )
+                    "created_at": schema_util.int64_timestamp(shape=()),
                 }
             )
         },
@@ -1765,11 +1678,7 @@ Edge Sets:
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "created_at": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        shape=(),
-                    )
+                    "created_at": schema_util.int64_timestamp(shape=()),
                 }
             )
         },
@@ -1798,11 +1707,7 @@ Edge Sets:
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "created_at": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        shape=(None,),
-                    )
+                    "created_at": schema_util.int64_timestamp(shape=(None,)),
                 }
             )
         },
@@ -1835,11 +1740,7 @@ Edge Sets:
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "created_at": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        shape=shape,
-                    )
+                    "created_at": schema_util.int64_timestamp(shape=shape),
                 }
             )
         },
@@ -2021,11 +1922,7 @@ Edge Sets:
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "mask": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BOOL,
-                        semantic=schema_lib.FeatureSemantic.MASK,
-                        shape=(),
-                    )
+                    "mask": schema_util.bool_mask(shape=()),
                 }
             )
         },
@@ -2054,11 +1951,7 @@ def _missing_value_schema_and_stats(
       node_sets={
           "nodes": schema_lib.NodeSchema(
               features={
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                      shape=(),
-                  )
+                  "f": schema_util.float32_numerical(shape=()),
               }
           )
       },
@@ -2136,12 +2029,8 @@ class NumericalMissingValuePolicyTest(parameterized.TestCase):
 class TimedeltaNormalizerTest(parameterized.TestCase):
 
   def test_output_schema(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(3,),
-        is_timeseries=True,
-        group="sensor",
+    schema = schema_util.int64_timestamp(
+        shape=(3,), is_timeseries=True, group="sensor"
     )
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
     expected_schema = {
@@ -2156,11 +2045,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
     self.assertEqual(normalizer.output_schema(), expected_schema)
 
   def test_timedelta_normalizer_numpy_1d(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    schema = schema_util.int64_timestamp(shape=())
     normalizer = normalize_lib.TimedeltaNormalizer.create("created_at", schema)
     raw_val = np.array([100, 300], dtype=np.int64)
     seed_timestamps = np.array([500, 500], dtype=np.int64)
@@ -2171,12 +2056,8 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
     )
 
   def test_timedelta_normalizer_numpy_timeseries(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(3,),
-        is_timeseries=True,
-        group="time",
+    schema = schema_util.int64_timestamp(
+        shape=(3,), is_timeseries=True, group="time"
     )
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
     raw_val = np.array([[100, 200, 300], [400, 450, 500]], dtype=np.int64)
@@ -2186,12 +2067,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
     np.testing.assert_array_equal(out["time_seed_delta"], expected)
 
   def test_timedelta_normalizer_tensorflow(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(2,),
-        is_timeseries=True,
-    )
+    schema = schema_util.int64_timestamp(shape=(2,), is_timeseries=True)
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
     raw_np = np.array([[100, 200], [300, 400]], dtype=np.int64)
     seeds_np = np.array([500, 1000], dtype=np.int64)
@@ -2208,11 +2084,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
     )
 
   def test_timedelta_normalizer_missing_seed_timestamps_asserts(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    schema = schema_util.int64_timestamp(shape=())
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
     raw_val = np.array([100], dtype=np.int64)
     with self.assertRaises(AssertionError):
@@ -2222,11 +2094,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
       normalizer.normalize_tensorflow(tf.constant([100]), seed_timestamps=None)
 
   def test_timedelta_normalizer_object_array_raises(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(2,),
-    )
+    schema = schema_util.int64_timestamp(shape=(2,))
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
     with self.assertRaisesRegex(AssertionError, "requires fixed-length"):
       normalizer.normalize_numpy(
@@ -2235,11 +2103,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
       )
 
   def test_timedelta_normalizer_tensorflow_unknown_rank_asserts(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(2,),
-    )
+    schema = schema_util.int64_timestamp(shape=(2,))
     normalizer = normalize_lib.TimedeltaNormalizer.create("time", schema)
 
     @tf.function(input_signature=[tf.TensorSpec(shape=None, dtype=tf.int64)])
@@ -2252,20 +2116,12 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
       normalize_fn(tf.constant([100, 200], dtype=tf.int64))
 
   def test_timedelta_normalizer_invalid_semantic_raises(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    schema = schema_util.int64_numerical(shape=())
     with self.assertRaisesRegex(ValueError, "only supports TIMESTAMP"):
       normalize_lib.TimedeltaNormalizer.create("num", schema)
 
   def test_timedelta_normalizer_dynamic_shape_raises(self):
-    schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(None,),
-    )
+    schema = schema_util.int64_timestamp(shape=(None,))
     with self.assertRaisesRegex(ValueError, "requires fixed-length"):
       normalize_lib.TimedeltaNormalizer.create("time", schema)
 
@@ -2273,12 +2129,7 @@ class TimedeltaNormalizerTest(parameterized.TestCase):
 class SequentialNormalizerTest(parameterized.TestCase):
 
   def test_sequential_normalizer_numpy_and_tensorflow(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(2,),
-        is_timeseries=True,
-    )
+    ts_schema = schema_util.int64_timestamp(shape=(2,), is_timeseries=True)
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2313,11 +2164,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
     )
 
   def test_sequential_normalizer_json_serialization(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2339,11 +2186,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
     self.assertIn("time_seed_delta_SINUSOID", out)
 
   def test_validate_stages(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2373,11 +2216,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
       normalize_lib.SequentialNormalizer.create([])
 
   def test_sequential_normalizer_mismatched_input_feature_raises(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     with self.assertRaisesRegex(ValueError, "does not match first stage"):
       normalize_lib.SequentialNormalizer(
@@ -2386,11 +2225,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
       )
 
   def test_sequential_normalizer_missing_intermediate_feature_raises(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.INTEGER_64,
@@ -2405,11 +2240,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
       normalize_lib.SequentialNormalizer.create([stage1, stage2])
 
   def test_sequential_normalizer_nested(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2424,11 +2255,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
     self.assertIn("time_seed_delta_SINUSOID", out)
 
   def test_sequential_normalizer_tensorflow_resources(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2438,11 +2265,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
     self.assertEmpty(sequential.tensorflow_resources())
 
   def test_sequential_normalizer_extra_kwargs_ignored(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=())
     stage1 = normalize_lib.TimedeltaNormalizer.create("time", ts_schema)
     delta_schema = stage1.output_schema()["time_seed_delta"]
     stage2 = normalize_lib.SinusoidTimedeltaNormalizer.create(
@@ -2460,11 +2283,7 @@ class SequentialNormalizerTest(parameterized.TestCase):
 class CreateTimestampNormalizerTest(absltest.TestCase):
 
   def test_create_timestamp_normalizer(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(2,),
-    )
+    ts_schema = schema_util.int64_timestamp(shape=(2,))
     normalizer = normalize_lib._create_timestamp_normalizer(
         "time", ts_schema, embedding_dim=4
     )
@@ -2480,16 +2299,8 @@ class GraphNormalizerKwargsTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-        shape=(),
-    )
-    self.id_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-        shape=(),
-    )
+    self.ts_schema = schema_util.int64_timestamp(shape=())
+    self.id_schema = schema_util.int64_primary_id(shape=())
     self.timedelta_normalizer = normalize_lib.TimedeltaNormalizer.create(
         "time", self.ts_schema
     )
@@ -2691,11 +2502,8 @@ class GraphNormalizerKwargsTest(parameterized.TestCase):
 class OneHotNormalizerTest(parameterized.TestCase):
 
   def test_multiclass_and_oov_numpy_tf_and_json(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-        num_categorical_values=3,
+    input_schema = schema_util.int64_categorical(
+        shape=(), num_categorical_values=3
     )
     normalizer = normalize_lib.OneHotNormalizer.create(
         "cat", input_schema, drop_if_binary=True
@@ -2720,11 +2528,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
     self.assertEqual(
         normalizer.output_schema(),
         {
-            "cat_ONE_HOT": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                shape=(3,),
-            )
+            "cat_ONE_HOT": schema_util.float32_embedding(shape=(3,)),
         },
     )
 
@@ -2801,11 +2605,8 @@ class OneHotNormalizerTest(parameterized.TestCase):
     self.assertEqual(tf_out.dtype, np.float32)
 
   def test_binary_drop_enforces_binary_numpy_tf_and_graph_mode(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-        num_categorical_values=2,
+    input_schema = schema_util.int64_categorical(
+        shape=(), num_categorical_values=2
     )
     normalizer = normalize_lib.OneHotNormalizer.create(
         "flag", input_schema, drop_if_binary=True
@@ -2851,11 +2652,8 @@ class OneHotNormalizerTest(parameterized.TestCase):
       )
 
   def test_multidim_feature_and_invalid_inputs(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_32,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(2,),
-        num_categorical_values=3,
+    input_schema = schema_util.int32_categorical(
+        shape=(2,), num_categorical_values=3
     )
     normalizer = normalize_lib.OneHotNormalizer.create("pair", input_schema)
     values = np.array([[0, 2], [1, 0]], dtype=np.int32)
@@ -2888,21 +2686,13 @@ class OneHotNormalizerTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "static shape"):
       normalize_lib.OneHotNormalizer.create(
           "dyn",
-          schema_lib.FeatureSchema(
-              format=schema_lib.FeatureFormat.INTEGER_64,
-              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-              shape=(None,),
-          ),
+          schema_util.int64_categorical(shape=(None,)),
           num_categories=3,
       )
     with self.assertRaisesRegex(ValueError, "Cannot infer num_categories"):
       normalize_lib.OneHotNormalizer.create(
           "missing",
-          schema_lib.FeatureSchema(
-              format=schema_lib.FeatureFormat.INTEGER_64,
-              semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-              shape=(),
-          ),
+          schema_util.int64_categorical(shape=()),
       )
     with self.assertRaisesRegex(ValueError, "invalid num_categories=0"):
       normalize_lib.OneHotNormalizer.create(
@@ -2910,11 +2700,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
       )
 
   def test_empty_or_non_finite_stats_rejected(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-    )
+    input_schema = schema_util.int64_categorical(shape=())
     for bad_stats in (
         statistics_lib.FeatureStatistics(
             count=0,
@@ -2964,11 +2750,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
     self.assertEqual(explicit.num_categories, 3)
 
   def test_max_one_hot_categories_rejects_large_id(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-    )
+    input_schema = schema_util.int64_categorical(shape=())
     large_id_stats = statistics_lib.FeatureStatistics(
         count=10,
         minimum=0.0,
@@ -2989,12 +2771,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
     for schema, explicit_num_cats in (
         (input_schema, 10),
         (
-            schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.INTEGER_64,
-                semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                shape=(),
-                num_categorical_values=10,
-            ),
+            schema_util.int64_categorical(shape=(), num_categorical_values=10),
             None,
         ),
     ):
@@ -3020,11 +2797,8 @@ class OneHotNormalizerTest(parameterized.TestCase):
       normalize_lib.OneHotNormalizer.create(
           "cat", input_schema, small_stats, max_one_hot_categories=4
       )
-    capped_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-        num_categorical_values=4,
+    capped_schema = schema_util.int64_categorical(
+        shape=(), num_categorical_values=4
     )
     ok_norm = normalize_lib.OneHotNormalizer.create(
         "cat", capped_schema, large_id_stats, max_one_hot_categories=4
@@ -3046,11 +2820,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
       )
 
   def test_drop_if_binary_rejects_negative_sentinels_in_stats(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-    )
+    input_schema = schema_util.int64_categorical(shape=())
     sentinel_stats = statistics_lib.FeatureStatistics(
         count=5, minimum=-1.0, maximum=1.0, dictionary={}, quantiles=[]
     )
@@ -3060,11 +2830,8 @@ class OneHotNormalizerTest(parameterized.TestCase):
       )
     # A third category observed in the stats contradicts a feature declared
     # binary (num_categorical_values=2) and committed to [0, 2).
-    binary_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-        shape=(),
-        num_categorical_values=2,
+    binary_schema = schema_util.int64_categorical(
+        shape=(), num_categorical_values=2
     )
     third_class_stats = statistics_lib.FeatureStatistics(
         count=5, minimum=0.0, maximum=2.0, dictionary={}, quantiles=[]
@@ -3086,21 +2853,15 @@ class OneHotNormalizerTest(parameterized.TestCase):
     )
 
   def test_timeseries_implicit_group_preserved(self):
-    ts_implicit = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+    ts_implicit = schema_util.int64_categorical(
         shape=(4,),
         num_categorical_values=3,
         is_timeseries=True,
         group=None,
     )
     expected_implicit = {
-        "events_ONE_HOT": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(4, 3),
-            is_timeseries=True,
-            group="events",
+        "events_ONE_HOT": schema_util.float32_embedding(
+            shape=(4, 3), is_timeseries=True, group="events"
         )
     }
     norm_implicit = normalize_lib.OneHotNormalizer.create("events", ts_implicit)
@@ -3126,9 +2887,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "requires a group"):
       normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
 
-    ts_explicit = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+    ts_explicit = schema_util.int64_categorical(
         shape=(4,),
         num_categorical_values=3,
         is_timeseries=True,
@@ -3138,12 +2897,8 @@ class OneHotNormalizerTest(parameterized.TestCase):
     self.assertEqual(
         norm_explicit.output_schema(),
         {
-            "events_ONE_HOT": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                shape=(4, 3),
-                is_timeseries=True,
-                group="seq_a",
+            "events_ONE_HOT": schema_util.float32_embedding(
+                shape=(4, 3), is_timeseries=True, group="seq_a"
             )
         },
     )
@@ -3189,11 +2944,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     test_util.assert_are_equal(self, restored, cfg)
 
   def test_create_from_stats(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    input_schema = schema_util.float32_numerical(shape=())
     stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=1.0,
@@ -3213,11 +2964,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     )
 
   def test_create_median_even_length_matches_numpy_median(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    input_schema = schema_util.float32_numerical(shape=())
     even_stats = statistics_lib.FeatureStatistics(
         count=4,
         minimum=1.0,
@@ -3234,11 +2981,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     )
 
   def test_create_fails_loudly_and_median_with_fallbacks(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    input_schema = schema_util.float32_numerical(shape=())
     no_quantiles_stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=1.0,
@@ -3412,29 +3155,17 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "static shape"):
       normalize_lib.ImputeNanNormalizer.create(
           "x",
-          schema_lib.FeatureSchema(
-              format=schema_lib.FeatureFormat.FLOAT_32,
-              semantic=schema_lib.FeatureSemantic.NUMERICAL,
-              shape=(None,),
-          ),
+          schema_util.float32_numerical(shape=(None,)),
           stats,
       )
 
   def test_timeseries_implicit_group_preserved(self):
-    ts_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(3,),
-        is_timeseries=True,
-        group=None,
+    ts_schema = schema_util.float32_numerical(
+        shape=(3,), is_timeseries=True, group=None
     )
     expected_implicit = {
-        "seq_IMPUTED": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.NUMERICAL,
-            shape=(3,),
-            is_timeseries=True,
-            group="seq",
+        "seq_IMPUTED": schema_util.float32_numerical(
+            shape=(3,), is_timeseries=True, group="seq"
         )
     }
     stats = statistics_lib.FeatureStatistics(
@@ -3467,12 +3198,8 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "requires a group"):
       normalize_lib.GraphNormalizerConfig.from_json(null_group_json)  # pyrefly: ignore[missing-attribute]
 
-    explicit_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(3,),
-        is_timeseries=True,
-        group="seq_a",
+    explicit_schema = schema_util.float32_numerical(
+        shape=(3,), is_timeseries=True, group="seq_a"
     )
     explicit_norm = normalize_lib.ImputeNanNormalizer.create(
         "seq", explicit_schema, stats
@@ -3480,12 +3207,8 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     self.assertEqual(
         explicit_norm.output_schema(),
         {
-            "seq_IMPUTED": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                shape=(3,),
-                is_timeseries=True,
-                group="seq_a",
+            "seq_IMPUTED": schema_util.float32_numerical(
+                shape=(3,), is_timeseries=True, group="seq_a"
             )
         },
     )
@@ -3535,11 +3258,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
     test_util.assert_are_equal(self, restored, cfg)
 
   def test_unsupported_strategy_rejected(self):
-    input_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    input_schema = schema_util.float32_numerical(shape=())
     stats = statistics_lib.FeatureStatistics(
         count=3,
         minimum=1.0,
@@ -3568,11 +3287,7 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
         quantiles=[0.0, 1.0, 2.0],
         mean=1.0,
     )
-    numerical = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.INTEGER_64,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    numerical = schema_util.int64_numerical(shape=())
     for fit in (
         lambda s: normalize_lib.ImputeNanNormalizer.create("x", s, stats),
     ):
@@ -3601,21 +3316,9 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "color": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    ),
-                    "shape": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    ),
-                    "flag": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    ),
+                    "color": schema_util.bytes_categorical(shape=()),
+                    "shape": schema_util.bytes_categorical(shape=()),
+                    "flag": schema_util.int64_categorical(shape=()),
                     "active": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.BOOL,
                         semantic=schema_lib.FeatureSemantic.CATEGORICAL,
@@ -3684,25 +3387,17 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
             node_sets={
                 "nodes": schema_lib.NodeSchema(
                     features={
-                        "color_INDEX_ONE_HOT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(3,),
+                        "color_INDEX_ONE_HOT": schema_util.float32_embedding(
+                            shape=(3,)
                         ),
-                        "shape_INDEX_ONE_HOT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(1,),
+                        "shape_INDEX_ONE_HOT": schema_util.float32_embedding(
+                            shape=(1,)
                         ),
-                        "flag_ONE_HOT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(1,),
+                        "flag_ONE_HOT": schema_util.float32_embedding(
+                            shape=(1,)
                         ),
-                        "active_ONE_HOT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(1,),
+                        "active_ONE_HOT": schema_util.float32_embedding(
+                            shape=(1,)
                         ),
                     }
                 )
@@ -3841,11 +3536,7 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "cat_int": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    )
+                    "cat_int": schema_util.int64_categorical(shape=()),
                 }
             )
         },
@@ -3906,11 +3597,7 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "c": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        shape=(),
-                    ),
+                    "c": schema_util.bytes_categorical(shape=()),
                 }
             )
         },
@@ -3968,12 +3655,8 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
           node_sets={
               "nodes": schema_lib.NodeSchema(
                   features={
-                      "events": schema_lib.FeatureSchema(
-                          format=schema_lib.FeatureFormat.BYTES,
-                          semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                          shape=(4,),
-                          is_timeseries=True,
-                          group=group,
+                      "events": schema_util.bytes_categorical(
+                          shape=(4,), is_timeseries=True, group=group
                       ),
                   }
               )
@@ -4117,27 +3800,17 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
             node_sets={
                 "nodes": schema_lib.NodeSchema(
                     features={
-                        "active_FLOAT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(),
+                        "active_FLOAT": schema_util.float32_embedding(
+                            shape=()
                         ),
-                        "flags_2d_FLOAT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(2,),
+                        "flags_2d_FLOAT": schema_util.float32_embedding(
+                            shape=(2,)
                         ),
-                        "unseen_bool_FLOAT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(),
+                        "unseen_bool_FLOAT": schema_util.float32_embedding(
+                            shape=()
                         ),
-                        "ts_bool_FLOAT": schema_lib.FeatureSchema(
-                            format=schema_lib.FeatureFormat.FLOAT_32,
-                            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                            shape=(3,),
-                            is_timeseries=True,
-                            group="events",
+                        "ts_bool_FLOAT": schema_util.float32_embedding(
+                            shape=(3,), is_timeseries=True, group="events"
                         ),
                     }
                 )
@@ -4297,9 +3970,7 @@ class BoolNormalizerTest(parameterized.TestCase):
     self.assertEqual(
         normalizer.output_schema(),
         {
-            "flag_FLOAT": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
+            "flag_FLOAT": schema_util.float32_embedding(
                 shape=expected_shape,
                 is_timeseries=expected_is_timeseries,
                 group=expected_group,

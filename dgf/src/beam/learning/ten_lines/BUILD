@@ -46,6 +46,7 @@ py_test(
         "//dgf/src/generate:graphs",
         "//dgf/src/io:graph_in_memory",
         "//dgf/src/learning/ten_lines:node_prediction",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         # numpy dep,
     ],

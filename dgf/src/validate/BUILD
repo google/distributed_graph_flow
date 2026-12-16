@@ -86,6 +86,7 @@ py_test(
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         # numpy dep,
     ],

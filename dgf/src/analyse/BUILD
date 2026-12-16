@@ -177,6 +177,7 @@ py_test(
         "//dgf/src/io:graph_in_beam",
         "//dgf/src/io:statistics",
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         # numpy dep,
     ],
@@ -249,6 +250,7 @@ py_test(
         "//dgf/src/data:statistics",
         "//dgf/src/transform:normalize",
         "//dgf/src/util:gen_test_graph",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         # numpy dep,
     ],
@@ -287,6 +289,7 @@ py_test(
         # absl/testing:absltest dep,
         "//dgf/src/data:in_memory_graph",
         "//dgf/src/data:schema",
+        "//dgf/src/util:schema_util",
         # numpy dep,
     ],
 )

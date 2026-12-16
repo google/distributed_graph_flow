@@ -32,6 +32,7 @@ from dgf.src.io import graph_snapshots_metadata as io_snapshot_metadata
 from dgf.src.io import schema as io_schema
 from dgf.src.transform import combine_graph_snapshots as combine_lib
 from dgf.src.util import filesystem
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -42,14 +43,8 @@ def _create_schema() -> schema_lib.GraphSchema:
       node_sets={
           "n1": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                  ),
-                  "f1": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                  ),
+                  "#id": schema_util.bytes_primary_id(),
+                  "f1": schema_util.float32_numerical(),
               }
           )
       },
@@ -861,9 +856,8 @@ class GraphSnapshotsTest(absltest.TestCase):
         _create_two_snapshots(graphs), dataset_dir
     )
     other_schema = _create_schema()
-    other_schema.node_sets["n1"].features["f2"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+    other_schema.node_sets["n1"].features["f2"] = (
+        schema_util.float32_numerical()
     )
 
     for resume in (False, True):

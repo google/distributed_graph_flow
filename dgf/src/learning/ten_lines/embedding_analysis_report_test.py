@@ -25,18 +25,12 @@ from dgf.src.data import in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning.ten_lines import embedding_analysis
 from dgf.src.learning.ten_lines import embedding_analysis_report
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 import pandas as pd
 
 _GROUPS = np.repeat([0, 1, 2], [50, 30, 20])
-
-
-def _feature_schema(
-    feature_format: schema_lib.FeatureFormat,
-    semantic: schema_lib.FeatureSemantic,
-) -> schema_lib.FeatureSchema:
-  return schema_lib.FeatureSchema(format=feature_format, semantic=semantic)
 
 
 @dataclasses.dataclass
@@ -77,27 +71,11 @@ def _make_nodes() -> _Nodes:
   )
   schema = schema_lib.NodeSchema(
       features={
-          "#id": _feature_schema(
-              schema_lib.FeatureFormat.BYTES,
-              schema_lib.FeatureSemantic.PRIMARY_ID,
-          ),
-          "num": _feature_schema(
-              schema_lib.FeatureFormat.FLOAT_32,
-              schema_lib.FeatureSemantic.NUMERICAL,
-          ),
-          "binary": _feature_schema(
-              schema_lib.FeatureFormat.INTEGER_64,
-              schema_lib.FeatureSemantic.CATEGORICAL,
-          ),
-          "cat": _feature_schema(
-              schema_lib.FeatureFormat.BYTES,
-              schema_lib.FeatureSemantic.CATEGORICAL,
-          ),
-          "vector": schema_lib.FeatureSchema(
-              format=schema_lib.FeatureFormat.FLOAT_32,
-              semantic=schema_lib.FeatureSemantic.EMBEDDING,
-              shape=(3,),
-          ),
+          "#id": schema_util.bytes_primary_id(),
+          "num": schema_util.float32_numerical(),
+          "binary": schema_util.int64_categorical(),
+          "cat": schema_util.bytes_categorical(),
+          "vector": schema_util.float32_embedding(shape=(3,)),
       }
   )
   return _Nodes(
@@ -229,14 +207,11 @@ class EmbeddingAnalysisReportTest(absltest.TestCase):
         _make_nodes(),
         schema_lib.NodeSchema(
             features={
-                "label": _feature_schema(
-                    schema_lib.FeatureFormat.FLOAT_64,
-                    schema_lib.FeatureSemantic.CATEGORICAL,
+                "label": schema_lib.FeatureSchema(
+                    format=schema_lib.FeatureFormat.FLOAT_64,
+                    semantic=schema_lib.FeatureSemantic.CATEGORICAL,
                 ),
-                "many": _feature_schema(
-                    schema_lib.FeatureFormat.INTEGER_64,
-                    schema_lib.FeatureSemantic.CATEGORICAL,
-                ),
+                "many": schema_util.int64_categorical(),
             }
         ),
         num_projected_nodes=100,
@@ -276,10 +251,7 @@ class EmbeddingAnalysisReportTest(absltest.TestCase):
   def test_category_names_are_distinct(self):
     analysis = _analyze_extra_feature(
         np.array([b"", b"(empty)", b"x"])[_GROUPS],
-        _feature_schema(
-            schema_lib.FeatureFormat.BYTES,
-            schema_lib.FeatureSemantic.CATEGORICAL,
-        ),
+        schema_util.bytes_categorical(),
     )
     self.assertEqual(
         list(analysis.features["extra"].distribution.columns),
@@ -401,12 +373,7 @@ class EmbeddingAnalysisReportTest(absltest.TestCase):
     report = _analyze(
         nodes,
         schema_lib.NodeSchema(
-            features={
-                name: _feature_schema(
-                    schema_lib.FeatureFormat.BYTES,
-                    schema_lib.FeatureSemantic.CATEGORICAL,
-                )
-            }
+            features={name: schema_util.bytes_categorical()}
         ),
         num_projected_nodes=40,
     ).html()
@@ -485,13 +452,7 @@ class EmbeddingAnalysisReportTest(absltest.TestCase):
                 features={"vector": nodes.nodeset.features["vector"]},
             ),
             schema=schema_lib.NodeSchema(
-                features={
-                    "vector": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(3,),
-                    )
-                }
+                features={"vector": schema_util.float32_embedding(shape=(3,))}
             ),
             embeddings=nodes.embeddings,
         ),
@@ -557,9 +518,9 @@ class EmbeddingAnalysisReportTest(absltest.TestCase):
   def test_categorical_feature_without_value(self):
     analysis = _analyze_extra_feature(
         np.full(100, np.nan),
-        _feature_schema(
-            schema_lib.FeatureFormat.FLOAT_64,
-            schema_lib.FeatureSemantic.CATEGORICAL,
+        schema_lib.FeatureSchema(
+            format=schema_lib.FeatureFormat.FLOAT_64,
+            semantic=schema_lib.FeatureSemantic.CATEGORICAL,
         ),
     )
     # There is nothing to tell about the feature in the text report.

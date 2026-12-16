@@ -32,6 +32,7 @@ from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
 from dgf.src.sampling.gcp import bigquery_graph_sampler as bigquery_graph_sampler_lib
 from dgf.src.transform import canonicalize as canonicalize_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import numpy as np
@@ -150,23 +151,10 @@ class BigQueryGraphSamplerIntegrationTest(parameterized.TestCase):
     schema = copy.deepcopy(self.schema)
     schema.node_sets[_SEED_NODESET] = schema_lib.NodeSchema(
         features={
-            "feat": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.FLOAT_32,
-                semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                shape=(128,),
-            ),
-            "id": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.BYTES,
-                semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-            ),
-            "labels": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.INTEGER_64,
-                semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-            ),
-            "year": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.INTEGER_64,
-                semantic=schema_lib.FeatureSemantic.NUMERICAL,
-            ),
+            "feat": schema_util.float32_embedding(shape=(128,)),
+            "id": schema_util.bytes_primary_id(),
+            "labels": schema_util.int64_categorical(),
+            "year": schema_util.int64_numerical(),
         }
     )
     paper_features = dict(self.full_graph.node_sets[_SEED_NODESET].features)

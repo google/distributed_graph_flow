@@ -23,12 +23,11 @@ from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import spanner_graph as spanner_graph_lib
 from dgf.src.io.gcp import spanner_graph_metadata as spanner_graph_metadata_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as validate_lib
 import numpy as np
 
-FeatureFormat = schema_lib.FeatureFormat
-FeatureSchema = schema_lib.FeatureSchema
 FeatureSemantic = schema_lib.FeatureSemantic
 
 
@@ -180,22 +179,14 @@ class SpannerGraphCoreTest(parameterized.TestCase):
     cell_features = schema.node_sets["Cell"].features
     self.assertEqual(
         cell_features["#id"],
-        FeatureSchema(
-            format=FeatureFormat.BYTES,
-            semantic=FeatureSemantic.PRIMARY_ID,
-            is_utf8_string=True,
-        ),
+        schema_util.bytes_primary_id(is_utf8_string=True),
     )
     self.assertEqual(
         cell_features["snapshot_ts"].semantic, FeatureSemantic.TIMESTAMP
     )
     self.assertEqual(
         cell_features["cell_emb"],
-        FeatureSchema(
-            format=FeatureFormat.FLOAT_32,
-            semantic=FeatureSemantic.EMBEDDING,
-            shape=(4,),
-        ),
+        schema_util.float32_embedding(shape=(4,)),
     )
     # The key columns of an edge table are not edge features.
     self.assertEmpty(schema.edge_sets["RackPartOfCell"].features)

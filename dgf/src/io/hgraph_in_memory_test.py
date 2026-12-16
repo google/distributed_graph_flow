@@ -23,6 +23,7 @@ from dgf.src.io import hgraph_in_memory
 from dgf.src.io import tfexample as tfexample_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import proto as proto_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 import tensorflow as tf
@@ -50,10 +51,7 @@ class ConvertSchemaTest(absltest.TestCase):
       # Check value
       expected_schema = gen_test_graph.generate_schema(node_ids=False)
       for nodeset_def in expected_schema.node_sets.values():
-        nodeset_def.features["#id"] = schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BYTES,
-            semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-        )
+        nodeset_def.features["#id"] = schema_util.bytes_primary_id()
       self.assertEqual(schema, expected_schema)
 
   def test_export_tf_gnn_schema(self):

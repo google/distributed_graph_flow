@@ -25,6 +25,7 @@ from dgf.src.sampling import temporal as sampling_temporal_lib
 from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import temporal as temporal_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -1659,11 +1660,7 @@ Node(nodeset_idx=0, children=[
     edge_features_schema = {}
     if edge_timestamps is not None:
       edge_features["t"] = np.array(edge_timestamps, dtype=np.int64)
-      edge_features_schema["t"] = schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.INTEGER_64,
-          semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-          is_creation_time=True,
-      )
+      edge_features_schema["t"] = schema_util.creation_time()
     graph = in_memory_graph_lib.InMemoryGraph(
         node_sets={
             "n": in_memory_graph_lib.InMemoryNodeSet(
@@ -1779,11 +1776,7 @@ Node(nodeset_idx=0, children=[
                 source="n",
                 target="n",
                 features={
-                    "t": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "t": schema_util.creation_time(),
                 },
             )
         },
@@ -1886,35 +1879,18 @@ Node(nodeset_idx=0, children=[
         node_sets={
             "alerts": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "#creation_time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
+                    "#id": schema_util.int64_primary_id(),
+                    "#creation_time": schema_util.creation_time(),
                 }
             ),
             "hardware": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                    "#id": schema_util.int64_primary_id(),
+                    "time": schema_util.creation_time(
+                        is_timeseries=True, group="time"
                     ),
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                        is_creation_time=True,
-                        group="time",
-                    ),
-                    "signal": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        group="time",
+                    "signal": schema_util.float32_numerical(
+                        is_timeseries=True, group="time"
                     ),
                 }
             ),
@@ -2081,11 +2057,7 @@ Node(nodeset_idx=0, children=[
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_timeseries=True,
-                    ),
+                    "f1": schema_util.int64_timestamp(is_timeseries=True),
                 }
             ),
         },

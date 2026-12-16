@@ -27,6 +27,7 @@ from dgf.src.learning.jax.layers import preprocess
 from dgf.src.learning.jax.layers import ssl_common
 from dgf.src.util import gen_test_graph
 from dgf.src.util import log
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -119,20 +120,14 @@ def _make_graphs() -> _Graphs:
 
 
 def _numerical_feature(dims: int) -> schema_lib.FeatureSchema:
-  return schema_lib.FeatureSchema(
-      format=schema_lib.FeatureFormat.FLOAT_32,
-      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-      shape=(dims,),
-  )
+  return schema_util.float32_embedding(shape=(dims,))
 
 
 def _categorical_feature(
     num_categorical_values: int | None,
 ) -> schema_lib.FeatureSchema:
-  return schema_lib.FeatureSchema(
-      format=schema_lib.FeatureFormat.INTEGER_32,
-      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-      num_categorical_values=num_categorical_values,
+  return schema_util.int32_categorical(
+      num_categorical_values=num_categorical_values
   )
 
 
@@ -419,10 +414,7 @@ class GraphDAEHelpersTest(absltest.TestCase):
   def test_target_features(self):
     timeseries = _numerical_feature(2)
     timeseries.is_timeseries = True
-    mask = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-    )
+    mask = schema_util.bool_mask()
     matrix = _numerical_feature(1)
     matrix.shape = (2, 3)
     scalar = _numerical_feature(1)
@@ -464,26 +456,13 @@ class GraphDAEHelpersTest(absltest.TestCase):
       )
     with self.assertRaisesRegex(ValueError, "TEXT is not supported"):
       graphdae._target_features(
-          schema_lib.NodeSchema(
-              features={
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.TEXT,
-                  )
-              }
-          ),
+          schema_lib.NodeSchema(features={"f": schema_util.bytes_text()}),
           max_categorical_dims=4,
       )
     with self.assertRaisesRegex(ValueError, "must have a fixed shape"):
       graphdae._target_features(
           schema_lib.NodeSchema(
-              features={
-                  "f": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.FLOAT_32,
-                      semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                      shape=(None,),
-                  )
-              }
+              features={"f": schema_util.float32_embedding(shape=(None,))}
           ),
           max_categorical_dims=4,
       )
@@ -949,17 +928,9 @@ class GraphDAEHelpersTest(absltest.TestCase):
     # Add an unconnected nodeset with an unsupported feature, and verify c (at
     # distance 2) is also ignored when num_hops=1.
     schema.node_sets["other"] = schema_lib.NodeSchema(
-        features={
-            "text": schema_lib.FeatureSchema(
-                format=schema_lib.FeatureFormat.BYTES,
-                semantic=schema_lib.FeatureSemantic.TEXT,
-            )
-        }
+        features={"text": schema_util.bytes_text()}
     )
-    schema.node_sets["c"].features["bad"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.TEXT,
-    )
+    schema.node_sets["c"].features["bad"] = schema_util.bytes_text()
     targets = graphdae._compute_targets(
         graph,
         schema,

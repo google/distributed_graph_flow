@@ -22,6 +22,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.data import tf_in_memory_graph
 from dgf.src.transform import merge as merge_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import temporal as temporal_util
 from dgf.src.util import test_util
 import numpy as np
@@ -432,11 +433,8 @@ class BatchTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        shape=(None,),
+                    "ts": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True
                     ),
                 }
             ),
@@ -521,11 +519,8 @@ class BatchTest(absltest.TestCase):
                 source="n1",
                 target="n1",
                 features={
-                    "weight_ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        shape=(None,),
+                    "weight_ts": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True
                     ),
                 },
             ),
@@ -603,11 +598,8 @@ class BatchTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        shape=(None,),
+                    "ts": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True
                     ),
                 }
             ),
@@ -680,11 +672,8 @@ class BatchTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        is_timeseries=True,
-                        shape=(None,),
+                    "ts": schema_util.float32_numerical(
+                        shape=(None,), is_timeseries=True
                     ),
                 }
             ),

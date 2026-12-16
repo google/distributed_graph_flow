@@ -16,8 +16,8 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import timeseries_common
+from dgf.src.util import schema_util
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -27,12 +27,7 @@ class TimeseriesCommonTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.mask_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(3,),
-        is_timeseries=True,
-    )
+    self.mask_schema = schema_util.bool_mask(shape=(3,), is_timeseries=True)
 
   def test_prepare_masked_sequence_unmasked(self):
     x = jnp.arange(2 * 3 * 2, dtype=jnp.float32).reshape(2, 3, 2)
@@ -98,12 +93,7 @@ class TimeseriesCommonTest(parameterized.TestCase):
     x = jnp.ones((2, 3, 2), dtype=jnp.float32)
     mask = jnp.ones((2, 3), dtype=bool)
     for bad_shape in (None, (3, 2)):
-      bad_schema = schema_lib.FeatureSchema(
-          format=schema_lib.FeatureFormat.BOOL,
-          semantic=schema_lib.FeatureSemantic.MASK,
-          shape=bad_shape,
-          is_timeseries=True,
-      )
+      bad_schema = schema_util.bool_mask(shape=bad_shape, is_timeseries=True)
       with self.assertRaises(AssertionError):
         timeseries_common.prepare_masked_sequence(x, mask, bad_schema)
 

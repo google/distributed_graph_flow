@@ -23,12 +23,12 @@ from dgf.src.io import spanner_graph as spanner_graph_io_lib
 from dgf.src.io.gcp import spanner_graph_metadata as spanner_graph_metadata_lib
 from dgf.src.sampling import config as config_lib
 from dgf.src.sampling import spanner_graph_sampler as spanner_graph_sampler_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
 FeatureFormat = schema_lib.FeatureFormat
 FeatureSchema = schema_lib.FeatureSchema
-FeatureSemantic = schema_lib.FeatureSemantic
 QueryEngine = spanner_graph_sampler_lib.QueryEngine
 
 _PAPER_PROPERTIES = {"year": 2010, "tag": None, "embedding": [1.0, 2.0]}
@@ -110,32 +110,15 @@ def _toy_schema() -> schema_lib.GraphSchema:
       node_sets={
           "paper": schema_lib.NodeSchema(
               features={
-                  "id": FeatureSchema(
-                      format=FeatureFormat.BYTES,
-                      semantic=FeatureSemantic.PRIMARY_ID,
-                  ),
-                  "year": FeatureSchema(
-                      format=FeatureFormat.INTEGER_64,
-                      semantic=FeatureSemantic.NUMERICAL,
-                  ),
-                  "tag": FeatureSchema(
-                      format=FeatureFormat.BYTES,
-                      semantic=FeatureSemantic.CATEGORICAL,
-                  ),
-                  "embedding": FeatureSchema(
-                      format=FeatureFormat.FLOAT_32,
-                      semantic=FeatureSemantic.EMBEDDING,
-                      shape=(2,),
-                  ),
+                  "id": schema_util.bytes_primary_id(),
+                  "year": schema_util.int64_numerical(),
+                  "tag": schema_util.bytes_categorical(),
+                  "embedding": schema_util.float32_embedding(shape=(2,)),
               }
           ),
           "author": schema_lib.NodeSchema(
               features={
-                  "name": FeatureSchema(
-                      format=FeatureFormat.BYTES,
-                      semantic=FeatureSemantic.PRIMARY_ID,
-                      is_utf8_string=True,
-                  )
+                  "name": schema_util.bytes_primary_id(is_utf8_string=True),
               }
           ),
       },
@@ -144,10 +127,7 @@ def _toy_schema() -> schema_lib.GraphSchema:
               source="author",
               target="paper",
               features={
-                  "position": FeatureSchema(
-                      format=FeatureFormat.INTEGER_64,
-                      semantic=FeatureSemantic.NUMERICAL,
-                  )
+                  "position": schema_util.int64_numerical(),
               },
           )
       },
@@ -160,18 +140,12 @@ def _table_name_schema() -> schema_lib.GraphSchema:
       node_sets={
           "Papers": schema_lib.NodeSchema(
               features={
-                  "id": FeatureSchema(
-                      format=FeatureFormat.BYTES,
-                      semantic=FeatureSemantic.PRIMARY_ID,
-                  )
+                  "id": schema_util.bytes_primary_id(),
               }
           ),
           "Authors": schema_lib.NodeSchema(
               features={
-                  "name": FeatureSchema(
-                      format=FeatureFormat.BYTES,
-                      semantic=FeatureSemantic.PRIMARY_ID,
-                  )
+                  "name": schema_util.bytes_primary_id(),
               }
           ),
       },
@@ -437,10 +411,7 @@ class SpannerGraphSamplerTest(parameterized.TestCase):
         node_sets={
             "event": schema_lib.NodeSchema(
                 features={
-                    "id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "id": schema_util.bytes_primary_id(),
                     "count32": FeatureSchema(format=FeatureFormat.INTEGER_32),
                     "active": FeatureSchema(format=FeatureFormat.BOOL),
                     "created_at": FeatureSchema(
@@ -698,14 +669,8 @@ class SpannerGraphSamplerTest(parameterized.TestCase):
         node_sets={
             "Cell": schema_lib.NodeSchema(
                 features={
-                    "#id": FeatureSchema(
-                        format=FeatureFormat.BYTES,
-                        semantic=FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "snapshot_ts": FeatureSchema(
-                        format=FeatureFormat.INTEGER_64,
-                        semantic=FeatureSemantic.TIMESTAMP,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
+                    "snapshot_ts": schema_util.int64_timestamp(),
                 }
             )
         },

@@ -24,6 +24,7 @@ from dgf.src.generate import graphs as synthetic_lib
 from dgf.src.io import graph_in_memory as gf_graph_in_memory
 from dgf.src.learning.ten_lines import node_prediction_model as node_prediction_lib
 from dgf.src.learning.ten_lines import node_prediction_train as node_prediction_train_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -38,36 +39,20 @@ def _gen_graph_real_looking() -> (
       node_sets={
           "client": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                  "#id": schema_util.bytes_primary_id(),
+                  "city": schema_util.bytes_categorical(
+                      num_categorical_values=10
                   ),
-                  "city": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                      num_categorical_values=10,
-                  ),
-                  "age": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                  ),
-                  "categorical_label": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                      num_categorical_values=3,
+                  "age": schema_util.int64_numerical(),
+                  "categorical_label": schema_util.bytes_categorical(
+                      num_categorical_values=3
                   ),
               }
           ),
           "transaction": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.BYTES,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                  ),
-                  "date": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                  ),
+                  "#id": schema_util.bytes_primary_id(),
+                  "date": schema_util.int64_timestamp(),
               }
           ),
       },

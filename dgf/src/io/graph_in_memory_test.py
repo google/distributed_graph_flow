@@ -23,6 +23,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.io import graph_in_memory as gf_graph_in_memory
 from dgf.src.transform import canonicalize as canonicalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
 import numpy as np
@@ -222,11 +223,7 @@ class ReadGfGraphTest(parameterized.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        shape=(),
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(shape=()),
                     "val": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.INTEGER_64,
                         shape=(),
@@ -239,11 +236,7 @@ class ReadGfGraphTest(parameterized.TestCase):
                 source="n1",
                 target="n1",
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        shape=(),
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "#id": schema_util.bytes_primary_id(shape=()),
                     "weight": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.FLOAT_32,
                         shape=(),
@@ -336,27 +329,14 @@ class ReadGfGraphTest(parameterized.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
+                    "f1": schema_util.float32_numerical(),
                 }
             ),
             "empty": schema_lib.NodeSchema(
                 features={
-                    "#id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
-                    "embedding": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(3,),
-                    ),
+                    "#id": schema_util.bytes_primary_id(),
+                    "embedding": schema_util.float32_embedding(shape=(3,)),
                 }
             ),
         },

@@ -18,6 +18,7 @@ from absl.testing import absltest
 from dgf.src.data import in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.transform import temporal
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -45,20 +46,12 @@ class TemporalTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "timestamps": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "timestamps": schema_util.creation_time(),
                 }
             ),
             "n2": schema_lib.NodeSchema(
                 features={
-                    "timestamps": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "timestamps": schema_util.creation_time(),
                 }
             ),
         },
@@ -99,11 +92,7 @@ class TemporalTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "timestamps": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "timestamps": schema_util.creation_time(),
                 }
             ),
             "n2": schema_lib.NodeSchema(features={}),
@@ -163,20 +152,12 @@ class TemporalTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "time": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "time": schema_util.creation_time(),
                 }
             ),
             "n2": schema_lib.NodeSchema(
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    )
+                    "ts": schema_util.creation_time(),
                 }
             ),
         },

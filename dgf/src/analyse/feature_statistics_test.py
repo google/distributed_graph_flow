@@ -28,6 +28,7 @@ from dgf.src.data import statistics as statistics_lib
 from dgf.src.io import graph_in_beam as gf_graph_in_beam
 from dgf.src.io import statistics as statistics_io_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -231,21 +232,13 @@ class StatisticsTest(parameterized.TestCase):
             semantic=schema_lib.FeatureSemantic.TIMESTAMP,
             shape=(),
         ),
-        "emb": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(2,),
-        ),
+        "emb": schema_util.float32_embedding(shape=(2,)),
         "pk_float": schema_lib.FeatureSchema(
             format=schema_lib.FeatureFormat.FLOAT_64,
             semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
             shape=(),
         ),
-        "pk_int": schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.INTEGER_64,
-            semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-            shape=(),
-        ),
+        "pk_int": schema_util.int64_primary_id(shape=()),
     }
     config = feature_statistics.Config(
         max_num_dictionary_items=10,

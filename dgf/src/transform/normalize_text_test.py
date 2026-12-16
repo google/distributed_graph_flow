@@ -23,6 +23,7 @@ from dgf.src.io import tf as tf_io
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import normalize_text
 from dgf.src.transform import normalize_text_test_util
+from dgf.src.util import schema_util
 import keras_hub
 import numpy as np
 import tensorflow as tf
@@ -74,11 +75,7 @@ class NormalizeTextTest(absltest.TestCase):
   def test_create_and_use_loads_model_once(self):
     hub_dir = self.create_tempdir("dummy_hub_once").full_path
     normalize_text_test_util.save_dummy_tf_hub_embedder(hub_dir, dim=8)
-    feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.TEXT,
-        is_utf8_string=True,
-    )
+    feature_schema = schema_util.bytes_text(is_utf8_string=True)
 
     with mock.patch.object(
         normalize_text,
@@ -95,11 +92,7 @@ class NormalizeTextTest(absltest.TestCase):
   def test_graph_normalizer_shares_embedder_across_sets(self):
     hub_dir = self.create_tempdir("dummy_hub_sets").full_path
     normalize_text_test_util.save_dummy_tf_hub_embedder(hub_dir, dim=8)
-    feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BYTES,
-        semantic=schema_lib.FeatureSemantic.TEXT,
-        is_utf8_string=True,
-    )
+    feature_schema = schema_util.bytes_text(is_utf8_string=True)
     node_normalizer = normalize_text.TextEmbeddingNormalizer.create(
         "title", feature_schema, embedder=hub_dir
     )
@@ -127,11 +120,7 @@ class NormalizeTextTest(absltest.TestCase):
     normalize_text_test_util.save_dummy_tf_hub_embedder(hub_dir, dim=8)
     normalizer = normalize_text.TextEmbeddingNormalizer.create(
         "title",
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.BYTES,
-            semantic=schema_lib.FeatureSemantic.TEXT,
-            is_utf8_string=True,
-        ),
+        schema_util.bytes_text(is_utf8_string=True),
         embedder=hub_dir,
     )
 
@@ -281,16 +270,8 @@ class NormalizeTextTest(absltest.TestCase):
         node_sets={
             "nodes": schema_lib.NodeSchema(
                 features={
-                    "title": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                        is_utf8_string=True,
-                    ),
-                    "abstract": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                        is_utf8_string=True,
-                    ),
+                    "title": schema_util.bytes_text(is_utf8_string=True),
+                    "abstract": schema_util.bytes_text(is_utf8_string=True),
                 }
             )
         },

@@ -20,6 +20,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.learning.jax.layers import standard
 from dgf.src.learning.jax.layers import timeseries_transformer as lib
 from dgf.src.learning.jax.layers.registry import registry as layer_registry
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -108,26 +109,13 @@ class TimeseriesTransformerEncoderTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-        shape=(10, 16),
-        is_timeseries=True,
+    self.feature_schema = schema_util.float32_embedding(
+        shape=(10, 16), is_timeseries=True
     )
-    self.mask_2d_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(5,),
-        is_timeseries=True,
-    )
+    self.mask_2d_schema = schema_util.bool_mask(shape=(5,), is_timeseries=True)
 
   def _mask_schema(self, seq_len: int) -> schema_lib.FeatureSchema:
-    return schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.BOOL,
-        semantic=schema_lib.FeatureSemantic.MASK,
-        shape=(seq_len,),
-        is_timeseries=True,
-    )
+    return schema_util.bool_mask(shape=(seq_len,), is_timeseries=True)
 
   def test_forward_and_parameters(self):
     batch_size, seq_len, in_channels, out_dim = 2, 6, 8, 10
@@ -607,12 +595,7 @@ class TimeseriesTransformerEncoderTest(parameterized.TestCase):
     )
     self.assertEqual(
         config.output_schema(),
-        schema_lib.FeatureSchema(
-            format=schema_lib.FeatureFormat.FLOAT_32,
-            semantic=schema_lib.FeatureSemantic.EMBEDDING,
-            shape=(32,),
-            is_timeseries=False,
-        ),
+        schema_util.float32_embedding(shape=(32,), is_timeseries=False),
     )
     # Serialization. This matters because the layer config is stored inside the
     # saved model and rebuilt on `load()`.

@@ -29,6 +29,7 @@ py_binary(
         "//dgf/src/sampling:config",
         "//dgf/src/sampling:in_memory_sampler",
         "//dgf/src/transform:canonicalize",
+        "//dgf/src/util:schema_util",
         "//dgf/src/util:test_util",
         "//dgf/src/validate:in_memory_graph",
         # numpy dep,

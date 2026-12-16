@@ -198,6 +198,7 @@ py_test(
         # absl/testing:parameterized dep,
         "//dgf/src/data:schema",
         "//dgf/src/io:graph_in_beam",
+        "//dgf/src/util:schema_util",
     ],
 )
 

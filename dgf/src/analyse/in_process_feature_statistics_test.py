@@ -23,6 +23,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.data import statistics as statistics_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
 
@@ -115,9 +116,7 @@ class FeatureStatisticsTest(parameterized.TestCase):
         node_sets={
             "n": schema_lib.NodeSchema(
                 features={
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    "ts": schema_util.float32_numerical(
                         shape=(None,),
                         is_timeseries=True,
                     )
@@ -151,11 +150,7 @@ class FeatureStatisticsTest(parameterized.TestCase):
         node_sets={
             "n": schema_lib.NodeSchema(
                 features={
-                    "num": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(),
-                    ),
+                    "num": schema_util.float32_numerical(shape=()),
                     "f64": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.FLOAT_64,
                         semantic=schema_lib.FeatureSemantic.NUMERICAL,
@@ -172,11 +167,7 @@ class FeatureStatisticsTest(parameterized.TestCase):
                         semantic=schema_lib.FeatureSemantic.TIMESTAMP,
                         shape=(),
                     ),
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(2,),
-                    ),
+                    "emb": schema_util.float32_embedding(shape=(2,)),
                 }
             )
         },
@@ -344,11 +335,7 @@ class FeatureStatisticsTest(parameterized.TestCase):
   def test_all_nonfinite_column(
       self, values, expected_nan, expected_posinf, expected_neginf
   ):
-    feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    feature_schema = schema_util.float32_numerical(shape=())
     schema = schema_lib.GraphSchema(
         node_sets={"n": schema_lib.NodeSchema(features={"x": feature_schema})},
         edge_sets={},
@@ -388,11 +375,7 @@ class FeatureStatisticsTest(parameterized.TestCase):
     )
 
   def test_sparse_column_reservoir_holds_only_finite_values(self):
-    feature_schema = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-        shape=(),
-    )
+    feature_schema = schema_util.float32_numerical(shape=())
     schema = schema_lib.GraphSchema(
         node_sets={"n": schema_lib.NodeSchema(features={"x": feature_schema})},
         edge_sets={},

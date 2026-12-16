@@ -20,6 +20,7 @@ from absl.testing import parameterized
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import schema as schema_lib
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 from dgf.src.transform import conform as conform_lib
 from dgf.src.validate import in_memory_graph as in_memory_graph_validate_lib
@@ -51,10 +52,7 @@ def _single_node_feature_graph(
       node_sets={
           "n1": schema_lib.NodeSchema(
               features={
-                  "#id": schema_lib.FeatureSchema(
-                      format=schema_lib.FeatureFormat.INTEGER_64,
-                      semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                  ),
+                  "#id": schema_util.int64_primary_id(),
                   "feat": schema_lib.FeatureSchema(
                       format=fmt,
                       semantic=schema_lib.FeatureSemantic.NUMERICAL,
@@ -292,9 +290,8 @@ class ConformGraphTest(parameterized.TestCase):
     n1_feats["f2"] = [[1.5, None], [pd.NA, np.inf]]
     n2_feats["f5"] = [[11, 12], [12, 13, 14]]
     e1_feats["#id"] = [None, "edge_b"]
-    schema.edge_sets["e1"].features["ef_float"] = schema_lib.FeatureSchema(
-        format=schema_lib.FeatureFormat.FLOAT_32,
-        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+    schema.edge_sets["e1"].features["ef_float"] = (
+        schema_util.float32_numerical()
     )
     e1_feats["ef_float"] = pd.Series([1.0, pd.NA], dtype="Float64")
 

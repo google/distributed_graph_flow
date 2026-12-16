@@ -26,6 +26,7 @@ from dgf.src.learning.ten_lines import common
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import log
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -242,12 +243,7 @@ class TenLines(parameterized.TestCase):
     scalar_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
-                features={
-                    "x": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                }
+                features={"x": schema_util.float32_numerical()}
             )
         },
         edge_sets={},
@@ -257,13 +253,7 @@ class TenLines(parameterized.TestCase):
     vector_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
-                features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(16,),
-                    ),
-                }
+                features={"emb": schema_util.float32_embedding(shape=(16,))}
             )
         },
         edge_sets={},
@@ -273,12 +263,7 @@ class TenLines(parameterized.TestCase):
     text_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
-                features={
-                    "title": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.BYTES,
-                        semantic=schema_lib.FeatureSemantic.TEXT,
-                    ),
-                }
+                features={"title": schema_util.bytes_text()}
             )
         },
         edge_sets={},
@@ -288,13 +273,7 @@ class TenLines(parameterized.TestCase):
     small_embedding_schema = schema_lib.GraphSchema(
         node_sets={
             "n": schema_lib.NodeSchema(
-                features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(4,),
-                    ),
-                }
+                features={"emb": schema_util.float32_embedding(shape=(4,))}
             )
         },
         edge_sets={},
@@ -306,24 +285,12 @@ class TenLines(parameterized.TestCase):
     mixed_nodeset_scalar_veto_schema = schema_lib.GraphSchema(
         node_sets={
             "paper": schema_lib.NodeSchema(
-                features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(16,),
-                    ),
-                }
+                features={"emb": schema_util.float32_embedding(shape=(16,))}
             ),
             "author": schema_lib.NodeSchema(
                 features={
-                    "x1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
-                    "x2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                    ),
+                    "x1": schema_util.float32_numerical(),
+                    "x2": schema_util.float32_numerical(),
                 }
             ),
         },
@@ -339,21 +306,12 @@ class TenLines(parameterized.TestCase):
         node_sets={
             "n": schema_lib.NodeSchema(
                 features={
-                    "cat": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_32,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=5,
+                    "cat": schema_util.int32_categorical(
+                        num_categorical_values=5
                     ),
-                    "ts": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
-                        is_creation_time=True,
-                    ),
-                    "series": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(4, 16),
-                        is_timeseries=True,
+                    "ts": schema_util.creation_time(),
+                    "series": schema_util.float32_embedding(
+                        shape=(4, 16), is_timeseries=True
                     ),
                 }
             )
@@ -367,13 +325,7 @@ class TenLines(parameterized.TestCase):
     bool_and_multi_num_veto = schema_lib.GraphSchema(
         node_sets={
             "paper": schema_lib.NodeSchema(
-                features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(16,),
-                    ),
-                }
+                features={"emb": schema_util.float32_embedding(shape=(16,))}
             ),
             "author": schema_lib.NodeSchema(
                 features={
@@ -397,22 +349,10 @@ class TenLines(parameterized.TestCase):
     multi_col_numerical_veto = schema_lib.GraphSchema(
         node_sets={
             "paper": schema_lib.NodeSchema(
-                features={
-                    "emb": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(16,),
-                    ),
-                }
+                features={"emb": schema_util.float32_embedding(shape=(16,))}
             ),
             "author": schema_lib.NodeSchema(
-                features={
-                    "stats": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
-                        shape=(3,),
-                    ),
-                }
+                features={"stats": schema_util.float32_numerical(shape=(3,))}
             ),
         },
         edge_sets={},
@@ -679,10 +619,7 @@ class TenLines(parameterized.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "id": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
-                    ),
+                    "id": schema_util.int64_primary_id(),
                     "f_none": schema_lib.FeatureSchema(
                         format=schema_lib.FeatureFormat.FLOAT_32,
                         shape=None,

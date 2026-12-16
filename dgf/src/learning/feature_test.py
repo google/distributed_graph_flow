@@ -17,6 +17,7 @@ from absl.testing import absltest
 from dgf.src.data import jax_in_memory_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.learning import feature as feature_lib
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import jax.numpy as jnp
@@ -29,19 +30,9 @@ class EmbedNodesetFeaturesModuleTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                        shape=(2,),
-                    ),
-                    "f2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                    ),
-                    "f3": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.FLOAT_32,
-                        semantic=schema_lib.FeatureSemantic.EMBEDDING,
-                    ),
+                    "f1": schema_util.float32_embedding(shape=(2,)),
+                    "f2": schema_util.float32_embedding(),
+                    "f3": schema_util.float32_embedding(),
                 }
             )
         },
@@ -78,16 +69,11 @@ class EmbedNodesetFeaturesModuleTest(absltest.TestCase):
         node_sets={
             "n1": schema_lib.NodeSchema(
                 features={
-                    "f1": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=3,
-                        shape=(2,),
+                    "f1": schema_util.int64_categorical(
+                        shape=(2,), num_categorical_values=3
                     ),
-                    "f2": schema_lib.FeatureSchema(
-                        format=schema_lib.FeatureFormat.INTEGER_64,
-                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
-                        num_categorical_values=4,
+                    "f2": schema_util.int64_categorical(
+                        num_categorical_values=4
                     ),
                 }
             )
