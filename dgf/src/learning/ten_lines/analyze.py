@@ -777,7 +777,10 @@ class _Evaluator:
     return np.asarray(timestamps[seed_idxs]).reshape(-1)
 
   def create_sampler(
-      self, graph: in_memory_graph.InMemoryGraph, return_node_idxs: bool = False
+      self,
+      graph: in_memory_graph.InMemoryGraph,
+      return_node_idxs: bool = False,
+      return_edge_idxs: bool | frozenset[str] = False,
   ) -> in_memory_sampler_lib.Sampler:
     return in_memory_sampler_lib.create_sampler(
         graph=graph,
@@ -786,6 +789,7 @@ class _Evaluator:
         batch_size=self.batch_size,
         seed=self._options.random_seed,
         return_node_idxs=return_node_idxs,
+        return_edge_idxs=return_edge_idxs,
     )
 
   def _sample_batches(
@@ -876,11 +880,21 @@ class _Evaluator:
     Returns:
       The evaluation result.
     """
+    edge_sets_with_features = frozenset(
+        edgeset_name
+        for edgeset_name, edgeset_schema in self.schema.edge_sets.items()
+        if edgeset_schema.features
+    )
     if cached_sampled_batches is not None:
-      # Refresh the node features from `graph` (the topology is unchanged).
+      # Refresh the node and edge features from graph (topology is unchanged).
       for samples in cached_sampled_batches:
         in_memory_sampler_lib.add_features_to_samples(
-            graph, samples, return_features=True, return_node_idxs=True
+            graph,
+            samples,
+            return_features=True,
+            return_node_idxs=True,
+            return_edge_idxs=edge_sets_with_features,
+            schema=self.schema,
         )
       batches: Iterator[list[in_memory_graph.InMemoryGraph]] = iter(
           cached_sampled_batches
@@ -889,7 +903,11 @@ class _Evaluator:
       # Sample the sub-graphs from scratch.
       if sampler is None:
         sampler = self.create_sampler(
-            graph, return_node_idxs=return_sampled_batches
+            graph,
+            return_node_idxs=return_sampled_batches,
+            return_edge_idxs=(
+                edge_sets_with_features if return_sampled_batches else False
+            ),
         )
       batches = self._sample_batches(graph, seed_idxs, sampler)
 

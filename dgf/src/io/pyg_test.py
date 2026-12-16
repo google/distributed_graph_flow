@@ -61,6 +61,27 @@ class PygTest(parameterized.TestCase):
         graph.edge_sets["e2"].adjacency,
     )
 
+  def test_graph_to_pyg_data_edge_features(self):
+    schema = gen_test_graph.generate_schema(
+        variable_length=False, bytes_feature=False, edge_features=True
+    )
+    graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=False, bytes_feature=False, edge_features=True
+    )
+
+    pyg_data = pyg_lib.graph_to_pyg_data(graph, schema)
+
+    # The features of an edge set are concatenated in alphabetical order:
+    # "kind" then "weight".
+    np.testing.assert_array_equal(
+        pyg_data["n1", "e1", "n1"].edge_attr.numpy(),
+        np.array([[3.0, 0.5], [7.0, 1.5]], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        pyg_data["n1", "e2", "n2"].edge_attr.numpy(),
+        np.array([[1, 2], [3, 4]], dtype=np.int64),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -70,10 +70,6 @@ def _assert_samplers_are_equivalent(
   in_memory_samples = in_memory_sampler.sample(seed_idxs)
 
   test.assertLen(bq_samples, len(seed_ids))
-  # The in-memory sampler does not return edge features.
-  comparison_schema = copy.deepcopy(schema)
-  for edgeset_schema in comparison_schema.edge_sets.values():
-    edgeset_schema.features = {}
   for seed_id, bq_sample, in_memory_sample in zip(
       seed_ids, bq_samples, in_memory_samples
   ):
@@ -86,10 +82,8 @@ def _assert_samplers_are_equivalent(
     )
     test_util.assert_are_equal(
         test,
-        canonicalize_lib.canonicalize_graph(bq_sample, comparison_schema),
-        canonicalize_lib.canonicalize_graph(
-            in_memory_sample, comparison_schema
-        ),
+        canonicalize_lib.canonicalize_graph(bq_sample, schema),
+        canonicalize_lib.canonicalize_graph(in_memory_sample, schema),
     )
 
 

@@ -275,6 +275,12 @@ class GNNDatasetPreparator:
         or temporal_util.schema_has_timeseries_features(self.schema)
         or self.preprocess_graph is not None
         or self.preprocess_merged_graph is not None
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in (
+                other_live.normalizer.output_schema().edge_sets.values()
+            )
+        )
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -455,6 +461,10 @@ class GNNDatasetPreparator:
         or temporal_util.schema_has_timeseries_features(self.schema)
         or self.preprocess_graph is not None
         or self.preprocess_merged_graph is not None
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in normalizer.output_schema().edge_sets.values()
+        )
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False

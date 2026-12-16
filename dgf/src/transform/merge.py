@@ -486,10 +486,6 @@ class GraphMerger:
         merged_adjacency.append(padding_block)
 
       for feature_name, _ in edge_set_schema.features.items():
-        # TODO(simonmeierhans): Remove this check once the sampler supports
-        # edge features. Subgraphs from samplers currently omit edge features.
-        if feature_name not in graphs[0].edge_sets[edge_set_name].features:
-          continue
         # Collect the feature values
         merged_values = [
             graph.edge_sets[edge_set_name].features[feature_name]
@@ -712,10 +708,6 @@ def pad_graph_tensorflow(
 
     merged_features = {}
     for feature_name, _ in edge_set_schema.features.items():
-      # TODO(simonmeierhans): Remove this check once the sampler supports
-      # edge features. Subgraphs from samplers currently omit edge features.
-      if feature_name not in graph.edge_sets[edge_set_name].features:
-        continue
       value = graph.edge_sets[edge_set_name].features[feature_name]
       padding_item = create_padding_item(value, num_padding)
       merged_feat = tf.concat([value, padding_item], axis=0)
@@ -795,10 +787,6 @@ def remove_padding_sentinels(
     unpadded_adjacency = adjacency[:, :num_real_edges]
     unpadded_features = {}
     for feature_name, _ in edge_set_schema.features.items():
-      # TODO(simonmeierhans): Remove this check once the sampler supports
-      # edge features. Subgraphs from samplers currently omit edge features.
-      if feature_name not in edge_set.features:
-        continue
       feature_value = edge_set.features[feature_name]
       unpadded_features[feature_name] = feature_value[:num_real_edges]
 

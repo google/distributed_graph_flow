@@ -756,6 +756,7 @@ class SpannerGraphSampler(abc.ABC):
         sampler_name,
         support_non_with_replacement=True,
         support_non_multi_visit=True,
+        support_edge_features=True,
     )
     query_engine = QueryEngine(query_engine)
     if query_engine == QueryEngine.AUTO:

@@ -1229,6 +1229,23 @@ Node(nodeset_idx=0, children=[
     sampler = self._create_temporal_sampler(graph, schema, config)
     sample = sampler.sample([0], seed_timestamps=[seed_timestamp])[0]
 
+    # Compute expected "e1" timestamps from the sampled edges.
+    e1_ts_by_pair = {
+        (int(src), int(trg)): int(ts)
+        for src, trg, ts in zip(
+            graph.edge_sets["e1"].adjacency[0],
+            graph.edge_sets["e1"].adjacency[1],
+            graph.edge_sets["e1"].features["timestamp"],
+        )
+    }
+    expected_e1_ts = np.array(
+        [
+            e1_ts_by_pair[(expected_node_idxs[s], expected_node_idxs[t])]
+            for s, t in zip(expected_e1[0], expected_e1[1])
+        ],
+        dtype=np.int64,
+    )
+
     node_idxs = np.array(expected_node_idxs, dtype=np.int64)
     node_features = graph.node_sets["n1"].features
     expected_graph = InMemoryGraph(
@@ -1247,7 +1264,8 @@ Node(nodeset_idx=0, children=[
         },
         edge_sets={
             "e1": InMemoryEdgeSet(
-                adjacency=np.array(expected_e1, dtype=np.int64), features={}
+                adjacency=np.array(expected_e1, dtype=np.int64),
+                features={"timestamp": expected_e1_ts},
             ),
             "e2": InMemoryEdgeSet(
                 adjacency=np.array(expected_e2, dtype=np.int64), features={}
@@ -1270,7 +1288,8 @@ Node(nodeset_idx=0, children=[
       return
 
     # Propagating with "dgf.transform.propagate_timestamp_to_edges" instead of
-    # with the sampler gives the same samples.
+    # with the sampler gives the same samples (ignoring the extra "ts" feature
+    # added manually to "e2").
     manual_graph, manual_schema = temporal_lib.propagate_timestamp_to_edges(
         graph, schema, target_edgesets=["e2"], target_feature="ts"
     )
@@ -1281,10 +1300,13 @@ Node(nodeset_idx=0, children=[
     )
     seeds = [0, 1, 2, 3]
     timestamps = [seed_timestamp] * len(seeds)
+    manual_samples = manual_sampler.sample(seeds, seed_timestamps=timestamps)
+    for manual_sample in manual_samples:
+      manual_sample.edge_sets["e2"].features.pop("ts", None)
     test_util.assert_are_equal(
         self,
         sampler.sample(seeds, seed_timestamps=timestamps),
-        manual_sampler.sample(seeds, seed_timestamps=timestamps),
+        manual_samples,
     )
 
   def _create_temporal_sampler(
@@ -1467,8 +1489,6 @@ Node(nodeset_idx=0, children=[
     self.assertLen(samples, 2)
 
   def test_temporal_sampling_with_edge_timeseries_features(self):
-    # Regression test: Edge timeseries features used to raise a KeyError as the
-    # sampler tried to slice them while it does not return edge features.
     graph, schema = gen_test_graph.generate_temporal_in_memory_graph(
         include_e2=False, include_edge_timeseries=True
     )
@@ -1491,16 +1511,21 @@ Node(nodeset_idx=0, children=[
     self.assertLen(samples, 2)
     for sample in samples:
       self.assertIn("feat", sample.node_sets["n1"].features)
-      self.assertEmpty(sample.edge_sets["e1"].features)
+      self.assertEqual(
+          set(sample.edge_sets["e1"].features), {"timestamp", "deletion_time"}
+      )
 
-    # The output schema only contains the returned features.
+    # The output schema contains all returned node and edge features.
     self.assertIn("deletion_time", schema.edge_sets["e1"].features)
     output_schema = sampler.output_schema()
     self.assertEqual(
         output_schema.node_sets["n1"].features,
         schema.node_sets["n1"].features,
     )
-    self.assertEmpty(output_schema.edge_sets["e1"].features)
+    self.assertEqual(
+        output_schema.edge_sets["e1"].features,
+        schema.edge_sets["e1"].features,
+    )
 
   def test_output_schema(self):
     sampler = in_memory_sampler_lib.create_sampler(
@@ -2076,6 +2101,9 @@ Node(nodeset_idx=0, children=[
           slice_timeseries_by_seed=True,
           max_timeseries_len=0,
           has_temporal_edgesets=False,
+          padding=None,
+          return_edge_idxs=False,
+          indexed_edge_sets=frozenset(),
       )
 
     # 3. Missing seed_timestamps when slice_timeseries_by_seed=True and schema
@@ -2089,6 +2117,9 @@ Node(nodeset_idx=0, children=[
         slice_timeseries_by_seed=True,
         max_timeseries_len=3,
         has_temporal_edgesets=False,
+        padding=None,
+        return_edge_idxs=False,
+        indexed_edge_sets=frozenset(),
     )
     with self.assertRaisesRegex(
         AssertionError,
@@ -2244,7 +2275,7 @@ Node(nodeset_idx=0, children=[
         edge_sets={
             "hardware_to_alert": in_memory_graph_lib.InMemoryEdgeSet(
                 adjacency=np.empty((2, 0), dtype=np.int64),
-                features={},
+                features={"#idx": np.empty((0,), dtype=np.int64)},
             ),
         },
     )
@@ -2257,6 +2288,9 @@ Node(nodeset_idx=0, children=[
         slice_timeseries_by_seed=True,
         max_timeseries_len=2,
         has_temporal_edgesets=False,
+        padding=None,
+        return_edge_idxs=False,
+        indexed_edge_sets=frozenset(),
     )
     sampler._add_finalize_graphs(
         [sample], seed_timestamps=np.array([30], dtype=np.int64)
@@ -2269,6 +2303,65 @@ Node(nodeset_idx=0, children=[
     np.testing.assert_array_equal(
         sample.node_sets["hardware"].features["signal"][0], [2.0, 3.0]
     )
+
+  def test_create_sampler_return_edge_idxs_frozenset_and_validation(self):
+    graph = InMemoryGraph(
+        node_sets={"n": InMemoryNodeSet(num_nodes=3, features={})},
+        edge_sets={
+            "e1": InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 2]], dtype=np.int64),
+                features={},
+            ),
+            "e2": InMemoryEdgeSet(
+                adjacency=np.array([[0], [2]], dtype=np.int64),
+                features={},
+            ),
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={"n": schema_lib.NodeSchema()},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(source="n", target="n"),
+            "e2": schema_lib.EdgeSchema(source="n", target="n"),
+        },
+    )
+    plan = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n", num_hops=1, hop_width=5
+    )
+
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        plan,
+        schema,
+        batch_size=2,
+        return_features=False,
+        return_edge_idxs=frozenset(["e1"]),
+        debug_sampling=True,
+    )
+    sample = sampler.sample(0)
+    self.assertIn("#idx", sample.edge_sets["e1"].features)
+    self.assertNotIn("#idx", sample.edge_sets["e2"].features)
+    np.testing.assert_array_equal(
+        sample.edge_sets["e1"].features["#idx"], np.array([0], dtype=np.int64)
+    )
+
+    with self.assertRaisesRegex(ValueError, "Unknown edge set"):
+      in_memory_sampler_lib.create_sampler(
+          graph,
+          plan,
+          schema,
+          batch_size=2,
+          return_edge_idxs=frozenset(["unknown"]),
+      )
+
+    with self.assertRaisesRegex(TypeError, "bool or frozenset"):
+      in_memory_sampler_lib.create_sampler(
+          graph,
+          plan,
+          schema,
+          batch_size=2,
+          return_edge_idxs=["e1"],  # type: ignore[arg-type]
+      )
 
 
 def _padding(
@@ -2803,6 +2896,410 @@ class SampleMergedTest(parameterized.TestCase):
     sampler = self._create_sampler(graph, schema, seed_nodeset="n1")
     with self.assertRaisesRegex(ValueError, "out of the bounds"):
       sampler.sample_merged([0, 1])
+
+  @parameterized.product(
+      return_features=[False, True],
+      return_edge_idxs=[False, True],
+      use_padding=[False, True],
+  )
+  def test_edge_features_separate_and_merged(
+      self,
+      return_features: bool,
+      return_edge_idxs: bool,
+      use_padding: bool,
+  ):
+    graph = gen_test_graph.generate_in_memory_graph(
+        edge_features=True, variable_length=False
+    )
+    schema = gen_test_graph.generate_schema(
+        edge_features=True, variable_length=False
+    )
+    # Add an object-dtype (variable-length) edge feature to exercise the Python
+    # fallback gathering path in sample_merged as well.
+    graph.edge_sets["e1"].features["tags"] = np.array(
+        [np.array([10, 20]), np.array([30])], dtype=object
+    )
+    schema.edge_sets["e1"].features["tags"] = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64, shape=(None,)
+    )
+    padding = (
+        _padding({"n1": 20, "n2": 20}, {"e1": 20, "e2": 20})
+        if use_padding
+        else None
+    )
+    sampler_separate = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=2, hop_width=10, reverse=True
+        ),
+        schema,
+        batch_size=2,
+        return_features=return_features,
+        return_node_idxs=True,
+        return_edge_idxs=return_edge_idxs,
+        seed=7,
+    )
+    sampler_merged = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=2, hop_width=10, reverse=True
+        ),
+        schema,
+        batch_size=2,
+        return_features=return_features,
+        return_node_idxs=True,
+        return_edge_idxs=return_edge_idxs,
+        padding=padding,
+        seed=7,
+    )
+    out_schema = sampler_separate.output_schema()
+    expected_e1_keys = (
+        {"weight", "kind", "tags"} if return_features else set()
+    ) | ({"#idx"} if return_edge_idxs else set())
+    self.assertEqual(set(out_schema.edge_sets["e1"].features), expected_e1_keys)
+
+    seeds = [0, 1]
+    samples = sampler_separate.sample(seeds)
+    for sample in samples:
+      self.assertEqual(
+          set(sample.edge_sets["e1"].features), expected_e1_keys
+      )
+      if return_features:
+        # Check exact values against the input graph using sampled endpoints.
+        node_n1 = sample.node_sets["n1"].features["#idx"]
+        for i in range(sample.edge_sets["e1"].num_edges()):
+          src = node_n1[sample.edge_sets["e1"].adjacency[0, i]]
+          trg = node_n1[sample.edge_sets["e1"].adjacency[1, i]]
+          # Input graph e1 edges: 0: (0->0, w=0.5, k=3), 1: (0->1, w=1.5, k=7).
+          expected_idx = 0 if (src, trg) == (0, 0) else 1
+          self.assertAlmostEqual(
+              float(sample.edge_sets["e1"].features["weight"][i]),
+              float(graph.edge_sets["e1"].features["weight"][expected_idx]),
+          )
+          self.assertEqual(
+              int(sample.edge_sets["e1"].features["kind"][i]),
+              int(graph.edge_sets["e1"].features["kind"][expected_idx]),
+          )
+          if return_edge_idxs:
+            self.assertEqual(
+                int(sample.edge_sets["e1"].features["#idx"][i]), expected_idx
+            )
+
+    merger = merge_lib.GraphMerger(out_schema, padding=padding)
+    expected_merged = merger(samples)
+    actual_merged = sampler_merged.sample_merged(seeds)
+    _assert_merged_equal(self, actual_merged, expected_merged)
+
+  def test_parallel_edges_keep_smallest_edge_index_feature(self):
+    graph = InMemoryGraph(
+        node_sets={"n": InMemoryNodeSet(num_nodes=2, features={})},
+        edge_sets={
+            "e": InMemoryEdgeSet(
+                adjacency=np.array([[0, 0, 0], [1, 1, 1]], dtype=np.int64),
+                features={"w": np.array([10.0, 20.0, 30.0], dtype=np.float32)},
+            )
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={"n": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e": schema_lib.EdgeSchema(
+                source="n",
+                target="n",
+                features={"w": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n", num_hops=1, hop_width=10, reverse=False
+        ),
+        schema,
+        batch_size=1,
+        return_features=True,
+        return_edge_idxs=True,
+        debug_sampling=True,
+    )
+    sample = sampler.sample(0)
+    self.assertEqual(sample.edge_sets["e"].num_edges(), 1)
+    np.testing.assert_array_equal(sample.edge_sets["e"].features["#idx"], [0])
+    np.testing.assert_array_equal(
+        sample.edge_sets["e"].features["w"], np.array([10.0], dtype=np.float32)
+    )
+
+  def test_set_return_options_without_indexed_edges_raises(self):
+    graph = gen_test_graph.generate_in_memory_graph(edge_features=True)
+    schema = gen_test_graph.generate_schema(edge_features=True)
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(seed_nodeset="n1", num_hops=1),
+        schema,
+        batch_size=1,
+        return_features=False,
+        return_edge_idxs=False,
+    )
+    with self.assertRaisesRegex(ValueError, "were not indexed"):
+      sampler.set_return_options(
+          return_features=False, return_node_idxs=True, return_edge_idxs=True
+      )
+    with self.assertRaisesRegex(ValueError, "were not indexed"):
+      sampler.set_return_options(
+          return_features=True, return_node_idxs=False, return_edge_idxs=False
+      )
+
+  def test_subgraph_multisubgraph_and_padded_edge_features(self):
+    graph = InMemoryGraph(
+        node_sets={
+            "n1": InMemoryNodeSet(
+                num_nodes=3,
+                features={"f": np.array([10, 20, 30], dtype=np.int64)},
+            ),
+        },
+        edge_sets={
+            "e1": InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 2]], dtype=np.int64),
+                features={
+                    "weight": np.array([1.5, 2.5], dtype=np.float32),
+                    "tag": np.array([b"ab", b"cde"]),
+                    "flag": np.array([True, False], dtype=np.bool_),
+                },
+            ),
+            "e_empty": InMemoryEdgeSet(
+                adjacency=np.zeros((2, 0), dtype=np.int64),
+                features={"weight": np.zeros((0,), dtype=np.float32)},
+            ),
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"f": schema_util.int64_numerical(shape=())}
+            )
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_util.float32_numerical(shape=()),
+                    "tag": schema_util.bytes_categorical(shape=()),
+                    "flag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(),
+                    ),
+                },
+            ),
+            "e_empty": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"weight": schema_util.float32_numerical(shape=())},
+            ),
+        },
+    )
+    plan = config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=1, hop_width=10, reverse=False
+    )
+    padding = padding_lib.Padding(
+        node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=5)},
+        edge_sets={
+            "e1": padding_lib.EdgeSetPadding(num_edges=4),
+            "e_empty": padding_lib.EdgeSetPadding(num_edges=2),
+        },
+    )
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        plan,
+        schema,
+        batch_size=2,
+        return_features=True,
+        return_edge_idxs=True,
+        debug_sampling=True,
+        padding=padding,
+    )
+    # output_schema reflects edge features and #idx.
+    out_schema = sampler.output_schema()
+    self.assertEqual(
+        set(out_schema.edge_sets["e1"].features),
+        {"weight", "tag", "flag", "#idx"},
+    )
+
+    # subgraph and multisubgraph populate edge features.
+    sub = sampler.subgraph([0, 1])
+    np.testing.assert_array_equal(
+        sub.edge_sets["e1"].features["weight"],
+        np.array([1.5, 2.5], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        sub.edge_sets["e1"].features["tag"], np.array([b"ab", b"cde"])
+    )
+    self.assertEqual(sub.edge_sets["e_empty"].features["weight"].shape, (0,))
+
+    multi = sampler.multisubgraph([0, 1])
+    np.testing.assert_array_equal(
+        multi[0].edge_sets["e1"].features["weight"],
+        np.array([1.5], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        multi[1].edge_sets["e1"].features["weight"],
+        np.array([2.5], dtype=np.float32),
+    )
+
+    # sample_merged with padding fills bytes/bool/float sentinels cleanly.
+    merged, _ = sampler.sample_merged([0, 1])
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["weight"],
+        np.array([1.5, 2.5, 0.0, 0.0], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["tag"],
+        np.array([b"ab", b"cde", b"", b""]),
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["flag"],
+        np.array([True, False, False, False], dtype=np.bool_),
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e_empty"].features["weight"],
+        np.array([0.0, 0.0], dtype=np.float32),
+    )
+
+    # set_return_options with a frozenset keeps #idx only on selected edge sets.
+    sampler.set_return_options(
+        return_features=False,
+        return_node_idxs=False,
+        return_edge_idxs=frozenset(["e1"]),
+    )
+    self.assertEqual(set(sampler.output_schema().edge_sets["e1"].features), {"#idx"})
+    self.assertEqual(sampler.output_schema().edge_sets["e_empty"].features, {})
+    subset_merged, _ = sampler.sample_merged([0, 1])
+    self.assertEqual(set(subset_merged.edge_sets["e1"].features), {"#idx"})
+    self.assertEqual(subset_merged.edge_sets["e_empty"].features, {})
+
+  def test_masked_edges_overflow_and_temporal_merged_edge_features(self):
+    graph = InMemoryGraph(
+        node_sets={"n1": InMemoryNodeSet(num_nodes=4, features={})},
+        edge_sets={
+            "e1": InMemoryEdgeSet(
+                adjacency=np.array([[0, 0, 0], [1, 2, 3]], dtype=np.int64),
+                features={
+                    "weight": np.array([10.0, 20.0, 30.0], dtype=np.float32),
+                    "ts": np.array([100, 200, 300], dtype=np.int64),
+                },
+            )
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(is_timeseries=False),
+                },
+            )
+        },
+    )
+    # Masking edge 1 drops weight=20.0.
+    masked_sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=1, hop_width=10, reverse=False
+        ),
+        schema,
+        batch_size=1,
+        edgeset_to_mask="e1",
+        debug_sampling=True,
+    )
+    masked_sample = masked_sampler.sample(0, masked_edge_idxs=1)
+    np.testing.assert_array_equal(
+        masked_sample.edge_sets["e1"].features["weight"],
+        np.array([10.0, 30.0], dtype=np.float32),
+    )
+
+    # Temporal sample_merged with tight padding triggers overflow sub-batching.
+    temporal_sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1",
+            num_hops=1,
+            hop_width=10,
+            reverse=False,
+            temporal_sampling=True,
+        ),
+        schema,
+        batch_size=2,
+        debug_sampling=True,
+        padding=padding_lib.Padding(
+            node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=5)},
+            edge_sets={"e1": padding_lib.EdgeSetPadding(num_edges=3)},
+        ),
+    )
+    sub_batches = temporal_sampler.sample_merged_sub_batches(
+        [0, 0],
+        seed_timestamps=[250, 350],
+        split_overflow_padding_error=True,
+    )
+    self.assertLen(sub_batches, 2)
+    np.testing.assert_array_equal(
+        sub_batches[0][0].edge_sets["e1"].features["weight"],
+        np.array([10.0, 20.0, 0.0], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        sub_batches[1][0].edge_sets["e1"].features["weight"],
+        np.array([10.0, 20.0, 30.0], dtype=np.float32),
+    )
+
+  def test_oob_edge_feature_length_and_missing_edge_idx_raise(self):
+    graph = InMemoryGraph(
+        node_sets={"n1": InMemoryNodeSet(num_nodes=3, features={})},
+        edge_sets={
+            "e1": InMemoryEdgeSet(
+                adjacency=np.array([[0, 0], [1, 2]], dtype=np.int64),
+                # Too short: only 1 value for 2 edges.
+                features={"weight": np.array([1.0], dtype=np.float32)},
+            )
+        },
+    )
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"weight": schema_util.float32_numerical(shape=())},
+            )
+        },
+    )
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph,
+        config_lib.SimpleSamplingConfig(
+            seed_nodeset="n1", num_hops=1, hop_width=10, reverse=False
+        ),
+        schema,
+        batch_size=1,
+        debug_sampling=True,
+    )
+    with self.assertRaisesRegex(ValueError, "out of the bounds"):
+      sampler.sample_merged([0])
+
+    # add_features_to_samples raises loudly when #idx is absent but needed.
+    sample_without_idx = InMemoryGraph(
+        node_sets={"n1": InMemoryNodeSet(num_nodes=1, features={"#idx": np.array([0])})},
+        edge_sets={"e1": InMemoryEdgeSet(adjacency=np.array([[0], [0]]), features={})},
+    )
+    with self.assertRaisesRegex(ValueError, "missing '#idx'"):
+      in_memory_sampler_lib.add_features_to_samples(
+          graph,
+          [sample_without_idx],
+          return_features=True,
+          return_node_idxs=False,
+          return_edge_idxs=False,
+          schema=schema,
+      )
 
 
 class CcGatherSourceTest(parameterized.TestCase):
