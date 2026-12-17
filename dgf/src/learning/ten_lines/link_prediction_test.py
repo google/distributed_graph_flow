@@ -38,6 +38,7 @@ from dgf.src.learning.ten_lines import link_prediction_model
 from dgf.src.learning.ten_lines import link_prediction_train
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
+from dgf.src.transform import merge as merge_lib
 from dgf.src.transform import normalize as normalize_lib
 from dgf.src.transform import normalize_text_test_util
 from dgf.src.util import filesystem as fs
@@ -754,17 +755,22 @@ class LinkPredictionToyTest(parameterized.TestCase):
     )
 
   @parameterized.parameters(
-      {"encoder": "source", "input_format": "TF_GRAPH"},
-      {"encoder": "source", "input_format": "TF_GRAPH_DICT"},
-      {"encoder": "target", "input_format": "TF_GRAPH"},
-      {"encoder": "target", "input_format": "TF_GRAPH_DICT"},
-      {"encoder": "both", "input_format": "TF_GRAPH"},
-      {"encoder": "both", "input_format": "TF_GRAPH_DICT"},
+      ("source", "TF_GRAPH", None),
+      ("source", "TF_GRAPH_DICT", None),
+      ("target", "TF_GRAPH", None),
+      ("target", "TF_GRAPH_DICT", None),
+      ("both", "TF_GRAPH", None),
+      ("both", "TF_GRAPH_DICT", None),
+      ("source", "TF_GRAPH", 1),
+      ("target", "TF_GRAPH_DICT", 1),
+      ("both", "TF_GRAPH", 1),
+      ("both", "TF_GRAPH_DICT", 1),
   )
   def test_to_tensorflow_function(
       self,
       encoder: Literal["source", "target", "both"],
       input_format: str,
+      batch_size: int | None,
   ):
     consume_tf_graph_dict = input_format == "TF_GRAPH_DICT"
     model = self.model
@@ -800,7 +806,7 @@ class LinkPredictionToyTest(parameterized.TestCase):
     tf_target_sample = tf_io.graph_to_tf_graph(target_sample, schema=schema)
 
     tf_predict_fn = model.to_tensorflow_function(
-        encoder=encoder, input_format=input_format
+        encoder=encoder, input_format=input_format, batch_size=batch_size
     )
 
     if encoder == "source":
@@ -962,9 +968,16 @@ class LinkPredictionToyTest(parameterized.TestCase):
           encoder="both", input_format="SERIALIZED_TFGNN_GRAPHS"
       )
 
-  @parameterized.parameters("source", "both")
+  @parameterized.parameters(
+      ("source", None),
+      ("both", None),
+      ("source", 1),
+      ("both", 1),
+  )
   def test_to_tensorflow_saved_model(
-      self, encoder: Literal["source", "target", "both"]
+      self,
+      encoder: Literal["source", "target", "both"],
+      batch_size: int | None,
   ):
     schema = self.model.data().schema
     source_sample = in_memory_sampler_lib.create_sampler(
@@ -1000,7 +1013,9 @@ class LinkPredictionToyTest(parameterized.TestCase):
       )
 
     path = self.create_tempdir().full_path
-    self.model.to_tensorflow_saved_model(path, encoder=encoder)
+    self.model.to_tensorflow_saved_model(
+        path, encoder=encoder, batch_size=batch_size
+    )
     loaded = tf.saved_model.load(path)
 
     self.assertEqual(list(loaded.signatures.keys()), ["serving_default"])
@@ -1011,6 +1026,39 @@ class LinkPredictionToyTest(parameterized.TestCase):
         "predictions"
     ]
     np.testing.assert_allclose(predictions.numpy(), expected, atol=1e-5)
+
+  def test_to_tensorflow_function_batch_size(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        plan=self.model.data().source_sampling_plan,
+        graph=self.graph,
+        schema=schema,
+        batch_size=5,
+    )
+    samples = sampler.sample([0, 1])
+    merger = merge_lib.GraphMerger(schema)
+    merged_samples, offsets = merger(samples)
+    kwargs_call = {
+        "graph": tf_io.graph_to_tf_graph(merged_samples, schema=schema),
+        "seed_node_idxs": tf.constant(offsets["A"][:-1], dtype=tf.int32),
+    }
+
+    tf_embed_fn = self.model.to_tensorflow_function(
+        encoder="source", input_format="TF_GRAPH", batch_size=2
+    )
+    embeddings = tf_embed_fn(**kwargs_call)
+    expected = np.concatenate([
+        self.model.predict_embedding(sample, [0], encoder="source")
+        for sample in samples
+    ])
+    np.testing.assert_allclose(embeddings.numpy(), expected, atol=1e-5)
+
+    # Two graph samples do not fit in the padding of one.
+    tf_embed_fn = self.model.to_tensorflow_function(
+        encoder="source", input_format="TF_GRAPH", batch_size=1
+    )
+    with self.assertRaises(tf.errors.InvalidArgumentError):
+      tf_embed_fn(**kwargs_call)
 
   def test_to_tensorflow_saved_model_serialized_tfgnn_graphs_fails(self):
     with self.assertRaisesRegex(

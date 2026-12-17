@@ -848,6 +848,8 @@ class NodePredictionModel(common.Model):
       *,
       input_format: common.TFFunctionInputFormat | str | None = None,
       consume_tf_graph_dict: bool | None = None,
+      batch_size: int | None = 1,
+      experimental: common.AdvancedToTensorflowFunction | None = None,
   ) -> tf.Module:
     """Exports the model as a TensorFlow function without the sampling step.
 
@@ -884,18 +886,53 @@ class NodePredictionModel(common.Model):
         `consume_tf_graph_dict=True` is equivalent to
         `input_format="TF_GRAPH_DICT"`, and `consume_tf_graph_dict=False` is
         equivalent to `input_format="TF_GRAPH"`.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        If None, uses the padding from the training data.
+      experimental: Experimental hooks. See AdvancedToTensorflowFunction.
 
     Returns:
       A `tf.Module` with a `__call__` method returning a tensor of predictions.
     """
+    if experimental is None:
+      experimental = common.AdvancedToTensorflowFunction()
     input_format = common.resolve_tf_function_input_format(
         input_format, consume_tf_graph_dict
     )
+    padding = common.tf_function_padding(
+        self._data.padding,
+        self._data.schema,
+        self._data.sampling_plan,
+        batch_size,
+    )
+
+    if (
+        experimental.preprocess_parsed_example is not None
+        and input_format
+        != common.TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
+    ):
+      raise ValueError(
+          "preprocess_parsed_example requires the SERIALIZED_TFGNN_GRAPHS input"
+          f" format. Got {input_format.value}."
+      )
 
     live = self._get_live()
+
+    def apply_core_model_logits(batch: Batch):
+      return live.core_model.apply(
+          self._data.model_params, batch, training=False  # pyrefly: ignore[bad-argument-type]
+      )
+
+    postprocess = experimental.postprocess_logits or (
+        lambda predictions: predictions
+    )
+
     # Inputs are padded to static shapes to avoid jax2tf shape assertions.
     tf_apply_core_model = jax2tf.convert(
-        live.apply_core_model,
+        (
+            live.apply_core_model
+            if experimental.postprocess_logits is None
+            else apply_core_model_logits
+        ),
         native_serialization_platforms=["cpu", "cuda"],
     )
     schema = self.data().schema
@@ -904,9 +941,9 @@ class NodePredictionModel(common.Model):
       schema = schema_transform_lib.drop_primary_id_features_from_schema(
           schema_to_input_feature_schema(schema, self.data().task)
       )
-    max_num_seed_nodes = (
-        self.data().padding.node_sets[self.data().task.target_nodeset].num_nodes
-    )
+    max_num_seed_nodes = padding.node_sets[
+        self.data().task.target_nodeset
+    ].num_nodes
     assert max_num_seed_nodes is not None
 
     graph_spec = io_tf_lib.schema_to_spec(schema)
@@ -971,7 +1008,7 @@ class NodePredictionModel(common.Model):
           graph: tf_in_memory_graph_lib.TFInMemoryGraph,
           seed_node_idxs: tf.Tensor,
       ) -> tf.Tensor:
-        return self._predict(graph, seed_node_idxs)
+        return postprocess(self._predict(graph, seed_node_idxs))
 
     class TfPredictWrapperTFGraphDict(TfPredictWrapperBase):
 
@@ -991,7 +1028,7 @@ class NodePredictionModel(common.Model):
       ) -> tf.Tensor:
         seed_node_idxs = kwargs.pop("seed_node_idxs")
         graph = io_tf_lib.tf_graph_dict_to_tf_graph(kwargs)
-        return self._predict(graph, seed_node_idxs)
+        return postprocess(self._predict(graph, seed_node_idxs))
 
     class TfPredictWrapperSerializedTFGNNGraphs(TfPredictWrapperBase):
       """Consumes serialized TF GNN Graph Samples."""
@@ -1016,21 +1053,27 @@ class NodePredictionModel(common.Model):
       )
       def __call__(self, examples: tf.Tensor) -> tf.Tensor:
         def predict_one_example(serialized_example: tf.Tensor) -> tf.Tensor:
+          parsed_example = tf.io.parse_single_example(
+              serialized_example, self._parsing_spec
+          )
+          if experimental.preprocess_parsed_example is not None:
+            parsed_example = experimental.preprocess_parsed_example(
+                parsed_example
+            )
           graph = io_tf_lib.tfgnn_graph_dict_to_tf_graph(
-              tf.io.parse_single_example(
-                  serialized_example, self._parsing_spec
-              ),
-              self._schema,
+              parsed_example, self._schema
           )
           # Note: By convention, the seed node is the first node of the target
           # nodeset of the graph sample.
           predictions = self._predict(graph, tf.constant([0], dtype=tf.int32))
           return predictions[0]
 
-        return tf.map_fn(
-            predict_one_example,
-            examples,
-            fn_output_signature=tf.TensorSpec(shape=None, dtype=tf.float32),
+        return postprocess(
+            tf.map_fn(
+                predict_one_example,
+                examples,
+                fn_output_signature=tf.TensorSpec(shape=None, dtype=tf.float32),
+            )
         )
 
     wrapper_class = {
@@ -1044,7 +1087,7 @@ class NodePredictionModel(common.Model):
         tf_apply_core_model,
         live.normalizer,
         schema,
-        self.data().padding,
+        padding,
     )
 
     if input_format == common.TFFunctionInputFormat.TF_GRAPH_DICT:
@@ -1062,6 +1105,8 @@ class NodePredictionModel(common.Model):
           common.TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
       ),
       output_name: str = common.DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME,
+      batch_size: int | None = 1,
+      experimental: common.AdvancedToTensorflowFunction | None = None,
   ) -> None:
     """Exports the model as a TensorFlow SavedModel without the sampling step.
 
@@ -1103,10 +1148,16 @@ class NodePredictionModel(common.Model):
         `dgf.learning.TFFunctionInputFormat` and `to_tensorflow_function`.
         Defaults to `SERIALIZED_TFGNN_GRAPHS`.
       output_name: Name of the output of the signature.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        If None, uses the padding from the training data.
+      experimental: Experimental hooks. See AdvancedToTensorflowFunction.
     """
-    super().to_tensorflow_saved_model(
-        path, input_format=input_format, output_name=output_name
+    tf_module = self.to_tensorflow_function(
+        input_format=input_format,
+        batch_size=batch_size,
+        experimental=experimental,
     )
+    common.save_tf_module_as_saved_model(tf_module, path, output_name)
 
 
 def normalized_schema_to_normalized_input_feature_schema(

@@ -1140,6 +1140,7 @@ class LinkPredictionModel(common.Model):
       *,
       input_format: common.TFFunctionInputFormat | str | None = None,
       consume_tf_graph_dict: bool | None = None,
+      batch_size: int | None = 1,
   ) -> tf.Module:
     """Exports the model as a TensorFlow function without the sampling step.
 
@@ -1192,6 +1193,8 @@ class LinkPredictionModel(common.Model):
         `consume_tf_graph_dict=True` is equivalent to
         `input_format="TF_GRAPH_DICT"`, and `consume_tf_graph_dict=False` is
         equivalent to `input_format="TF_GRAPH"`.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        If None, uses the padding from the training data.
 
     Returns:
       A `tf.Module` with a `__call__` method.
@@ -1226,6 +1229,14 @@ class LinkPredictionModel(common.Model):
     )
 
     edgeset_schema = schema.edge_sets[self._data.task.target_edgeset]
+
+    def get_padding(train_padding, sampling_plan):
+      return common.tf_function_padding(
+          train_padding,
+          self._data.schema,
+          sampling_plan,
+          batch_size,
+      )
 
     def make_single_encoder_wrapper(
         tf_apply_fn,
@@ -1334,19 +1345,29 @@ class LinkPredictionModel(common.Model):
       return make_single_encoder_wrapper(
           live.apply_encoder_source,
           live.source_normalizer,
-          self._data.positive_source_padding,
+          get_padding(
+              self._data.positive_source_padding,
+              self._data.source_sampling_plan,
+          ),
           edgeset_schema.source,
       )
     elif encoder == "target":
       return make_single_encoder_wrapper(
           live.apply_encoder_target,
           live.target_normalizer,
-          self._data.positive_target_padding,
+          get_padding(
+              self._data.positive_target_padding,
+              self._data.target_sampling_plan,
+          ),
           edgeset_schema.target,
       )
     elif encoder == "both":
-      source_padding = self._data.positive_source_padding
-      target_padding = self._data.positive_target_padding
+      source_padding = get_padding(
+          self._data.positive_source_padding, self._data.source_sampling_plan
+      )
+      target_padding = get_padding(
+          self._data.positive_target_padding, self._data.target_sampling_plan
+      )
       max_source_nodes = source_padding.node_sets[
           edgeset_schema.source
       ].num_nodes
@@ -1355,7 +1376,9 @@ class LinkPredictionModel(common.Model):
       ].num_nodes
       assert max_source_nodes is not None and max_target_nodes is not None
       max_num_seed_edges = max(
-          self._data.hparams.batch_size, max_source_nodes, max_target_nodes
+          batch_size or self._data.hparams.batch_size,
+          max_source_nodes,
+          max_target_nodes,
       )
 
       # Inputs are padded to static shapes to avoid jax2tf shape assertions.
@@ -1573,6 +1596,7 @@ class LinkPredictionModel(common.Model):
           common.TFFunctionInputFormat.TF_GRAPH_DICT
       ),
       output_name: str = common.DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME,
+      batch_size: int | None = 1,
   ) -> None:
     """Exports the model as a TensorFlow SavedModel without the sampling step.
 
@@ -1614,8 +1638,12 @@ class LinkPredictionModel(common.Model):
         `dgf.learning.TFFunctionInputFormat` and `to_tensorflow_function`.
         Defaults to `TF_GRAPH_DICT`.
       output_name: Name of the output of the signature.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        If None, uses the padding from the training data.
     """
-    tf_module = self.to_tensorflow_function(encoder, input_format=input_format)
+    tf_module = self.to_tensorflow_function(
+        encoder, input_format=input_format, batch_size=batch_size
+    )
     common.save_tf_module_as_saved_model(tf_module, path, output_name)
 
   def evaluate(

@@ -412,28 +412,35 @@ class CoreModelTest(absltest.TestCase):
 def _untrained_model(
     graph: in_memory_graph_lib.InMemoryGraph,
     schema: schema_lib.GraphSchema,
+    sampling_width: int | None,
 ) -> node_embedding_model.NodeEmbeddingModel:
-  """Returns a `NodeEmbeddingModel` on N1 with randomly initialized weights.
+  """Returns a NodeEmbeddingModel on N1 with randomly initialized weights.
 
   The model is assembled from the same components as
-  `train_node_embedding_model`, but without any training step.
+  train_node_embedding_model, but without any training step.
 
   Args:
     graph: The toy classification graph.
-    schema: The schema of `graph`, without the "label" feature.
+    schema: The schema of graph, without the "label" feature.
+    sampling_width: Number of neighbors sampled per hop. If None, uses
+      max_degree + 1 so 1-hop sampling is deterministic.
+
+  Returns:
+    An untrained NodeEmbeddingModel.
   """
   dims = 8
-  max_degree = max(
-      int(np.max(np.bincount(edgeset.adjacency.ravel())))
-      for edgeset in graph.edge_sets.values()
-  )
+  if sampling_width is None:
+    max_degree = max(
+        int(np.max(np.bincount(edgeset.adjacency.ravel())))
+        for edgeset in graph.edge_sets.values()
+    )
+    sampling_width = max_degree + 1
   hparams = node_embedding_model.HParam(
       batch_size=8,
       node_embedding_dim=dims,
       num_layers=1,
       num_sampling_hops=1,
-      # Larger than the maximum node degree so 1-hop sampling is deterministic.
-      sampling_width=max_degree + 1,
+      sampling_width=sampling_width,
   )
   train_dataset, _ = node_prediction_dataset.prepare_datasets(
       graph=graph,
@@ -581,7 +588,7 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
         num_n1_nodes=300, num_n2_nodes=100, random_seed=0
     )
     del schema.node_sets["N1"].features["label"]
-    cls.model = _untrained_model(cls.graph, schema)
+    cls.model = _untrained_model(cls.graph, schema, sampling_width=None)
 
   def test_predict(self):
     emb_subset = self.model.predict(self.graph, [0, 1, 2], verbose=0)
@@ -755,8 +762,15 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
     self.assertEqual(embeddings.shape, (2, 8))
     np.testing.assert_allclose(embeddings, expected, atol=1e-5)
 
-  @parameterized.parameters("TF_GRAPH", "TF_GRAPH_DICT")
-  def test_to_tensorflow_function(self, input_format: str):
+  @parameterized.parameters(
+      ("TF_GRAPH", None),
+      ("TF_GRAPH_DICT", None),
+      ("TF_GRAPH", 1),
+      ("TF_GRAPH_DICT", 1),
+  )
+  def test_to_tensorflow_function(
+      self, input_format: str, batch_size: int | None
+  ):
     consume_tf_graph_dict = input_format == "TF_GRAPH_DICT"
     schema = self.model.data().schema
     sampling_plan = self.model.data().sampling_plan
@@ -785,7 +799,9 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
       kwargs_call_1 = {"graph": tf_sample_1, "seed_node_idxs": tf.constant([0])}
       kwargs_call_2 = {"graph": tf_sample_2, "seed_node_idxs": tf.constant([0])}
 
-    tf_embed_fn = self.model.to_tensorflow_function(input_format=input_format)
+    tf_embed_fn = self.model.to_tensorflow_function(
+        input_format=input_format, batch_size=batch_size
+    )
     emb_sample_1 = tf_embed_fn(**kwargs_call_1)
 
     expected_1 = self.model.predict(sample_1, [0], verbose=0)
@@ -809,6 +825,41 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
 
     np.testing.assert_allclose(loaded_1.numpy(), expected_1, atol=1e-5)
     np.testing.assert_allclose(loaded_2.numpy(), expected_2, atol=1e-5)
+
+  def test_to_tensorflow_function_batch_size(self):
+    schema = self.model.data().schema
+    model = _untrained_model(self.graph, schema, sampling_width=2)
+    sampling_plan = model.data().sampling_plan
+    assert sampling_plan is not None
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph, plan=sampling_plan, schema=schema, batch_size=5
+    )
+    samples = [
+        _filter_graph_to_schema(sample, schema)
+        for sample in sampler.sample([0, 1, 2])
+    ]
+    merger = merge_lib.GraphMerger(schema)
+    merged_samples, offsets = merger(samples)
+    kwargs_call = {
+        "graph": tf_io.graph_to_tf_graph(merged_samples, schema=schema),
+        "seed_node_idxs": tf.constant(offsets["N1"][:-1], dtype=tf.int32),
+    }
+
+    tf_embed_fn = model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=3
+    )
+    embeddings = tf_embed_fn(**kwargs_call)
+    expected = np.concatenate(
+        [model.predict(sample, [0], verbose=0) for sample in samples]
+    )
+    np.testing.assert_allclose(embeddings.numpy(), expected, atol=1e-5)
+
+    # Three graph samples do not fit in the padding of one.
+    tf_embed_fn = model.to_tensorflow_function(
+        input_format="TF_GRAPH", batch_size=1
+    )
+    with self.assertRaises(tf.errors.InvalidArgumentError):
+      tf_embed_fn(**kwargs_call)
 
   def test_to_tensorflow_function_serialized_tfgnn_graphs(self):
     schema = self.model.data().schema
@@ -2197,10 +2248,12 @@ class NodeEmbeddingGraphSamplesWithoutSamplingPlanTest(parameterized.TestCase):
         ).SerializeToString()
     ])
     tf_embed_fn = self.model.to_tensorflow_function(
-        input_format="SERIALIZED_TFGNN_GRAPHS"
+        input_format="SERIALIZED_TFGNN_GRAPHS", batch_size=None
     )
     embeddings = tf_embed_fn(serialized_samples)
     np.testing.assert_allclose(embeddings.numpy(), expected, atol=1e-5)
+    with self.assertRaisesRegex(ValueError, "requires the sampling plan"):
+      self.model.to_tensorflow_function(input_format="TF_GRAPH")
 
   def test_save_and_load(self):
     with tempfile.TemporaryDirectory() as tmpdir:
