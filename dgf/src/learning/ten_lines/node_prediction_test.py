@@ -82,6 +82,17 @@ TEST_LOCAL_CACHE = None
 _NO_SKIP_PADDING_MARGIN = 2.0
 
 
+class _ScaleProbabilities(tf.Module):
+  """Stateful postprocess_logits hook returning scaled probabilities."""
+
+  def __init__(self):
+    super().__init__()
+    self._scale = tf.Variable(2.0)
+
+  def __call__(self, logits: tf.Tensor) -> tf.Tensor:
+    return self._scale * tf.nn.softmax(logits)
+
+
 def _sampling_plan(
     model: node_prediction_lib.NodePredictionModel,
 ) -> sampling_config_lib.SamplingPlan:
@@ -763,6 +774,110 @@ class NodePredictionRealLooking(parameterized.TestCase):
     with self.assertRaises(tf.errors.InvalidArgumentError):
       tf_predict_fn(**kwargs_call)
 
+  def test_to_tensorflow_function_postprocess_logits(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    sample = sampler.sample(0)
+
+    # The softmax of the logits are the predictions of the model.
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="TF_GRAPH",
+        advanced=common_lib.AdvancedToTensorflowFunction(
+            postprocess_logits=lambda logits: 2.0 * tf.nn.softmax(logits)
+        ),
+    )
+    predictions = tf_predict_fn(
+        graph=tf_io.graph_to_tf_graph(sample, schema=schema),
+        seed_node_idxs=tf.constant([0]),
+    )
+    np.testing.assert_allclose(
+        predictions.numpy(), 2.0 * self.model.predict(sample, [0]), atol=1e-5
+    )
+
+  def test_to_tensorflow_function_preprocess_parsed_example(self):
+    schema = self.model.data().schema
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=self.graph,
+        plan=_sampling_plan(self.model),
+        schema=schema,
+        batch_size=5,
+    )
+    sample = sampler.sample(0)
+    age_key = tf_io.tfgnn_node_key("client", "age")
+
+    def set_age_to_zero(parsed_example):
+      parsed_example = dict(parsed_example)
+      parsed_example[age_key] = tf.zeros_like(
+          tf.sparse.to_dense(parsed_example[age_key])
+      )
+      return parsed_example
+
+    tf_predict_fn = self.model.to_tensorflow_function(
+        input_format="SERIALIZED_TFGNN_GRAPHS",
+        advanced=common_lib.AdvancedToTensorflowFunction(
+            preprocess_parsed_example=set_age_to_zero
+        ),
+    )
+    predictions = tf_predict_fn(
+        tf.constant([
+            tf_graph_sample_lib.graph_to_tfgnn_graph(
+                sample, schema=schema
+            ).SerializeToString()
+        ])
+    )
+
+    sample_without_age = copy.deepcopy(sample)
+    client_features = sample_without_age.node_sets["client"].features
+    client_features["age"] = np.zeros_like(client_features["age"])
+    expected_predictions = self.model.predict(sample_without_age, [0])
+    np.testing.assert_allclose(
+        predictions.numpy(), expected_predictions, atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(expected_predictions, self.model.predict(sample, [0]))
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      self.model.to_tensorflow_saved_model(
+          tmpdir,
+          advanced=common_lib.AdvancedToTensorflowFunction(
+              preprocess_parsed_example=set_age_to_zero,
+              # The variable of the hook is saved with the model.
+              postprocess_logits=_ScaleProbabilities(),
+          ),
+      )
+      loaded = tf.saved_model.load(tmpdir)
+      signature = loaded.signatures["serving_default"]
+      saved_predictions = signature(
+          examples=tf.constant([
+              tf_graph_sample_lib.graph_to_tfgnn_graph(
+                  sample, schema=schema
+              ).SerializeToString()
+          ])
+      )["predictions"]
+    self.assertEqual(
+        signature.structured_outputs["predictions"].shape.as_list(),
+        [None, self.model.num_label_classes()],
+    )
+    np.testing.assert_allclose(
+        saved_predictions.numpy(), 2.0 * expected_predictions, atol=1e-5
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "requires the SERIALIZED_TFGNN_GRAPHS input format"
+    ):
+      self.model.to_tensorflow_function(
+          input_format="TF_GRAPH",
+          advanced=common_lib.AdvancedToTensorflowFunction(
+              preprocess_parsed_example=set_age_to_zero
+          ),
+      )
+
   @parameterized.parameters(1, None)
   def test_to_tensorflow_function_serialized_tfgnn_graphs(
       self, batch_size: int | None
@@ -881,6 +996,10 @@ class NodePredictionRealLooking(parameterized.TestCase):
         ((), {"examples": tf.TensorSpec([None], tf.string, name="examples")}),
     )
     self.assertEqual(list(signature.structured_outputs), ["predictions"])
+    self.assertEqual(
+        signature.structured_outputs["predictions"].shape.as_list(),
+        [None, self.model.num_label_classes()],
+    )
     predictions = signature(examples=serialized_samples)["predictions"]
     np.testing.assert_allclose(
         predictions.numpy(), expected_predictions, atol=1e-5
@@ -1819,6 +1938,26 @@ class NodePredictionRegressionToy(parameterized.TestCase):
         tf_predict_fn.__call__.structured_outputs.shape.as_list(),
         expected_tf_output_shape,
     )
+    tf_serialized_fn = model.to_tensorflow_function(
+        input_format="SERIALIZED_TFGNN_GRAPHS"
+    )
+    serialized_outputs = (
+        tf_serialized_fn.__call__.get_concrete_function().structured_outputs
+    )
+    self.assertEqual(
+        serialized_outputs.shape.as_list(), expected_tf_output_shape
+    )
+    # Unlike the predictions, the logits of a single output are not squeezed.
+    tf_logits_fn = model.to_tensorflow_function(
+        input_format="SERIALIZED_TFGNN_GRAPHS",
+        advanced=common_lib.AdvancedToTensorflowFunction(
+            postprocess_logits=lambda logits: logits
+        ),
+    )
+    logits_outputs = (
+        tf_logits_fn.__call__.get_concrete_function().structured_outputs
+    )
+    self.assertEqual(logits_outputs.shape.as_list(), [None, label_dim])
 
     # Save and restore the model
     with tempfile.TemporaryDirectory() as tmpdir:

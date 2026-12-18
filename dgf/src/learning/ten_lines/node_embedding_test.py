@@ -939,6 +939,9 @@ class NodeEmbeddingModelUntrainedTest(parameterized.TestCase):
         ((), {"examples": tf.TensorSpec([None], tf.string, name="examples")}),
     )
     self.assertEqual(list(signature.structured_outputs), ["embeddings"])
+    self.assertEqual(
+        signature.structured_outputs["embeddings"].shape.as_list(), [None, 8]
+    )
     embeddings = signature(examples=serialized_samples)["embeddings"]
     np.testing.assert_allclose(embeddings.numpy(), expected, atol=1e-5)
 

@@ -1234,6 +1234,7 @@ class NodeEmbeddingModel(common.Model):
       schema = schema_transform_lib.drop_primary_id_features_from_schema(schema)
     max_num_seed_nodes = padding.node_sets[self.target_nodeset].num_nodes
     assert max_num_seed_nodes is not None
+    embedding_dim = self.embedding_dim
 
     graph_spec = io_tf_lib.schema_to_spec(schema)
     graph_dict_spec = io_tf_lib.schema_to_dict_spec(schema)
@@ -1356,7 +1357,9 @@ class NodeEmbeddingModel(common.Model):
         return tf.map_fn(
             predict_one_example,
             examples,
-            fn_output_signature=tf.TensorSpec(shape=None, dtype=tf.float32),
+            fn_output_signature=tf.TensorSpec(
+                shape=[embedding_dim], dtype=tf.float32
+            ),
         )
 
     wrapper_class = {

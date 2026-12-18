@@ -15,7 +15,7 @@
 """Ten-lines-of-code interface."""
 
 import abc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import contextlib
 import copy
 import dataclasses
@@ -261,6 +261,28 @@ class TFFunctionInputFormat(enum.Enum):
   TF_GRAPH = "TF_GRAPH"
   TF_GRAPH_DICT = "TF_GRAPH_DICT"
   SERIALIZED_TFGNN_GRAPHS = "SERIALIZED_TFGNN_GRAPHS"
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AdvancedToTensorflowFunction:
+  """Advanced hooks for to_tensorflow_function.
+
+  Attributes:
+    preprocess_parsed_example: Optional TensorFlow callable applied to the
+      parsed features of each graph sample, before they are converted into a
+      graph. Only for the SERIALIZED_TFGNN_GRAPHS input format.
+    postprocess_logits: Optional TensorFlow callable applied to the logits of
+      the seed nodes. The callable runs once per call on the logits of all the
+      seed nodes (i.e., not once per graph sample): A float32 tensor of shape
+      [num seeds, num classes] for a classification model, and [num seeds,
+      num outputs] for a regression model. The regression logits are
+      standardized, i.e., not in the scale of the labels.
+  """
+
+  preprocess_parsed_example: (
+      Callable[[dict[str, Any]], dict[str, Any]] | None
+  ) = None
+  postprocess_logits: Callable[["tf.Tensor"], "tf.Tensor"] | None = None
 
 
 DEFAULT_TF_FUNCTION_INPUT_FORMAT = TFFunctionInputFormat.TF_GRAPH

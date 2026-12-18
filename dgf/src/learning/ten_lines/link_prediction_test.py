@@ -1021,6 +1021,10 @@ class LinkPredictionToyTest(parameterized.TestCase):
     self.assertEqual(list(loaded.signatures.keys()), ["serving_default"])
     signature = loaded.signatures["serving_default"]
     self.assertEqual(list(signature.structured_outputs), ["predictions"])
+    self.assertEqual(
+        signature.structured_outputs["predictions"].shape.as_list(),
+        [None] + list(expected.shape[1:]),
+    )
     # Note: TensorFlow lowercases the names of the signature inputs.
     predictions = signature(**{k.lower(): v for k, v in kwargs.items()})[
         "predictions"
