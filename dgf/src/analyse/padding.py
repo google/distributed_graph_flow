@@ -17,6 +17,7 @@ import math
 from dgf.src.data import in_memory_graph as in_memory_graph_lib
 from dgf.src.data import padding as padding_lib
 from dgf.src.data import schema as schema_lib
+from dgf.src.sampling import config as sampling_config_lib
 
 # TODO(gbm): Implement Beam version.
 
@@ -156,6 +157,55 @@ def padding_from_graph_generator(
 
   return padding_lib.Padding(
       node_sets=padded_node_sets, edge_sets=padded_edge_sets
+  )
+
+
+def padding_from_sampling_plan(
+    schema: schema_lib.GraphSchema,
+    plan: sampling_config_lib.SamplingPlan,
+    batch_size: int,
+) -> padding_lib.Padding:
+  """Creates a padding that fits any batch of graph samples of a sampling plan.
+
+  Compared to padding computed by scanning actual data (as generally done when
+  training a model), this method computes the theoretical maximum size and
+  therefore produces a larger padding.
+
+  Args:
+    schema: The graph schema.
+    plan: The sampling plan of the graph samples.
+    batch_size: Number of graph samples in a batch.
+
+  Returns:
+    Padding configuration compatible with any batch of batch_size graph samples.
+  """
+  if batch_size < 1:
+    raise ValueError(f"batch_size must be >= 1. Got {batch_size}.")
+  max_nodes = {nodeset_name: 0 for nodeset_name in schema.node_sets}
+  max_edges = {edgeset_name: 0 for edgeset_name in schema.edge_sets}
+
+  def rec_scan(node: sampling_config_lib.PlanNode, num_nodes: int):
+    max_nodes[node.nodeset] += num_nodes
+    for child in node.children:
+      max_edges[child.edgeset] += num_nodes * child.hop_width
+      rec_scan(child.node, num_nodes * child.hop_width)
+
+  rec_scan(plan.root, 1)
+
+  return padding_lib.Padding(
+      # Merging requires at least one padding node.
+      node_sets={
+          nodeset_name: padding_lib.NodeSetPadding(
+              num_nodes=batch_size * max_nodes[nodeset_name] + 1
+          )
+          for nodeset_name in schema.node_sets
+      },
+      edge_sets={
+          edgeset_name: padding_lib.EdgeSetPadding(
+              num_edges=max(batch_size * max_edges[edgeset_name], 1)
+          )
+          for edgeset_name in schema.edge_sets
+      },
   )
 
 

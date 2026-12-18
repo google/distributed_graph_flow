@@ -848,6 +848,7 @@ class NodePredictionModel(common.Model):
       *,
       input_format: common.TFFunctionInputFormat | str | None = None,
       consume_tf_graph_dict: bool | None = None,
+      batch_size: int | None = 1,
   ) -> tf.Module:
     """Exports the model as a TensorFlow function without the sampling step.
 
@@ -884,12 +885,25 @@ class NodePredictionModel(common.Model):
         `consume_tf_graph_dict=True` is equivalent to
         `input_format="TF_GRAPH_DICT"`, and `consume_tf_graph_dict=False` is
         equivalent to `input_format="TF_GRAPH"`.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        Must be None or 1 with SERIALIZED_TFGNN_GRAPHS, which runs the samples
+        one at a time. If None, or if the model has no sampling plan, uses the
+        padding from the training data. The padding is capped at the one from
+        the training data: A call with more samples than it holds fails at
+        serving time with an InvalidArgumentError.
 
     Returns:
       A `tf.Module` with a `__call__` method returning a tensor of predictions.
     """
     input_format = common.resolve_tf_function_input_format(
         input_format, consume_tf_graph_dict
+    )
+    padding = common.tf_function_padding(
+        self._data.padding,
+        self._data.schema,
+        self._data.sampling_plan,
+        input_format,
+        batch_size,
     )
 
     live = self._get_live()
@@ -904,9 +918,9 @@ class NodePredictionModel(common.Model):
       schema = schema_transform_lib.drop_primary_id_features_from_schema(
           schema_to_input_feature_schema(schema, self.data().task)
       )
-    max_num_seed_nodes = (
-        self.data().padding.node_sets[self.data().task.target_nodeset].num_nodes
-    )
+    max_num_seed_nodes = padding.node_sets[
+        self.data().task.target_nodeset
+    ].num_nodes
     assert max_num_seed_nodes is not None
 
     graph_spec = io_tf_lib.schema_to_spec(schema)
@@ -1044,7 +1058,7 @@ class NodePredictionModel(common.Model):
         tf_apply_core_model,
         live.normalizer,
         schema,
-        self.data().padding,
+        padding,
     )
 
     if input_format == common.TFFunctionInputFormat.TF_GRAPH_DICT:
@@ -1062,6 +1076,7 @@ class NodePredictionModel(common.Model):
           common.TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS
       ),
       output_name: str = common.DEFAULT_TF_SAVED_MODEL_OUTPUT_NAME,
+      batch_size: int | None = 1,
   ) -> None:
     """Exports the model as a TensorFlow SavedModel without the sampling step.
 
@@ -1103,9 +1118,18 @@ class NodePredictionModel(common.Model):
         `dgf.learning.TFFunctionInputFormat` and `to_tensorflow_function`.
         Defaults to `SERIALIZED_TFGNN_GRAPHS`.
       output_name: Name of the output of the signature.
+      batch_size: Maximum number of samples the model can consume in a batch.
+        Must be None or 1 with SERIALIZED_TFGNN_GRAPHS, which runs the samples
+        one at a time. If None, or if the model has no sampling plan, uses the
+        padding from the training data. The padding is capped at the one from
+        the training data: A call with more samples than it holds fails at
+        serving time with an InvalidArgumentError.
     """
     super().to_tensorflow_saved_model(
-        path, input_format=input_format, output_name=output_name
+        path,
+        input_format=input_format,
+        output_name=output_name,
+        batch_size=batch_size,
     )
 
 

@@ -18,6 +18,14 @@
   `train_node_embedding_model` without SVD, which makes the training faster.
   The effective rank is now the participation ratio of the eigenvalues of the
   covariance matrix: The values differ from the previous entropy-based ones.
+- Make the TensorFlow functions and SavedModels exported from the models
+  faster: The input is padded for `batch_size` graph samples (new argument of
+  `to_tensorflow_function` and `to_tensorflow_saved_model`, 1 by default)
+  instead of a full training batch. The padding is capped at the one from the
+  training data. Set `batch_size=None` to use the padding from the training
+  data. A model without a sampling plan always uses the padding from the
+  training data. The `SERIALIZED_TFGNN_GRAPHS` input format runs the graph
+  samples one at a time and only accepts `batch_size=1` or `None`.
 
 ## 0.3.0
 
