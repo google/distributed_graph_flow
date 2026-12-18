@@ -136,10 +136,20 @@ def feature_statistics_from_graphs(
     Feature statistics object.
   """
 
-  filtered_nodeset_feature_schemas = {
-      k: feature_statistics_lib.filter_feature_schema(v.features)
-      for k, v in schema.node_sets.items()
+  nodeset_feature_schemas = {
+      nodeset_name: feature_statistics_lib.filter_feature_schema(
+          nodeset_schema.features
+      )
+      for nodeset_name, nodeset_schema in schema.node_sets.items()
   }
+  # Only the edge sets with features have statistics.
+  edgeset_feature_schemas = {}
+  for edgeset_name, edgeset_schema in schema.edge_sets.items():
+    filtered = feature_statistics_lib.filter_feature_schema(
+        edgeset_schema.features
+    )
+    if filtered:
+      edgeset_feature_schemas[edgeset_name] = filtered
 
   config = feature_statistics_lib.Config(
       max_num_dictionary_items=max_num_dictionary_items,
@@ -152,44 +162,67 @@ def feature_statistics_from_graphs(
   )
 
   # Initialize accumulators
-  nodeset_accumulators = {}
-  for nodeset_name in schema.node_sets:
-    nodeset_accumulators[nodeset_name] = (
-        feature_statistics_lib.create_accumulator(
-            filtered_nodeset_feature_schemas[nodeset_name], config
-        )
-    )
+  nodeset_accumulators = _create_accumulators(nodeset_feature_schemas, config)
+  edgeset_accumulators = _create_accumulators(edgeset_feature_schemas, config)
 
   # Scan data
   num_graphs = 0
   for graph in graphs:
-    for nodeset_name in schema.node_sets:
-      nodeset_accumulator = nodeset_accumulators[nodeset_name]
-      feature_values = graph.node_sets[nodeset_name].features
+    for nodeset_name, feature_schema in nodeset_feature_schemas.items():
       feature_statistics_lib.add_to_accumulator(
-          filtered_nodeset_feature_schemas[nodeset_name],
+          feature_schema,
           config,
-          nodeset_accumulator,
-          feature_values,
+          nodeset_accumulators[nodeset_name],
+          graph.node_sets[nodeset_name].features,
+          batch_values=True,
+      )
+    for edgeset_name, feature_schema in edgeset_feature_schemas.items():
+      feature_statistics_lib.add_to_accumulator(
+          feature_schema,
+          config,
+          edgeset_accumulators[edgeset_name],
+          graph.edge_sets[edgeset_name].features,
           batch_values=True,
       )
     num_graphs += 1
   if num_graphs == 0:
     raise ValueError("The input 'graphs' iterator was empty.")
 
-  # Finalize accumulator
-  nodeset_features = {}
-  for nodeset_name in schema.node_sets:
-    nodeset_accumulator = nodeset_accumulators[nodeset_name]
-    accumulator = feature_statistics_lib.prune_accumulator(
-        filtered_nodeset_feature_schemas[nodeset_name],
-        config,
-        nodeset_accumulator,
-    )
-    nodeset_features[nodeset_name] = (
-        feature_statistics_lib.accumulator_to_feature_stats(
-            filtered_nodeset_feature_schemas[nodeset_name], config, accumulator
-        )
-    )
+  return statistics_lib.GraphFeatureStatistics(
+      node_sets=_finalize_accumulators(
+          nodeset_feature_schemas, config, nodeset_accumulators
+      ),
+      edge_sets=feature_statistics_lib.keep_observed_features(
+          _finalize_accumulators(
+              edgeset_feature_schemas, config, edgeset_accumulators
+          )
+      ),
+  )
 
-  return statistics_lib.GraphFeatureStatistics(node_sets=nodeset_features)
+
+def _create_accumulators(
+    feature_schemas: dict[str, schema_lib.FeatureSetSchema],
+    config: feature_statistics_lib.Config,
+) -> dict[str, statistics_lib.FeatureSetStatisticsAccumulator]:
+  """Creates the accumulator of each node set or edge set."""
+  return {
+      name: feature_statistics_lib.create_accumulator(feature_schema, config)
+      for name, feature_schema in feature_schemas.items()
+  }
+
+
+def _finalize_accumulators(
+    feature_schemas: dict[str, schema_lib.FeatureSetSchema],
+    config: feature_statistics_lib.Config,
+    accumulators: dict[str, statistics_lib.FeatureSetStatisticsAccumulator],
+) -> dict[str, statistics_lib.FeatureSetStatistics]:
+  """Converts the accumulator of each node set or edge set into statistics."""
+  feature_sets = {}
+  for name, feature_schema in feature_schemas.items():
+    accumulator = feature_statistics_lib.prune_accumulator(
+        feature_schema, config, accumulators[name]
+    )
+    feature_sets[name] = feature_statistics_lib.accumulator_to_feature_stats(
+        feature_schema, config, accumulator
+    )
+  return feature_sets

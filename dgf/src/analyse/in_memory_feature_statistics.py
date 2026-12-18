@@ -25,10 +25,19 @@ from dgf.src.util.weak_dep.weak_dep_apache_beam import beam
 
 
 def _extract_nodeset_features(
-    g: distributed_graph.KeyedInMemoryGraph,
+    keyed_graph: distributed_graph.KeyedInMemoryGraph,
     nodeset_name: str,
 ) -> in_memory_graph.Features:
-  return g.graph.node_sets[nodeset_name].features
+  """Gets the features dictionary of a node set."""
+  return keyed_graph.graph.node_sets[nodeset_name].features
+
+
+def _extract_edgeset_features(
+    keyed_graph: distributed_graph.KeyedInMemoryGraph,
+    edgeset_name: str,
+) -> in_memory_graph.Features:
+  """Gets the features dictionary of an edge set."""
+  return keyed_graph.graph.edge_sets[edgeset_name].features
 
 
 def feature_statistics_from_graphs(
@@ -88,35 +97,45 @@ def feature_statistics_from_graphs(
   )
 
   nodeset_stats_list = []
-  for nodeset_name, nodeset_def in schema.node_sets.items():
-
-    stats = (
+  for nodeset_name, nodeset_schema in schema.node_sets.items():
+    features = (
         graph
         | f"Extract features for nodeset {nodeset_name}"
         >> beam.Map(_extract_nodeset_features, nodeset_name)
-        | f"Compute feature stats for nodeset {nodeset_name}"
-        >> beam.CombineGlobally(
-            feature_statistics_lib.CombineFeatureSetStatistics(
-                feature_statistics_lib.filter_feature_schema(
-                    nodeset_def.features
-                ),
-                config,
-                batch_values=True,
-            )
-        )
-        | f"Add nodeset name {nodeset_name}"
-        >> beam.Map(feature_statistics_lib.add_name, nodeset_name)
+    )
+    stats = feature_statistics_lib.combine_feature_set_statistics(
+        features,
+        "nodeset",
+        nodeset_name,
+        feature_statistics_lib.filter_feature_schema(nodeset_schema.features),
+        config,
+        batch_values=True,
     )
     nodeset_stats_list.append(stats)
 
-  nodeset_stats = (
-      nodeset_stats_list
-      | "Merge all nodesets" >> beam.Flatten()
-      | "Combine all nodesets" >> beam.combiners.ToList()
-  )
+  edgeset_stats_list = []
+  for edgeset_name, edgeset_schema in schema.edge_sets.items():
+    feature_schema = feature_statistics_lib.filter_feature_schema(
+        edgeset_schema.features
+    )
+    if not feature_schema:
+      # The edge set has no feature with statistics: Nothing to compute.
+      continue
+    features = (
+        graph
+        | f"Extract features for edgeset {edgeset_name}"
+        >> beam.Map(_extract_edgeset_features, edgeset_name)
+    )
+    stats = feature_statistics_lib.combine_feature_set_statistics(
+        features,
+        "edgeset",
+        edgeset_name,
+        feature_schema,
+        config,
+        batch_values=True,
+    )
+    edgeset_stats_list.append(stats)
 
-  # TODO(gbm): Compute edge features
-
-  return nodeset_stats | "Into graph statistics" >> beam.Map(
-      lambda x: statistics_lib.GraphFeatureStatistics(node_sets=dict(x))
+  return feature_statistics_lib.combine_graph_statistics(
+      nodeset_stats_list, edgeset_stats_list
   )
