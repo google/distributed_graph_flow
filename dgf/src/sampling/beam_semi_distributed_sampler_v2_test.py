@@ -765,6 +765,66 @@ class BeamSemiDistributedSamplerV2Test(parameterized.TestCase):
       logging.info("Expected samples:\n%s", expected_samples)
       test_util.assert_are_equal(self, loaded_samples, expected_samples)
 
+  def test_in_worker_sampling_with_edge_features(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      graph_path = os.path.join(tmpdir, "graph")
+      gen_test_graph.generate_gf_graph(
+          graph_path,
+          edge_ids=False,
+          variable_length=False,
+          edge_features=True,
+      )
+      sampling_config = config_lib.SimpleSamplingConfig(
+          seed_nodeset="n1", num_hops=2
+      )
+      with test_pipeline.TestPipeline() as p:
+        graph = gf_graph_in_beam_lib.read_graph(
+            p,
+            graph_path,
+            schema_filter=schema_lib.GraphSchemaFilter(
+                nodeset_fn=lambda key, sch: key == "n1",
+                edgeset_fn=lambda key, sch: False,
+                feature_fn=lambda key, sch: key == "#id",
+            ),
+        )
+        seeds = beam_semi_distributed_sampler.extract_beam_nodes_ids(
+            graph, sampling_config.seed_nodeset
+        )
+        samples, schema = (
+            beam_semi_distributed_sampler_v2.sample_with_beam_semi_distributed_sampler_v2(
+                graph_path,
+                sampling_config,
+                seeds=seeds,
+                debug_sampling=True,
+                beam_feature_collection=False,
+            )
+        )
+        sample_path = os.path.join(tmpdir, "samples@*")
+        tf_graph_sample_lib.write_tfgnn_graphs_beam(
+            samples, sample_path, schema
+        )
+
+      in_memory_sampler = in_memory_sampler_lib.create_sampler(
+          gen_test_graph.generate_in_memory_graph(
+              node_ids=True, variable_length=False, edge_features=True
+          ),
+          sampling_config,
+          schema=schema,
+          batch_size=1,
+          debug_sampling=True,
+          return_features=True,
+          return_node_idxs=False,
+      )
+      loaded_samples = sorted(
+          tf_graph_sample_lib.read_tfgnn_graphs(sample_path, schema),
+          key=lambda g: g.node_sets["n1"].features["#id"][0],
+      )
+      expected_samples = sorted(
+          [in_memory_sampler.sample(0), in_memory_sampler.sample(1)],
+          key=lambda g: g.node_sets["n1"].features["#id"][0],
+      )
+      test_util.assert_are_equal(self, loaded_samples, expected_samples)
+
 
 if __name__ == "__main__":
   absltest.main()

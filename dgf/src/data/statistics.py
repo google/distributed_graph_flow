@@ -121,23 +121,32 @@ class FeatureSetStatistics:
 
 @dataclasses.dataclass
 class GraphFeatureStatistics:
-  """Statistics about the features in a graph."""
+  """Statistics about the features in a graph.
+
+  Attributes:
+    node_sets: Statistics of the features of each node set.
+    edge_sets: Statistics of the features of each edge set. Only contains the
+      edge features with at least one value, and the edge sets with at least
+      one such feature.
+  """
 
   node_sets: dict[str, FeatureSetStatistics]
+  edge_sets: dict[str, FeatureSetStatistics] = dataclasses.field(
+      default_factory=dict
+  )
 
   def __str__(self) -> str:
     return self.__repr__()
 
   def __repr__(self) -> str:
     s = "GraphFeatureStatistics:\n"
-    if not self.node_sets:
+    if not self.node_sets and not self.edge_sets:
       s += "  No node sets."
       return s
-    s += f"  Node Sets ({len(self.node_sets)}):\n"
-    for node_set_name in sorted(self.node_sets.keys()):
-      feature_set = self.node_sets[node_set_name]
-      s += f"    '{node_set_name}':\n"
-      s += feature_set.to_string(prefix="      ")
+    if self.node_sets:
+      s += _feature_sets_to_string("Node Sets", self.node_sets)
+    if self.edge_sets:
+      s += _feature_sets_to_string("Edge Sets", self.edge_sets)
     return s
 
 
@@ -244,3 +253,14 @@ GraphTopologyStatistics (num_graphs={self.num_graphs}):
   Edge Sets:
 {edge_sets_str}
 """
+
+
+def _feature_sets_to_string(
+    title: str, feature_sets: dict[str, FeatureSetStatistics]
+) -> str:
+  """Formats the statistics of a group of node sets or edge sets."""
+  s = f"  {title} ({len(feature_sets)}):\n"
+  for name in sorted(feature_sets):
+    s += f"    '{name}':\n"
+    s += feature_sets[name].to_string(prefix="      ")
+  return s

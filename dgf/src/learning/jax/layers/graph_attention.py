@@ -55,6 +55,10 @@ class DotProductAttentionConfig(GraphAttentionConfig):
   the target (resp. source) node set, shared by all the relations, and
   `W_att^r` is a per-head matrix specific to the relation `r`.
 
+  If the relation has edge embeddings e_ij, the key of an edge is
+  K_src x_j + K_edge^r e_ij, with K_edge^r a linear projection specific to the
+  relation.
+
   Attributes:
     num_heads: Number of attention heads.
     dims: Dimension of the queries and keys. Must be divisible by `num_heads`.
@@ -124,7 +128,20 @@ class DotProductAttention(nn.Module):
       # the queries and keys are gathered on the edges.
       source_idxs = relation.source_idxs
       target_idxs = relation.target_idxs
-      if (
+      if relation.edge_values is not None:
+        # The keys depend on the edges: the relation-specific matrix is applied
+        # on the queries.
+        k_edge_proj = nn.Dense(
+            dims, use_bias=False, name=f"k_edge_{relation.name}"
+        )
+        k_edge = k_src[source_idxs] + k_edge_proj(relation.edge_values).reshape(
+            relation.num_edges, num_heads, head_dims
+        )  # [E, H, head_dims]
+        q_edge = message_passing_ops.project_on_edges(
+            lambda q: jnp.einsum("nhk,hdk->nhd", q, w_att), q_dst, target_idxs
+        )  # [E, H, head_dims]
+        logits = jnp.sum(q_edge * k_edge, -1)
+      elif (
           relation.num_src_nodes <= relation.num_dst_nodes
           and relation.num_src_nodes <= relation.num_edges
       ):
@@ -152,6 +169,9 @@ class GatAttentionConfig(GraphAttentionConfig):
   specific to the relation `r`. This is the GAT attention of "Graph Attention
   Networks" (Veličković et al., 2018), with a score projection independent
   from the message projection.
+
+  If the relation has edge embeddings e_ij, s_edge^r(e_ij) is added inside the
+  LeakyReLU, with s_edge^r a linear projection specific to the relation.
 
   Attributes:
     num_heads: Number of attention heads.
@@ -194,9 +214,17 @@ class GatAttention(nn.Module):
       )(
           relation.dst_values
       )  # [N_dst, H]
+      scores = (
+          src_scores[relation.source_idxs] + dst_scores[relation.target_idxs]
+      )  # [E, H]
+      if relation.edge_values is not None:
+        # The edge embeddings contribute to the score of their edge.
+        edge_score_proj = nn.Dense(
+            num_heads, use_bias=False, name=f"att_{relation.name}_edge"
+        )
+        scores = scores + edge_score_proj(relation.edge_values)
       logits_by_relation[relation.name] = jax.nn.leaky_relu(
-          src_scores[relation.source_idxs] + dst_scores[relation.target_idxs],
-          negative_slope=self.config.negative_slope,
+          scores, negative_slope=self.config.negative_slope
       )  # [E, H]
     return logits_by_relation
 
@@ -213,6 +241,9 @@ class Gatv2AttentionConfig(GraphAttentionConfig):
   vector, all specific to the relation `r`. This is the attention of "How
   Attentive are Graph Attention Networks?" (Brody et al., 2021), with a score
   projection independent from the message projection.
+
+  If the relation has edge embeddings e_ij, W_edge^r e_ij is added inside the
+  LeakyReLU, with W_edge^r a linear projection specific to the relation.
 
   Attributes:
     num_heads: Number of attention heads.
@@ -382,6 +413,7 @@ class Gatv2Attention(nn.Module):
       )
       if (
           not self.config.force_basic_implementation
+          and relation.edge_values is None
           and relation.num_src_nodes + relation.num_dst_nodes
           <= 2 * relation.num_edges
       ):
@@ -395,14 +427,20 @@ class Gatv2Attention(nn.Module):
             relation.target_idxs,
         )
       else:
+        pre_activation = message_passing_ops.project_on_edges(
+            dense_src, relation.src_values, relation.source_idxs
+        ) + message_passing_ops.project_on_edges(
+            dense_dst, relation.dst_values, relation.target_idxs
+        )  # [E, dims]
+        if relation.edge_values is not None:
+          # The edge embeddings contribute to the hidden projection of their
+          # edge.
+          dense_edge = nn.Dense(
+              dims, use_bias=False, name=f"att_{relation.name}_edge"
+          )
+          pre_activation = pre_activation + dense_edge(relation.edge_values)
         hidden = jax.nn.leaky_relu(
-            message_passing_ops.project_on_edges(
-                dense_src, relation.src_values, relation.source_idxs
-            )
-            + message_passing_ops.project_on_edges(
-                dense_dst, relation.dst_values, relation.target_idxs
-            ),
-            negative_slope=self.config.negative_slope,
+            pre_activation, negative_slope=self.config.negative_slope
         ).reshape(
             relation.num_edges, num_heads, head_dims
         )  # [E, H, head_dims]

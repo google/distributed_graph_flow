@@ -17,12 +17,15 @@ import json
 import math
 import os
 import tempfile
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import apache_beam as beam
 from apache_beam.testing import test_pipeline
 from apache_beam.testing import util
 from dgf.src.analyse import feature_statistics
+from dgf.src.data import distributed_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.data import statistics as statistics_lib
 from dgf.src.io import graph_in_beam as gf_graph_in_beam
@@ -127,6 +130,244 @@ class StatisticsTest(parameterized.TestCase):
       statistics_io_lib.write_feature_statistics(stats, stats_path_v2)
       reloaded_stats = statistics_io_lib.read_feature_statistics(stats_path_v2)
       test_util.assert_are_equal(self, stats, reloaded_stats, abs_tol=0.01)
+
+  def test_edge_feature_statistics(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # A graph with 2 edges in "e1" and 2 edges in "e2".
+      path = os.path.join(tmpdir, "gf_graph")
+      gen_test_graph.generate_gf_graph(path, edge_ids=False, edge_features=True)
+
+      expected_edge_sets = {
+          "e1": statistics_lib.FeatureSetStatistics(
+              features={
+                  "weight": statistics_lib.FeatureStatistics(
+                      count=2,
+                      minimum=0.5,
+                      maximum=1.5,
+                      quantiles=[0.5, 0.8333, 1.1667, 1.5],
+                      mean=1.0,
+                  ),
+                  "kind": statistics_lib.FeatureStatistics(
+                      count=2, minimum=3, maximum=7, mean=5.0
+                  ),
+              }
+          ),
+          "e2": statistics_lib.FeatureSetStatistics(
+              features={
+                  "pair": statistics_lib.FeatureStatistics(
+                      count=2,
+                      minimum=1,
+                      maximum=4,
+                      quantiles=[1.0, 2.0, 3.0, 4.0],
+                      mean=2.5,
+                  ),
+              }
+          ),
+      }
+      with test_pipeline.TestPipeline() as p:
+        graph = gf_graph_in_beam.read_graph(p, path)
+        stats = feature_statistics.feature_statistics(graph, num_quantiles=4)
+        util.assert_that(
+            stats | "ExtractEdgeSets" >> beam.Map(lambda x: x.edge_sets),
+            util.equal_to(
+                [expected_edge_sets],
+                equals_fn=functools.partial(test_util.are_equal, abs_tol=0.001),
+            ),
+            label="AssertEdgeSets",
+        )
+        util.assert_that(
+            stats
+            | "ExtractNodeSetKeys" >> beam.Map(lambda x: set(x.node_sets)),
+            util.equal_to([{"n1", "n2"}]),
+            label="AssertNodeSetKeys",
+        )
+
+  def test_edge_features_of_flat_edge_and_adjacency_list(self):
+    features = {"w": np.array(1.0, dtype=np.float32)}
+    self.assertEqual(
+        list(
+            feature_statistics._edge_features(
+                distributed_graph.Edge(
+                    source=b"a", target=b"b", features=features
+                )
+            )
+        ),
+        [features],
+    )
+    self.assertEqual(
+        list(
+            feature_statistics._edge_features(
+                distributed_graph.Edge(source=b"a", target=b"b")
+            )
+        ),
+        [{}],
+    )
+    self.assertEqual(
+        list(
+            feature_statistics._edge_features(
+                distributed_graph.AdjacencyList(
+                    source=b"a",
+                    neighbors=[
+                        distributed_graph.Neighbor(
+                            target=b"b", features=features
+                        ),
+                        distributed_graph.Neighbor(target=b"c"),
+                    ],
+                )
+            )
+        ),
+        [features, {}],
+    )
+    not_an_edge: Any = "a"
+    with self.assertRaisesRegex(ValueError, "Unsupported edge type"):
+      list(feature_statistics._edge_features(not_an_edge))
+
+  def test_edge_feature_statistics_adjacency_list_and_mixed_edge_sets(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"#id": schema_util.bytes_primary_id()}
+            )
+        },
+        edge_sets={
+            "e_featured": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_util.float32_numerical(),
+                    "tag": schema_util.bytes_categorical(),
+                },
+            ),
+            "e_plain": schema_lib.EdgeSchema(
+                source="n1", target="n1", features={}
+            ),
+            "e_empty": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"weight": schema_util.float32_numerical()},
+            ),
+        },
+    )
+    with test_pipeline.TestPipeline() as p:
+      graph = distributed_graph.Graph(
+          schema=schema,
+          node_sets={
+              "n1": p
+              | "n1"
+              >> beam.Create([
+                  distributed_graph.Node(id=b"a", features={"#id": np.array(b"a")}),
+                  distributed_graph.Node(id=b"b", features={"#id": np.array(b"b")}),
+              ])
+          },
+          edge_sets={
+              "e_featured": p
+              | "e_featured"
+              >> beam.Create([
+                  distributed_graph.AdjacencyList(
+                      source=b"a",
+                      neighbors=[
+                          distributed_graph.Neighbor(
+                              target=b"b",
+                              features={
+                                  "weight": np.array(1.0, dtype=np.float32),
+                                  "tag": np.array(b"cat"),
+                              },
+                          ),
+                          distributed_graph.Neighbor(
+                              target=b"a",
+                              features={
+                                  "weight": np.array(3.0, dtype=np.float32),
+                                  "tag": np.array(b"dog"),
+                              },
+                          ),
+                      ],
+                  )
+              ]),
+              "e_plain": p
+              | "e_plain"
+              >> beam.Create([distributed_graph.Edge(source=b"a", target=b"b")]),
+              "e_empty": p | "e_empty" >> beam.Create([]),
+          },
+      )
+      stats = feature_statistics.feature_statistics(graph, num_quantiles=3)
+      expected_edge_sets = {
+          "e_featured": statistics_lib.FeatureSetStatistics(
+              features={
+                  "weight": statistics_lib.FeatureStatistics(
+                      count=2,
+                      minimum=1.0,
+                      maximum=3.0,
+                      quantiles=[1.0, 2.0, 3.0],
+                      mean=2.0,
+                  ),
+                  "tag": statistics_lib.FeatureStatistics(
+                      count=2,
+                      dictionary={
+                          "cat": statistics_lib.DictionaryItem(
+                              index=0, count=1
+                          ),
+                          "dog": statistics_lib.DictionaryItem(
+                              index=1, count=1
+                          ),
+                      },
+                  ),
+              }
+          )
+      }
+      util.assert_that(
+          stats | beam.Map(lambda x: x.edge_sets),
+          util.equal_to(
+              [expected_edge_sets],
+              equals_fn=functools.partial(test_util.are_equal, abs_tol=0.001),
+          ),
+      )
+
+  def test_missing_edgeset_in_graph_raises(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"#id": schema_util.bytes_primary_id()}
+            )
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={"weight": schema_util.float32_numerical()},
+            )
+        },
+    )
+    with self.assertRaisesRegex(ValueError, "Edgeset 'e1' not found in graph"):
+      with test_pipeline.TestPipeline() as p:
+        graph = distributed_graph.Graph(
+            schema=schema,
+            node_sets={"n1": p | beam.Create([])},
+            edge_sets={},
+        )
+        feature_statistics.feature_statistics(graph)
+
+  def test_keep_observed_features(self):
+    feature_sets = {
+        "observed": statistics_lib.FeatureSetStatistics(
+            features={
+                "a": statistics_lib.FeatureStatistics(count=2),
+                "b": statistics_lib.FeatureStatistics(count=0),
+            }
+        ),
+        "not_observed": statistics_lib.FeatureSetStatistics(
+            features={"c": statistics_lib.FeatureStatistics(count=0)}
+        ),
+        "empty": statistics_lib.FeatureSetStatistics(features={}),
+    }
+    test_util.assert_are_equal(
+        self,
+        feature_statistics.keep_observed_features(feature_sets),
+        {
+            "observed": statistics_lib.FeatureSetStatistics(
+                features={"a": statistics_lib.FeatureStatistics(count=2)}
+            )
+        },
+    )
 
   def test_finalize_dictionary(self):
     config = feature_statistics.Config(

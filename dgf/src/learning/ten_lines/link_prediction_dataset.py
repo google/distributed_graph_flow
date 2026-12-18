@@ -366,6 +366,18 @@ class GNNLinkDatasetPreparator:
         or "seed_timestamps" in other_live.target_normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
         or has_empty_nodeset
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in (
+                other_live.source_normalizer.output_schema().edge_sets.values()
+            )
+        )
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in (
+                other_live.target_normalizer.output_schema().edge_sets.values()
+            )
+        )
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False
@@ -987,6 +999,18 @@ class GNNLinkDatasetPreparator:
         or "seed_timestamps" in target_normalizer.accepted_kwargs
         or temporal_util.schema_has_timeseries_features(self.schema)
         or has_empty_nodeset
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in (
+                source_normalizer.output_schema().edge_sets.values()
+            )
+        )
+        or any(
+            edgeset_schema.features
+            for edgeset_schema in (
+                target_normalizer.output_schema().edge_sets.values()
+            )
+        )
     )
     if self.cache_normalized_features and cannot_cache_normalized_features:
       self.cache_normalized_features = False

@@ -267,18 +267,6 @@ class GNNDatasetPreparator:
         preprocess_serialized_examples=self.preprocess_serialized_examples,
     )
 
-    # If the normalizer requires seed_timestamps, the schema has timeseries
-    # features, or samples are preprocessed before normalization, we cannot
-    # cache normalized features on the full graph.
-    cannot_cache_normalized_features = (
-        "seed_timestamps" in other_live.normalizer.accepted_kwargs
-        or temporal_util.schema_has_timeseries_features(self.schema)
-        or self.preprocess_graph is not None
-        or self.preprocess_merged_graph is not None
-    )
-    if self.cache_normalized_features and cannot_cache_normalized_features:
-      self.cache_normalized_features = False
-
     self.live = LiveData(
         feature_stats=other_live.feature_stats,  # from other
         normalizer=other_live.normalizer,  # from other
@@ -290,29 +278,61 @@ class GNNDatasetPreparator:
             self.schema
         ),
     )
+    self._configure_normalized_feature_cache(
+        sample_generator=sample_generator,
+        normalizer=other_live.normalizer,
+        other=other,
+        other_live=other_live,
+    )
 
-    if self.cache_normalized_features:
-      if isinstance(self.graph, in_memory_graph_lib.InMemoryGraph):
-        sample_generator.set_sampler_returns_node_idxs_only(True)
-        if self.graph is other.graph and other.cache_normalized_features:
-          self.live.normalized_graph = other_live.normalized_graph
-          self.live.normalized_jax_graph = other_live.normalized_jax_graph
-        else:
-          if self.cache_normalized_features_device == "host":
-            self.live.normalized_graph = other_live.normalizer.normalize_numpy(
-                self.graph
-            )
-          elif self.cache_normalized_features_device == "device":
-            self.live.normalized_jax_graph = (
-                other_live.normalizer.normalize_numpy_to_jax(self.graph)
-            )
-          else:
-            raise ValueError(
-                "Unsupported `cache_normalized_features_device`: "
-                f"{self.cache_normalized_features_device}"
-            )
-      else:
-        self.cache_normalized_features = False
+  def _configure_normalized_feature_cache(
+      self,
+      *,
+      sample_generator: dataset.SampleGeneratorFromAnything,
+      normalizer: normalize_lib.GraphNormalizer,
+      other: "GNNDatasetPreparator | None" = None,
+      other_live: LiveData | None = None,
+  ) -> None:
+    """Configures normalized feature caching on the full in-memory graph."""
+    assert self.live is not None
+    cache_plan = dataset.compute_normalized_feature_cache_plan(
+        self.graph,
+        self.schema,
+        normalizer,
+        has_sample_preprocessing=(
+            self.preprocess_graph is not None
+            or self.preprocess_merged_graph is not None
+        ),
+    )
+    if self.cache_normalized_features and not cache_plan.can_cache:
+      self.cache_normalized_features = False
+    if not self.cache_normalized_features:
+      return
+
+    assert isinstance(self.graph, in_memory_graph_lib.InMemoryGraph)
+    sample_generator.set_sampler_returns_node_idxs_only(
+        True, edge_idx_sets=cache_plan.cached_edge_sets
+    )
+    if (
+        other is not None
+        and other_live is not None
+        and self.graph is other.graph
+        and other.cache_normalized_features
+    ):
+      self.live.normalized_graph = other_live.normalized_graph
+      self.live.normalized_jax_graph = other_live.normalized_jax_graph
+      return
+    if self.cache_normalized_features_device == "host":
+      self.live.normalized_graph = normalizer.normalize_numpy(self.graph)
+    elif self.cache_normalized_features_device == "device":
+      self.live.normalized_jax_graph = normalizer.normalize_numpy_to_jax(
+          self.graph
+      )
+    else:
+      raise ValueError(
+          "Unsupported cache_normalized_features_device: "
+          f"{self.cache_normalized_features_device}"
+      )
 
   def prepare(self):
     """Pre-compute and pre-pare what is necessary for the generation.
@@ -447,18 +467,6 @@ class GNNDatasetPreparator:
         config=self.auto_normalize_config,
     )
 
-    # If the normalizer requires seed_timestamps, the schema has timeseries
-    # features, or samples are preprocessed before normalization, we cannot
-    # cache normalized features on the full graph.
-    cannot_cache_normalized_features = (
-        "seed_timestamps" in normalizer.accepted_kwargs
-        or temporal_util.schema_has_timeseries_features(self.schema)
-        or self.preprocess_graph is not None
-        or self.preprocess_merged_graph is not None
-    )
-    if self.cache_normalized_features and cannot_cache_normalized_features:
-      self.cache_normalized_features = False
-
     self.live = LiveData(
         feature_stats=feature_stats,
         normalizer=normalizer,
@@ -470,24 +478,9 @@ class GNNDatasetPreparator:
             self.schema
         ),
     )
-
-    if self.cache_normalized_features:
-      if isinstance(self.graph, in_memory_graph_lib.InMemoryGraph):
-        # Cache the normalized data.
-        sample_generator.set_sampler_returns_node_idxs_only(True)
-        if self.cache_normalized_features_device == "host":
-          self.live.normalized_graph = normalizer.normalize_numpy(self.graph)
-        elif self.cache_normalized_features_device == "device":
-          self.live.normalized_jax_graph = normalizer.normalize_numpy_to_jax(
-              self.graph
-          )
-        else:
-          raise ValueError(
-              "Unsupported `cache_normalized_features_device`: "
-              f"{self.cache_normalized_features_device}"
-          )
-      else:
-        self.cache_normalized_features = False
+    self._configure_normalized_feature_cache(
+        sample_generator=sample_generator, normalizer=normalizer
+    )
 
   def generate(
       self,
@@ -625,6 +618,19 @@ def attach_features_from_numpy_graph(
   for node_set in sample.node_sets.values():
     if "#idx" in node_set.features:
       del node_set.features["#idx"]
+  for edgeset_name, edgeset in sample.edge_sets.items():
+    cached_features = (
+        graph.edge_sets[edgeset_name].features
+        if edgeset_name in graph.edge_sets
+        else {}
+    )
+    if cached_features:
+      # Cached normalized edge features require #idx on the sampled edge set.
+      edge_idxs = edgeset.features.pop("#idx")
+      for feature_name, feature_value in cached_features.items():
+        edgeset.features[feature_name] = feature_value[edge_idxs]
+    elif "#idx" in edgeset.features:
+      del edgeset.features["#idx"]
   return sample
 
 
@@ -638,13 +644,14 @@ def attach_features_from_jax_graph_and_cast_to_jax(
   """Attaches the features of graph to sample, and converts the result to JAX.
 
   Similar but more efficient than attach_features_from_numpy_graph followed by
-  graph_to_jax_graph: The node indices, the adjacencies and the extra arrays are
-  sent to the device in a single transfer, and the features of a JAX graph are
-  gathered on the device.
+  graph_to_jax_graph: The node and edge indices, the adjacencies and the extra
+  arrays are sent to the device in a single transfer, and the features of a JAX
+  graph are gathered on the device.
 
   Args:
     graph: The graph containing the features.
-    sample: A sample of graph, with the indices of its nodes in graph.
+    sample: A sample of graph, with the indices of its nodes (and edges with
+      features) in graph.
     arrays: Extra arrays to convert to JAX e.g. the node offsets of sample.
 
   Returns:
@@ -667,7 +674,18 @@ def attach_features_from_jax_graph_and_cast_to_jax(
         },
         edge_sets={
             edge_set_name: in_memory_graph_lib.InMemoryEdgeSet(
-                adjacency=edge_set.adjacency, features={}
+                adjacency=edge_set.adjacency,
+                features=(
+                    {
+                        feature_name: feature_value[edge_set.features["#idx"]]
+                        for feature_name, feature_value in graph.edge_sets[
+                            edge_set_name
+                        ].features.items()
+                    }
+                    if edge_set_name in graph.edge_sets
+                    and graph.edge_sets[edge_set_name].features
+                    else {}
+                ),
             )
             for edge_set_name, edge_set in sample.edge_sets.items()
         },
@@ -678,11 +696,21 @@ def attach_features_from_jax_graph_and_cast_to_jax(
 
   num_node_sets = len(sample.node_sets)
   num_edge_sets = len(sample.edge_sets)
+  edge_sets_with_features = [
+      name
+      for name in sample.edge_sets
+      if name in graph.edge_sets and graph.edge_sets[name].features
+  ]
+  num_featured_edge_sets = len(edge_sets_with_features)
   jax_arrays = jax_lib.arrays_to_jax(
       [
           *(
               node_set.features["#idx"]
               for node_set in sample.node_sets.values()
+          ),
+          *(
+              sample.edge_sets[name].features["#idx"]
+              for name in edge_sets_with_features
           ),
           *(edge_set.adjacency for edge_set in sample.edge_sets.values()),
           *arrays.values(),
@@ -696,6 +724,24 @@ def attach_features_from_jax_graph_and_cast_to_jax(
       },
       dict(zip(sample.node_sets, jax_arrays[:num_node_sets])),
   )
+  edge_features: dict[str, dict[str, jax.Array]] = {}
+  if edge_sets_with_features:
+    # Gather normalized edge features on device for edge sets that have them.
+    edge_features = jax_common_lib.jit_gather_node_set_features(
+        {
+            name: graph.edge_sets[name].features
+            for name in edge_sets_with_features
+        },
+        dict(
+            zip(
+                edge_sets_with_features,
+                jax_arrays[
+                    num_node_sets : num_node_sets + num_featured_edge_sets
+                ],
+            )
+        ),
+    )
+  adj_start = num_node_sets + num_featured_edge_sets
   jax_sample = jax_in_memory_graph.JaxInMemoryGraph(
       node_sets={
           node_set_name: jax_in_memory_graph.JaxInMemoryNodeSet(
@@ -705,17 +751,16 @@ def attach_features_from_jax_graph_and_cast_to_jax(
       },
       edge_sets={
           edge_set_name: jax_in_memory_graph.JaxInMemoryEdgeSet(
-              adjacency=adjacency
+              adjacency=adjacency,
+              features=edge_features.get(edge_set_name, {}),
           )
           for edge_set_name, adjacency in zip(
               sample.edge_sets,
-              jax_arrays[num_node_sets : num_node_sets + num_edge_sets],
+              jax_arrays[adj_start : adj_start + num_edge_sets],
           )
       },
   )
-  return jax_sample, dict(
-      zip(arrays, jax_arrays[num_node_sets + num_edge_sets :])
-  )
+  return jax_sample, dict(zip(arrays, jax_arrays[adj_start + num_edge_sets :]))
 
 
 def compute_train_and_valid_node_idxs(

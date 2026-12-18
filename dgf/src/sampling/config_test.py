@@ -357,6 +357,65 @@ class ConfigTest(parameterized.TestCase):
           support_multi_visit=True,
       )
 
+  def test_check_supported_options_edge_features(self):
+    primary_id_only_schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "#id": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES,
+                        semantic=schema_lib.FeatureSemantic.PRIMARY_ID,
+                    )
+                },
+            )
+        },
+    )
+    plan = self._two_hop_plan()
+    # Edge primary IDs alone do not count as edge features.
+    config_lib.check_supported_options(
+        plan,
+        primary_id_only_schema,
+        "my sampler",
+        support_non_with_replacement=True,
+        support_multi_visit=True,
+    )
+    edge_feature_schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                    )
+                },
+            )
+        },
+    )
+    config_lib.check_supported_options(
+        plan,
+        edge_feature_schema,
+        "my sampler",
+        support_non_with_replacement=True,
+        support_multi_visit=True,
+        support_edge_features=True,
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, r"edge features in edge sets \['e1'\]"
+    ):
+      config_lib.check_supported_options(
+          plan,
+          edge_feature_schema,
+          "my sampler",
+          support_non_with_replacement=True,
+          support_multi_visit=True,
+      )
+
   def _mixed_temporal_schema(self) -> schema_lib.GraphSchema:
     creation_time_feature = schema_lib.FeatureSchema(
         format=schema_lib.FeatureFormat.INTEGER_64,
