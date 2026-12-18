@@ -65,8 +65,8 @@ ModelData = node_embedding_model.ModelData
 TrainingStats = node_prediction_model.TrainingStats
 CoreModelConfig = node_embedding_core_model.CoreModelConfig
 
-# Features to exclude from training: either a mapping from nodeset name to
-# feature names, or feature names of the target nodeset.
+# Features to exclude from training: either a mapping from node set or edge set
+# name to feature names, or feature names of the target node set.
 ExcludeFeatures = (
     Mapping[str, Sequence[str] | set[str]] | Sequence[str] | set[str]
 )
@@ -77,6 +77,23 @@ ExcludeFeatures = (
 _AUTO_BATCH_SIZE_RANGE = (128, 256)
 # Default learning rate divided by batch size (1e-3 for a batch of 256).
 _LEARNING_RATE_PER_EXAMPLE = 1e-3 / 256
+
+
+@dataclasses.dataclass(frozen=True)
+class _ExcludedFeatures:
+  """Normalized excluded feature names split by node sets and edge sets."""
+
+  node_sets: dict[str, list[str]]
+  edge_sets: dict[str, list[str]]
+
+  def to_dict(self) -> dict[str, list[str]]:
+    """Merges node-set and edge-set exclusions into a flat summary dict."""
+    merged: dict[str, list[str]] = {
+        name: list(features) for name, features in self.node_sets.items()
+    }
+    for name, features in self.edge_sets.items():
+      merged[name] = sorted(set(merged.get(name, [])) | set(features))
+    return merged
 
 
 def create_core_model_config(
@@ -180,31 +197,23 @@ def _nodeset_has_input_features(nodeset_schema: schema_lib.NodeSchema) -> bool:
 
 
 def _warn_on_suspicious_features(schema: schema_lib.GraphSchema) -> None:
-  """Prints warnings about label-like input features and edgeset features."""
+  """Prints warnings about label-like input features."""
   label_features = []
-  edgeset_features = []
   for nodeset_name, nodeset_schema in schema.node_sets.items():
     for feature_name, feature_schema in nodeset_schema.features.items():
       if _is_input_feature(feature_schema) and "label" in feature_name.lower():
         label_features.append(f"{nodeset_name}.{feature_name}")
   for edgeset_name, edgeset_schema in schema.edge_sets.items():
     for feature_name, feature_schema in edgeset_schema.features.items():
-      edgeset_features.append(f"{edgeset_name}.{feature_name}")
       if _is_input_feature(feature_schema) and "label" in feature_name.lower():
         label_features.append(f"{edgeset_name}.{feature_name}")
   if label_features:
     log.warning(
         'The model uses input features with a name containing "label": %s. If'
         " those features are labels of a downstream task, the embeddings leak"
-        " them. Exclude them with the exclude_features argument (nodeset"
-        " features), or remove them from the schema.",
+        " them. Exclude them with the exclude_features argument, or remove"
+        " them from the schema.",
         ", ".join(label_features),
-    )
-  if edgeset_features:
-    log.warning(
-        "The schema contains edgeset features: %s. Edgeset features are not"
-        " yet used as input by the node embedding model.",
-        ", ".join(edgeset_features),
     )
 
 
@@ -212,49 +221,85 @@ def _normalize_exclude_features(
     exclude_features: ExcludeFeatures | None,
     schema: schema_lib.GraphSchema,
     target_nodeset: str,
-) -> dict[str, list[str]]:
-  """Normalizes `exclude_features` into a `{nodeset: [feature, ...]}` dict."""
+) -> _ExcludedFeatures:
+  """Normalizes exclude_features into node-set and edge-set feature lists."""
   if exclude_features is None:
-    return {}
+    return _ExcludedFeatures(node_sets={}, edge_sets={})
   if isinstance(exclude_features, str):
     raise ValueError(
-        "`exclude_features` must be a mapping from nodeset name to feature"
-        " names or a sequence of feature names, not a bare string."
+        "exclude_features must be a mapping from nodeset or edgeset name to"
+        " feature names or a sequence of feature names, not a bare string."
     )
+  node_sets: dict[str, list[str]] = {}
+  edge_sets: dict[str, list[str]] = {}
   if not isinstance(exclude_features, Mapping):
-    exclude_features = {target_nodeset: exclude_features}
-  normalized = {}
-  for nodeset_name, feature_names in exclude_features.items():
-    if nodeset_name not in schema.node_sets:
+    # Shorthand sequence/set targets only the target node set.
+    available_node_features = schema.node_sets[target_nodeset].features
+    for feature_name in exclude_features:
+      if feature_name not in available_node_features:
+        raise ValueError(
+            f"Feature {feature_name!r} in exclude_features not found in"
+            f" {target_nodeset!r}. Available features:"
+            f" {sorted(available_node_features)}"
+        )
+    if exclude_features:
+      node_sets[target_nodeset] = sorted(set(exclude_features))
+    return _ExcludedFeatures(node_sets=node_sets, edge_sets=edge_sets)
+
+  for set_name, feature_names in exclude_features.items():
+    in_nodes = set_name in schema.node_sets
+    in_edges = set_name in schema.edge_sets
+    if not in_nodes and not in_edges:
       raise ValueError(
-          f"Nodeset {nodeset_name!r} in `exclude_features` not found in"
-          f" schema. Available nodesets: {list(schema.node_sets.keys())}"
+          f"Node set or edge set {set_name!r} in exclude_features not found in"
+          f" schema. Available nodesets: {list(schema.node_sets.keys())},"
+          f" edgesets: {list(schema.edge_sets.keys())}"
       )
     if isinstance(feature_names, str):
       feature_names = [feature_names]
-    available_features = schema.node_sets[nodeset_name].features
+    node_features = schema.node_sets[set_name].features if in_nodes else {}
+    edge_features = schema.edge_sets[set_name].features if in_edges else {}
+    selected_node_features: set[str] = set()
+    selected_edge_features: set[str] = set()
     for feature_name in feature_names:
-      if feature_name not in available_features:
+      in_node_features = feature_name in node_features
+      in_edge_features = feature_name in edge_features
+      if in_node_features and in_edge_features:
         raise ValueError(
-            f"Feature {feature_name!r} in `exclude_features` not found in"
-            f" nodeset {nodeset_name!r}. Available features:"
-            f" {list(available_features.keys())}"
+            f"Ambiguous exclude_features entry: feature {feature_name!r}"
+            f" exists in both node set and edge set {set_name!r}."
         )
-    if feature_names:
-      normalized[nodeset_name] = sorted(set(feature_names))
-  return normalized
+      elif in_node_features:
+        selected_node_features.add(feature_name)
+      elif in_edge_features:
+        selected_edge_features.add(feature_name)
+      else:
+        available = sorted(set(node_features) | set(edge_features))
+        raise ValueError(
+            f"Feature {feature_name!r} in exclude_features not found in"
+            f" {set_name!r}. Available features: {available}"
+        )
+    if selected_node_features:
+      node_sets[set_name] = sorted(selected_node_features)
+    if selected_edge_features:
+      edge_sets[set_name] = sorted(selected_edge_features)
+  return _ExcludedFeatures(node_sets=node_sets, edge_sets=edge_sets)
 
 
 def _apply_exclude_features(
     schema: schema_lib.GraphSchema,
-    excluded_features: Mapping[str, Sequence[str]],
+    excluded_features: _ExcludedFeatures,
 ) -> schema_lib.GraphSchema:
-  """Returns a copy of `schema` without `excluded_features`."""
+  """Returns a copy of schema without excluded_features."""
   new_schema = copy.deepcopy(schema)
-  for nodeset_name, feature_names in excluded_features.items():
-    features = new_schema.node_sets[nodeset_name].features
+  for nodeset_name, feature_names in excluded_features.node_sets.items():
+    node_features = new_schema.node_sets[nodeset_name].features
     for feature_name in feature_names:
-      del features[feature_name]
+      node_features.pop(feature_name, None)
+  for edgeset_name, feature_names in excluded_features.edge_sets.items():
+    edge_features = new_schema.edge_sets[edgeset_name].features
+    for feature_name in feature_names:
+      edge_features.pop(feature_name, None)
   return new_schema
 
 
@@ -364,9 +409,10 @@ def train_node_embedding_model(
     target_nodeset: The name of the nodeset whose node embeddings are learned.
       If not provided, it's inferred if there is only one nodeset.
     exclude_features: Optional. Features not used by the model, e.g., labels of
-      a downstream task, to prevent label leakage. Either a mapping from nodeset
-      name to feature names (e.g. `{"paper": ["label"]}`), or feature names of
-      the target nodeset (e.g. `["label"]`).
+      a downstream task, to prevent label leakage. Either a mapping from node
+      set or edge set name to feature names (e.g. {"paper": ["label"],
+      "cites": ["secret"]}), or feature names of the target nodeset (e.g.
+      ["label"]).
     max_training_time_seconds: Optional. The maximum duration for training in
       seconds. If None, training runs until convergence or default limits.
     work_dir: Optional. Directory to store model checkpoints. If not provided,
@@ -892,7 +938,7 @@ def train_node_embedding_model(
                 else dataset_preparator.sampling_plan
             ),
             feature_stats=dataset_preparator.feature_stats,
-            excluded_features=excluded_features,
+            excluded_features=excluded_features.to_dict(),
             temporal_sampling=time_aware,
             nodeset_timestamp_features=nodeset_ts_features,
             edgeset_timestamp_features=edgeset_ts_features,
@@ -918,7 +964,7 @@ def train_node_embedding_model(
       if verbose >= 1:
         log.info("Final model evaluation")
       valid_dataset.get_live().sample_generator.set_sampler_returns_node_idxs_only(
-          False
+          False, edge_idx_sets=frozenset()
       )
       model.data().final_evaluation = model.evaluate_generator(
           valid_dataset.get_live().sample_generator.single_iterator()

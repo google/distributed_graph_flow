@@ -473,7 +473,6 @@ class NodePredictionModel(common.Model):
         graph,
         self._data.schema,
         normalizers=(live.normalizer,),
-        normalized_schemas=(),
         padded_nodes_per_batch=num_padded_nodes,
         batch_size=self._data.hparams.batch_size,
         num_examples=num_seed_nodes,
@@ -921,6 +920,7 @@ class NodePredictionModel(common.Model):
       )
 
     live = self._get_live()
+    common.check_tf_function_normalizers(live.normalizer)
 
     def apply_core_model_logits(batch: Batch):
       return live.core_model.apply(

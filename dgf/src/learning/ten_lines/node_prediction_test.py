@@ -3176,5 +3176,303 @@ class NodePredictionDefaultsAndFeaturesTest(absltest.TestCase):
           ),
       )
 
+  def test_edge_features_train_predict_evaluate_and_export(self):
+    rng = np.random.default_rng(0)
+    num_nodes = 120
+    labels = (np.arange(num_nodes) % 2).astype(np.int64)
+    # Node features are noise; only the edge features determine the label.
+    edge_signal = np.where(labels == 1, 1.0, -1.0).astype(np.float32)
+    edge_kind = labels.astype(np.int64)
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "N": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "label": schema_util.int64_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "E": schema_lib.EdgeSchema(
+                source="N",
+                target="N",
+                features={
+                    "signal": schema_util.float32_numerical(shape=()),
+                    "kind": schema_util.int64_categorical(
+                        num_categorical_values=2
+                    ),
+                },
+            ),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "N": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={
+                    "f": rng.normal(size=num_nodes).astype(np.float32),
+                    "label": labels,
+                },
+            ),
+        },
+        edge_sets={
+            "E": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.stack([
+                    np.arange(num_nodes, dtype=np.int64),
+                    (np.arange(num_nodes, dtype=np.int64) + 1) % num_nodes,
+                ]),
+                features={"signal": edge_signal, "kind": edge_kind},
+            ),
+        },
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N",
+        target_column="label",
+        num_train_steps=80,
+        valid_every_n_steps=40,
+        batch_size=16,
+        num_sampling_hops=1,
+        sampling_width=4,
+        num_layers=1,
+        node_embedding_dim=16,
+        dropout=0.0,
+        evaluate_final_model=True,
+        verbose=0,
+        padding_margin=_NO_SKIP_PADDING_MARGIN,
+        fast_compile=True,
+    )
+    evaluation = model.evaluate(graph, verbose=0)
+    assert evaluation.accuracy is not None
+    self.assertGreater(evaluation.accuracy, 0.9)
+
+    # Evaluate on pre-sampled TF-GNN samples written and read back.
+    sampler = in_memory_sampler_lib.create_sampler(
+        graph=graph,
+        plan=_sampling_plan(model),
+        schema=schema,
+        batch_size=8,
+        debug_sampling=True,
+    )
+    samples = sampler.sample(list(range(16)))
+    sample_path = os.path.join(
+        self.create_tempdir("tfgnn_samples").full_path, "samples.tfrecord"
+    )
+    tf_graph_sample_lib.write_tfgnn_graphs(
+        (s for s in samples), sample_path, schema=schema
+    )
+    loaded_samples = tf_graph_sample_lib.read_tfgnn_graphs(sample_path, schema)
+    sample_eval = model.evaluate_generator(iter(loaded_samples), verbose=0)
+    assert sample_eval.accuracy is not None
+    self.assertGreater(sample_eval.accuracy, 0.85)
+
+    # Cached (num_seeds > batch_size) and uncached predict paths match.
+    preds_cached = model.predict(graph, list(range(20)), verbose=0)
+    preds_uncached = model.predict(graph, [0, 1, 2], verbose=0)
+    np.testing.assert_allclose(preds_cached[:3], preds_uncached, atol=1e-5)
+
+    # Describe HTML includes edge features without crashing.
+    self.assertIn("signal", model.describe().html())
+
+    # Export in all three SavedModel input formats and match JAX predictions.
+    sample = samples[0]
+    expected_pred = model.predict(sample, [0], verbose=0)
+    serving_schema = node_prediction_model.schema_to_input_feature_schema(
+        schema, model.data().task
+    )
+    serving_sample = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "N": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=sample.node_sets["N"].num_nodes,
+                features={"f": sample.node_sets["N"].features["f"]},
+            )
+        },
+        edge_sets=sample.edge_sets,
+    )
+
+    tf_graph_dir = self.create_tempdir("export_tf_graph").full_path
+    model.to_tensorflow_saved_model(
+        tf_graph_dir, input_format=common_lib.TFFunctionInputFormat.TF_GRAPH
+    )
+    loaded_tf_graph = tf.saved_model.load(tf_graph_dir)
+    tf_pred = loaded_tf_graph(
+        graph=tf_io.graph_to_tf_graph(sample, schema=schema),
+        seed_node_idxs=tf.constant([0], dtype=tf.int32),
+    ).numpy()
+    np.testing.assert_allclose(tf_pred, expected_pred, atol=1e-5)
+
+    tf_dict_dir = self.create_tempdir("export_tf_dict").full_path
+    model.to_tensorflow_saved_model(
+        tf_dict_dir, input_format=common_lib.TFFunctionInputFormat.TF_GRAPH_DICT
+    )
+    loaded_tf_dict = tf.saved_model.load(tf_dict_dir)
+    tf_dict = tf_io.tf_graph_to_tf_graph_dict(
+        tf_io.graph_to_tf_graph(serving_sample, schema=serving_schema)
+    )
+    sig_dict = loaded_tf_dict.signatures["serving_default"]
+    dict_kwargs = {k.lower(): v for k, v in tf_dict.items()}
+    dict_kwargs["seed_node_idxs"] = tf.constant([0], dtype=tf.int32)
+    dict_pred = sig_dict(**dict_kwargs)["predictions"].numpy()
+    np.testing.assert_allclose(dict_pred, expected_pred, atol=1e-5)
+
+    tfgnn_dir = self.create_tempdir("export_tfgnn").full_path
+    model.to_tensorflow_saved_model(
+        tfgnn_dir,
+        input_format=common_lib.TFFunctionInputFormat.SERIALIZED_TFGNN_GRAPHS,
+    )
+    loaded_tfgnn = tf.saved_model.load(tfgnn_dir)
+    example_bytes = tf_graph_sample_lib.graph_to_tfgnn_graph(
+        serving_sample, serving_schema
+    ).SerializeToString()
+    tfgnn_pred = loaded_tfgnn.signatures["serving_default"](
+        examples=tf.constant([example_bytes])
+    )["predictions"].numpy()
+    np.testing.assert_allclose(tfgnn_pred, expected_pred, atol=1e-5)
+
+  def test_saved_model_without_edge_features_predicts_same_with_edge_features(
+      self,
+  ):
+    graph, schema = gen_test_graph.gen_toy_classification_dataset(
+        num_n1_nodes=40, num_n2_nodes=20, random_seed=1
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N1",
+        target_column="label",
+        num_train_steps=5,
+        batch_size=8,
+        num_sampling_hops=1,
+        sampling_width=100,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    save_dir = self.create_tempdir("legacy_model").full_path
+    model.save(save_dir)
+    restored = common_lib.load_model(save_dir)
+    assert isinstance(restored, node_prediction_lib.NodePredictionModel)
+    param_keys = [
+        "/".join(str(k) for k in path)
+        for path, _ in jax.tree_util.tree_leaves_with_path(
+            model.data().model_params
+        )
+    ]
+    for key in param_keys:
+      self.assertNotIn("pre_mlp_edge_", key)
+    expected = model.predict(graph, [0, 1, 2], verbose=0)
+
+    # Add an edge feature to the graph (as if it had edge features ignored
+    # before this change); the restored model still predicts the exact same
+    # values.
+    edgeset = graph.edge_sets["N1_to_N2"]
+    graph_with_edge_features = in_memory_graph_lib.InMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            **graph.edge_sets,
+            "N1_to_N2": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=edgeset.adjacency,
+                features={"w": np.ones(edgeset.num_edges(), dtype=np.float32)},
+            ),
+        },
+    )
+    actual = restored.predict(graph_with_edge_features, [0, 1, 2], verbose=0)
+    np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+  def test_temporal_edge_creation_time_train_predict_and_save_load(self):
+    rng = np.random.default_rng(19)
+    num_nodes = 40
+    labels = rng.integers(0, 2, size=num_nodes, dtype=np.int32)
+    node_timestamps = np.linspace(200, 400, num_nodes, dtype=np.int64)
+    edge_timestamps = np.linspace(100, 190, num_nodes, dtype=np.int64)
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "N": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                    "label": schema_util.int32_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "E": schema_lib.EdgeSchema(
+                source="N",
+                target="N",
+                features={
+                    "w": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                },
+            ),
+        },
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "N": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={
+                    "f": rng.normal(size=num_nodes).astype(np.float32),
+                    "ts": node_timestamps,
+                    "label": labels,
+                },
+            ),
+        },
+        edge_sets={
+            "E": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.stack([
+                    np.arange(num_nodes, dtype=np.int64),
+                    (np.arange(num_nodes, dtype=np.int64) + 1) % num_nodes,
+                ]),
+                features={
+                    "w": rng.normal(size=num_nodes).astype(np.float32),
+                    "ts": edge_timestamps,
+                },
+            ),
+        },
+    )
+    model = node_prediction_lib.train_node_model(
+        graph=graph,
+        schema=schema,
+        target_nodeset="N",
+        target_column="label",
+        time_aware=True,
+        num_train_steps=4,
+        batch_size=8,
+        num_sampling_hops=1,
+        sampling_width=4,
+        num_layers=1,
+        node_embedding_dim=8,
+        evaluate_final_model=False,
+        verbose=0,
+        fast_compile=True,
+    )
+    normalized_edge_features = (
+        model._get_live().normalized_schema.edge_sets["E"].features
+    )
+    self.assertIn("ts_seed_delta_SINUSOID", normalized_edge_features)
+    self.assertIn("w_SOFT_QUANTILE", normalized_edge_features)
+
+    expected = model.predict(graph, [0, 1, 2], verbose=0)
+    self.assertEqual(expected.shape, (3, 2))
+    self.assertTrue(np.all(np.isfinite(expected)))
+
+    save_dir = self.create_tempdir("temporal_edge_model").full_path
+    model.save(save_dir)
+    restored = common_lib.load_model(save_dir)
+    assert isinstance(restored, node_prediction_lib.NodePredictionModel)
+    np.testing.assert_allclose(
+        restored.predict(graph, [0, 1, 2], verbose=0), expected, atol=1e-5
+    )
+
+    with self.assertRaisesRegex(ValueError, "seed_timestamps"):
+      model.to_tensorflow_function()
+
 if __name__ == "__main__":
   absltest.main()

@@ -440,6 +440,31 @@ TEST(InMemorySamplerTest, SampleWithoutTimestamp_Temporal) {
   EXPECT_THAT(result, UnorderedElementsAre(1, 2));
 }
 
+TEST(InMemorySamplerTest, SourceNodeWraparoundOutOfBounds) {
+  std::vector<Edge<true, false>> edges = {
+      {.source = 0, .target = 1, .timestamp = 10}};
+  ASSERT_OK_AND_ASSIGN(AdjacencyIndex index,
+                       (AdjacencyIndex::CreateFromEdgeList<true, false>(
+                           std::move(edges), 1, 2)));
+  const InputIdx max_idx = std::numeric_limits<InputIdx>::max();
+  Rng rng = MakeRng(42);
+  std::vector<InputIdx> result;
+  EXPECT_EQ(index.SampleRandomUniformPositions(max_idx, 1, &result, &rng).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(index.SampleFirstPositions(max_idx, 1, &result).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(index.SampleRandomUniformWithTimestampPositions(max_idx, 10, 1,
+                                                            &result, &rng)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      index.SampleFirstWithTimestampPositions(max_idx, 10, 1, &result).code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      index.SampleLastWithTimestampPositions(max_idx, 10, 1, &result).code(),
+      absl::StatusCode::kInvalidArgument);
+}
+
 // Gathers the rows `idxs` of `src` (with `row_size` values per row) into a
 // `num_dst_rows` rows output initialized with -1.
 template <typename T>
@@ -702,6 +727,310 @@ TEST(SampleBuilderTest, Grow_SubGraphWithLargeHopWidth) {
                     union_nodes.end());
   EXPECT_EQ(OriginalNodes(ab), union_nodes);
   EXPECT_LT(union_nodes.size(), kNumTestNodes);
+}
+
+TEST(InMemorySamplerTest, CreateFromEdgeList_TemporalWithEdgeIdx) {
+  std::vector<Edge<true, true>> edges = {
+      {.source = 0, .target = 2, .timestamp = 30, .edge_idx = 10},
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 20},
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 5},
+      {.source = 1, .target = 3, .timestamp = 20, .edge_idx = 30}};
+  ASSERT_OK_AND_ASSIGN(AdjacencyIndex index,
+                       (AdjacencyIndex::CreateFromEdgeList<true, true>(
+                           std::move(edges), 2, 4)));
+  EXPECT_THAT(index.source_blocks, ElementsAre(0, 3, 4));
+  EXPECT_THAT(index.target_node_idxs, ElementsAre(1, 1, 2, 3));
+  EXPECT_THAT(index.timestamps, ElementsAre(10, 10, 30, 20));
+  EXPECT_THAT(index.edge_idxs, ElementsAre(5, 20, 10, 30));
+}
+
+TEST(InMemorySamplerTest, SampleWithTimestampPositions_WithMasking) {
+  std::vector<Edge<true, true>> edges = {
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 100},
+      {.source = 0, .target = 2, .timestamp = 20, .edge_idx = 200},
+      {.source = 0, .target = 3, .timestamp = 30, .edge_idx = 300},
+      {.source = 0, .target = 4, .timestamp = 40, .edge_idx = 400}};
+  ASSERT_OK_AND_ASSIGN(AdjacencyIndex index,
+                       (AdjacencyIndex::CreateFromEdgeList<true, true>(
+                           std::move(edges), 1, 5)));
+  std::vector<InputIdx> positions;
+  EXPECT_OK(index.SampleFirstWithTimestampPositions(
+      /*source_node=*/0, /*seed_timestamp=*/35, /*num_samples=*/3, &positions,
+      /*masked_edge_idx=*/200));
+  EXPECT_THAT(positions, ElementsAre(0, 2));
+
+  EXPECT_OK(index.SampleLastWithTimestampPositions(
+      /*source_node=*/0, /*seed_timestamp=*/35, /*num_samples=*/2, &positions,
+      /*masked_edge_idx=*/300));
+  EXPECT_THAT(positions, ElementsAre(0, 1));
+
+  Rng rng = MakeRng(42);
+  EXPECT_OK(index.SampleRandomUniformWithTimestampPositions(
+      /*source_node=*/0, /*seed_timestamp=*/35, /*num_samples=*/2, &positions,
+      &rng, /*masked_edge_idx=*/200));
+  EXPECT_THAT(positions, UnorderedElementsAre(0, 2));
+}
+
+TEST(SampleBuilderTest, Grow_TracksEdgeIdxsAndDeduplicatesParallelEdges) {
+  // Parallel edges between node 0 and node 1 at different edge indices and
+  // timestamps.
+  std::vector<Edge<true, true>> forward = {
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 7},
+      {.source = 0, .target = 1, .timestamp = 20, .edge_idx = 2},
+      {.source = 0, .target = 1, .timestamp = 50, .edge_idx = 0},
+      {.source = 0, .target = 2, .timestamp = 15, .edge_idx = 4},
+  };
+  std::vector<Edge<true, true>> backward = {
+      {.source = 1, .target = 0, .timestamp = 10, .edge_idx = 7},
+      {.source = 1, .target = 0, .timestamp = 20, .edge_idx = 2},
+      {.source = 1, .target = 0, .timestamp = 50, .edge_idx = 0},
+      {.source = 2, .target = 0, .timestamp = 15, .edge_idx = 4},
+  };
+  SamplerIndex index;
+  index.nodesets_.push_back({.name = "n", .num_nodes = 3});
+  SamplerIndex::EdgeSet edgeset{.name = "e",
+                                .source_nodeset = 0,
+                                .target_nodeset = 0,
+                                .need_forward = true,
+                                .need_backward = true,
+                                .has_edge_idxs = true};
+  edgeset.forward_index = AdjacencyIndex::CreateFromEdgeList<true, true>(
+                              std::move(forward), 3, 3)
+                              .value();
+  edgeset.backward_index = AdjacencyIndex::CreateFromEdgeList<true, true>(
+                               std::move(backward), 3, 3)
+                               .value();
+  index.edgesets_.push_back(std::move(edgeset));
+  index.plan_.root = CreatePlanNode(/*num_hops=*/1, /*hop_width=*/10);
+  index.plan_.with_replacement = false;
+  index.plan_.multi_visit = false;
+  index.plan_.ComputeStepIdx();
+  index.ComputeStepSlots();
+
+  // At seed_timestamp=30, edge_idx=0 (timestamp=50) is filtered out. Between
+  // edge_idx=7 and edge_idx=2 (both 0->1), deduplication keeps edge_idx=2.
+  const std::vector<InputIdx> seeds = {0};
+  SampleBuilder builder;
+  builder.rng = MakeRng(0);
+  ASSERT_OK(builder.Grow(index, seeds, /*seed_timestamp=*/30,
+                         /*masked_edge_idx=*/-1, GrowMode::kPlan));
+  EXPECT_THAT(builder.edgesets[0].edges, ElementsAre(Pair(0, 1), Pair(0, 2)));
+  EXPECT_THAT(builder.edgesets[0].edge_idxs, ElementsAre(2, 4));
+}
+
+TEST(SampleBuilderTest, Grow_NoEdgeIdxsLeavesVectorEmptyAndMatchesSeeded) {
+  const std::vector<NodePair> graph_edges = CreateTestEdges(/*with_hub=*/true);
+  const SamplerIndex no_idx =
+      CreateSamplerIndex(kNumTestNodes, graph_edges, /*num_hops=*/2,
+                         /*hop_width=*/5, /*multi_visit=*/true);
+
+  // Build an identical SamplerIndex with edge_idxs populated.
+  std::vector<Edge<false, true>> forward;
+  std::vector<Edge<false, true>> backward;
+  for (std::size_t i = 0; i < graph_edges.size(); i++) {
+    forward.push_back({.source = graph_edges[i].first,
+                       .target = graph_edges[i].second,
+                       .edge_idx = i});
+    backward.push_back({.source = graph_edges[i].second,
+                        .target = graph_edges[i].first,
+                        .edge_idx = i});
+  }
+  SamplerIndex with_idx;
+  with_idx.nodesets_.push_back({.name = "n", .num_nodes = kNumTestNodes});
+  SamplerIndex::EdgeSet edgeset{.name = "e",
+                                .source_nodeset = 0,
+                                .target_nodeset = 0,
+                                .need_forward = true,
+                                .need_backward = true,
+                                .has_edge_idxs = true};
+  edgeset.forward_index = AdjacencyIndex::CreateFromEdgeList<false, true>(
+                              std::move(forward), kNumTestNodes, kNumTestNodes)
+                              .value();
+  edgeset.backward_index =
+      AdjacencyIndex::CreateFromEdgeList<false, true>(
+          std::move(backward), kNumTestNodes, kNumTestNodes)
+          .value();
+  with_idx.edgesets_.push_back(std::move(edgeset));
+  with_idx.plan_.root = CreatePlanNode(/*num_hops=*/2, /*hop_width=*/5);
+  with_idx.plan_.with_replacement = false;
+  with_idx.plan_.multi_visit = true;
+  with_idx.plan_.ComputeStepIdx();
+  with_idx.ComputeStepSlots();
+
+  EXPECT_EQ(no_idx.edgesets_[0].forward_index->edge_idxs.capacity(), 0);
+  EXPECT_EQ(no_idx.edgesets_[0].backward_index->edge_idxs.capacity(), 0);
+
+  for (uint64_t seed = 0; seed < 10; seed++) {
+    ASSERT_OK_AND_ASSIGN(
+        const SampleBuilder a,
+        GrowSample(no_idx, {seed % kNumTestNodes}, GrowMode::kPlan, seed));
+    ASSERT_OK_AND_ASSIGN(
+        const SampleBuilder b,
+        GrowSample(with_idx, {seed % kNumTestNodes}, GrowMode::kPlan, seed));
+    EXPECT_THAT(a.edgesets[0].edge_idxs, IsEmpty());
+    EXPECT_EQ(a.edgesets[0].edge_idxs.capacity(), 0);
+    EXPECT_EQ(a.nodesets[0].sampled_node_idx_to_node_idx,
+              b.nodesets[0].sampled_node_idx_to_node_idx);
+    EXPECT_EQ(a.edgesets[0].edges, b.edgesets[0].edges);
+    EXPECT_EQ(b.edgesets[0].edge_idxs.size(), b.edgesets[0].edges.size());
+    const auto& nodes = b.nodesets[0].sampled_node_idx_to_node_idx;
+    for (std::size_t i = 0; i < b.edgesets[0].edges.size(); i++) {
+      const InputIdx eidx = b.edgesets[0].edge_idxs[i];
+      ASSERT_LT(eidx, graph_edges.size());
+      EXPECT_EQ(graph_edges[eidx],
+                std::make_pair(nodes[b.edgesets[0].edges[i].first],
+                               nodes[b.edgesets[0].edges[i].second]));
+    }
+  }
+}
+
+TEST(InMemorySamplerTest, SamplePositions_EdgeCasesAndSubsetMasking) {
+  // Node 0 has 4 edges (including parallel 0->1), node 1 has 0 edges.
+  std::vector<Edge<true, true>> edges = {
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 10},
+      {.source = 0, .target = 1, .timestamp = 20, .edge_idx = 20},
+      {.source = 0, .target = 2, .timestamp = 30, .edge_idx = 30},
+      {.source = 0, .target = 3, .timestamp = 40, .edge_idx = 40},
+  };
+  ASSERT_OK_AND_ASSIGN(AdjacencyIndex index,
+                       (AdjacencyIndex::CreateFromEdgeList<true, true>(
+                           std::move(edges), 2, 4)));
+  std::vector<InputIdx> positions;
+  Rng rng = MakeRng(7);
+
+  // Out-of-bounds source node returns InvalidArgumentError.
+  EXPECT_EQ(index.SampleRandomUniformPositions(2, 2, &positions, &rng).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(index.SampleFirstPositions(2, 2, &positions).code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Node with 0 neighbors returns empty even when masked_edge_idx is set.
+  EXPECT_OK(index.SampleRandomUniformPositions(1, 2, &positions, &rng,
+                                               /*masked_edge_idx=*/10));
+  EXPECT_THAT(positions, IsEmpty());
+  EXPECT_OK(index.SampleFirstPositions(1, 2, &positions,
+                                       /*masked_edge_idx=*/10));
+  EXPECT_THAT(positions, IsEmpty());
+  EXPECT_OK(index.SampleLastWithTimestampPositions(1, 50, 2, &positions,
+                                                   /*masked_edge_idx=*/10));
+  EXPECT_THAT(positions, IsEmpty());
+
+  // num_samples < num_valid_neighbors with masking + timestamps.
+  EXPECT_OK(index.SampleFirstWithTimestampPositions(
+      /*source_node=*/0, /*seed_timestamp=*/45, /*num_samples=*/2, &positions,
+      /*masked_edge_idx=*/20));
+  EXPECT_THAT(positions, ElementsAre(0, 2));
+
+  EXPECT_OK(index.SampleLastWithTimestampPositions(
+      /*source_node=*/0, /*seed_timestamp=*/45, /*num_samples=*/2, &positions,
+      /*masked_edge_idx=*/30));
+  EXPECT_THAT(positions, ElementsAre(1, 3));
+
+  for (int trial = 0; trial < 20; trial++) {
+    EXPECT_OK(index.SampleRandomUniformWithTimestampPositions(
+        /*source_node=*/0, /*seed_timestamp=*/45, /*num_samples=*/2, &positions,
+        &rng, /*masked_edge_idx=*/20));
+    ASSERT_EQ(positions.size(), 2);
+    EXPECT_NE(positions[0], positions[1]);
+    for (InputIdx pos : positions) {
+      EXPECT_NE(index.edge_idxs[pos], 20);
+    }
+  }
+}
+
+TEST(SampleBuilderTest, Grow_WithReplacementSubGraphAndSelfLoopsWithEdgeIdxs) {
+  // Self-loop 0->0 and parallel edges 0->1 with different timestamps/indices.
+  std::vector<Edge<true, true>> forward = {
+      {.source = 0, .target = 0, .timestamp = 5, .edge_idx = 11},
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 9},
+      {.source = 0, .target = 1, .timestamp = 25, .edge_idx = 3},
+  };
+  std::vector<Edge<true, true>> backward = {
+      {.source = 0, .target = 0, .timestamp = 5, .edge_idx = 11},
+      {.source = 1, .target = 0, .timestamp = 10, .edge_idx = 9},
+      {.source = 1, .target = 0, .timestamp = 25, .edge_idx = 3},
+  };
+  SamplerIndex index;
+  index.nodesets_.push_back({.name = "n", .num_nodes = 2});
+  SamplerIndex::EdgeSet edgeset{.name = "e",
+                                .source_nodeset = 0,
+                                .target_nodeset = 0,
+                                .need_forward = true,
+                                .need_backward = true,
+                                .has_edge_idxs = true};
+  edgeset.forward_index = AdjacencyIndex::CreateFromEdgeList<true, true>(
+                              std::move(forward), 2, 2)
+                              .value();
+  edgeset.backward_index = AdjacencyIndex::CreateFromEdgeList<true, true>(
+                               std::move(backward), 2, 2)
+                               .value();
+  index.edgesets_.push_back(std::move(edgeset));
+  index.plan_.root = CreatePlanNode(/*num_hops=*/1, /*hop_width=*/10);
+  index.plan_.root->children[0].temporal_strategy = TemporalStrategy::kLast;
+  index.plan_.with_replacement = true;
+  index.plan_.multi_visit = false;
+  index.plan_.ComputeStepIdx();
+  index.ComputeStepSlots();
+
+  // With replacement, parallel edges are kept with their original edge_idxs
+  // (the self-loop 0->0 is traversed in both forward and backward directions).
+  const std::vector<InputIdx> seeds = {0};
+  SampleBuilder builder;
+  builder.rng = MakeRng(0);
+  ASSERT_OK(builder.Grow(index, seeds, /*seed_timestamp=*/30,
+                         /*masked_edge_idx=*/-1, GrowMode::kPlan));
+  EXPECT_EQ(builder.edgesets[0].edges.size(),
+            builder.edgesets[0].edge_idxs.size());
+  EXPECT_THAT(builder.edgesets[0].edge_idxs,
+              UnorderedElementsAre(11, 9, 3, 11));
+
+  // kSubGraph ignores temporal strategy and deduplicates parallel edges.
+  index.plan_.with_replacement = false;
+  ASSERT_OK(builder.Grow(index, seeds, /*seed_timestamp=*/std::nullopt,
+                         /*masked_edge_idx=*/-1, GrowMode::kSubGraph));
+  EXPECT_THAT(builder.edgesets[0].edges, ElementsAre(Pair(0, 0), Pair(0, 1)));
+  EXPECT_THAT(builder.edgesets[0].edge_idxs, ElementsAre(11, 3));
+}
+
+TEST(SampleBuilderTest, Grow_TemporalWithMaskedEdgeIdx) {
+  std::vector<Edge<true, true>> forward = {
+      {.source = 0, .target = 1, .timestamp = 10, .edge_idx = 10},
+      {.source = 0, .target = 2, .timestamp = 20, .edge_idx = 20},
+      {.source = 0, .target = 3, .timestamp = 30, .edge_idx = 30},
+      {.source = 0, .target = 4, .timestamp = 40, .edge_idx = 40},
+  };
+  SamplerIndex index;
+  index.nodesets_.push_back({.name = "n", .num_nodes = 5});
+  SamplerIndex::EdgeSet edgeset{.name = "e",
+                                .source_nodeset = 0,
+                                .target_nodeset = 0,
+                                .need_forward = true,
+                                .need_backward = false,
+                                .has_edge_idxs = true};
+  edgeset.forward_index = AdjacencyIndex::CreateFromEdgeList<true, true>(
+                              std::move(forward), 5, 5)
+                              .value();
+  index.edgesets_.push_back(std::move(edgeset));
+  index.edgeset_to_mask_idx_ = 0;
+  index.plan_.root = CreatePlanNode(/*num_hops=*/1, /*hop_width=*/2);
+  index.plan_.root->children.resize(1);
+  index.plan_.root->children[0].temporal_strategy = TemporalStrategy::kLast;
+  index.plan_.root->children[0].reversed = false;
+  index.plan_.with_replacement = false;
+  index.plan_.multi_visit = false;
+  index.plan_.ComputeStepIdx();
+  index.ComputeStepSlots();
+
+  const std::vector<InputIdx> seeds = {0};
+  SampleBuilder builder;
+  builder.rng = MakeRng(0);
+  // Seed timestamp 35 allows edge_idxs 10, 20, 30; masking 30 leaves 10 and 20.
+  ASSERT_OK(builder.Grow(index, seeds, /*seed_timestamp=*/35,
+                         /*masked_edge_idx=*/30, GrowMode::kPlan));
+  ASSERT_EQ(builder.edgesets[0].edges.size(), 2);
+  ASSERT_EQ(builder.edgesets[0].edge_idxs.size(), 2);
+  EXPECT_THAT(builder.edgesets[0].edges, ElementsAre(Pair(0, 1), Pair(0, 2)));
+  EXPECT_THAT(builder.edgesets[0].edge_idxs, ElementsAre(10, 20));
 }
 
 }  // namespace

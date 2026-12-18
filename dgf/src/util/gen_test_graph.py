@@ -102,8 +102,23 @@ def generate_schema(
     semantic: bool = False,
     variable_length: bool = True,
     bytes_feature: bool = True,
+    edge_features: bool = False,
 ) -> schema_lib.GraphSchema:
-  """Generates a graph schema."""
+  """Generates a graph schema.
+
+  Args:
+    node_ids: If true, adds the "#id" features of the nodes.
+    edge_ids: If true, adds the "#id" features of the edges.
+    semantic: If true, sets the semantic of the features.
+    variable_length: If true, adds the variable length features "f5" and "f6".
+    bytes_feature: If true, adds the bytes feature "f1".
+    edge_features: If true, adds the edge features "weight" (float scalar) and
+      "kind" (integer scalar) on "e1", and "pair" (integer vector of size 2) on
+      "e2".
+
+  Returns:
+    The graph schema.
+  """
   n1_features = {
       "f2": schema_lib.FeatureSchema(
           format=schema_lib.FeatureFormat.FLOAT_32,
@@ -175,6 +190,25 @@ def generate_schema(
     if semantic:
       e1_schema.features["#id"].semantic = schema_lib.FeatureSemantic.PRIMARY_ID
       e2_schema.features["#id"].semantic = schema_lib.FeatureSemantic.PRIMARY_ID
+
+  if edge_features:
+    e1_schema.features["weight"] = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.FLOAT_32
+    )
+    e1_schema.features["kind"] = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64
+    )
+    e2_schema.features["pair"] = schema_lib.FeatureSchema(
+        format=schema_lib.FeatureFormat.INTEGER_64, shape=(2,)
+    )
+    if semantic:
+      e1_schema.features["weight"].semantic = (
+          schema_lib.FeatureSemantic.NUMERICAL
+      )
+      e1_schema.features["kind"].semantic = (
+          schema_lib.FeatureSemantic.CATEGORICAL
+      )
+      e2_schema.features["pair"].semantic = schema_lib.FeatureSemantic.NUMERICAL
 
   return schema_lib.GraphSchema(
       node_sets={
@@ -348,6 +382,7 @@ def generate_gf_graph(
     edge_ids: bool,
     variable_length: bool = True,
     insert_dangling_edges: bool = False,
+    edge_features: bool = False,
 ):
   """Genenerates a GF Graph on disk."""
   os.makedirs(os.path.join(path, "nodesets"), exist_ok=True)
@@ -359,6 +394,7 @@ def generate_gf_graph(
       edge_ids=edge_ids,
       semantic=True,
       variable_length=variable_length,
+      edge_features=edge_features,
   )
   schema_io_lib.write_schema(schema, os.path.join(path, "schema.json"))
 
@@ -427,42 +463,33 @@ def generate_gf_graph(
       os.path.join(path, "nodesets", "n2-00001-of-00002.parquet"),
   )
 
-  # Edge adjacencies
+  # Edge adjacencies and features
+  e1_arrays = [pa.array([b"1", b"1"]), pa.array([b"1", b"2"])]
+  e1_names = ["#source", "#target"]
+  if edge_ids:
+    e1_arrays.append(pa.array([b"a", b"b"]))
+    e1_names.append("#id")
+  if edge_features:
+    e1_arrays.append(pa.array([0.5, 1.5], type=pa.float32()))
+    e1_arrays.append(pa.array([3, 7]))
+    e1_names.extend(["weight", "kind"])
   pq.write_table(
-      pa.Table.from_arrays(
-          [
-              pa.array([b"1", b"1"]),
-              pa.array([b"1", b"2"]),
-          ]
-          + (
-              [
-                  pa.array([b"a", b"b"]),
-              ]
-              if edge_ids
-              else []
-          ),
-          names=["#source", "#target"] + (["#id"] if edge_ids else []),
-      ),
+      pa.Table.from_arrays(e1_arrays, names=e1_names),
       os.path.join(path, "edgesets", "e1-00000-of-00001.parquet"),
   )
 
   second_source_id = b"missing" if insert_dangling_edges else b"1"
 
+  e2_arrays = [pa.array([b"1", second_source_id]), pa.array([1, 2])]
+  e2_names = ["#source", "#target"]
+  if edge_ids:
+    e2_arrays.append(pa.array([b"A", b"B"]))
+    e2_names.append("#id")
+  if edge_features:
+    e2_arrays.append(pa.array([[1, 2], [3, 4]], type=pa.list_(pa.int64(), 2)))
+    e2_names.append("pair")
   pq.write_table(
-      pa.Table.from_arrays(
-          [
-              pa.array([b"1", second_source_id]),
-              pa.array([1, 2]),
-          ]
-          + (
-              [
-                  pa.array([b"A", b"B"]),
-              ]
-              if edge_ids
-              else []
-          ),
-          names=["#source", "#target"] + (["#id"] if edge_ids else []),
-      ),
+      pa.Table.from_arrays(e2_arrays, names=e2_names),
       os.path.join(path, "edgesets", "e2-00000-of-00001.parquet"),
   )
 
@@ -971,7 +998,10 @@ def generate_avro_graph(
 
 
 def generate_tf_graph_sample(
-    node_ids: bool, edge_ids: bool, variable_length: bool = False
+    node_ids: bool,
+    edge_ids: bool,
+    variable_length: bool = False,
+    edge_features: bool = False,
 ) -> tf.train.Example:
   """Generates a tf.train.Example graph sample.
 
@@ -981,6 +1011,8 @@ def generate_tf_graph_sample(
     node_ids: if true, adds the "#id" features for nodes.
     edge_ids: if true, adds the "#id" features for edges "e1" (but not "e2").
     variable_length: Generate a variable length feature f5.
+    edge_features: If true, adds the edge features "weight" and "kind" on "e1"
+      and "pair" on "e2".
 
   Returns:
     A tf.train.Example graph sample.
@@ -1025,6 +1057,38 @@ def generate_tf_graph_sample(
             bytes_list {
               value: "A"
               value: "B"
+            }
+          }
+        }
+    """
+  if edge_features:
+    features += """
+        feature {
+          key: "edges/e1.weight"
+          value {
+            float_list {
+              value: 0.5
+              value: 1.5
+            }
+          }
+        }
+        feature {
+          key: "edges/e1.kind"
+          value {
+            int64_list {
+              value: 3
+              value: 7
+            }
+          }
+        }
+        feature {
+          key: "edges/e2.pair"
+          value {
+            int64_list {
+              value: 1
+              value: 2
+              value: 3
+              value: 4
             }
           }
         }
@@ -1204,10 +1268,14 @@ def generate_tf_graph_sample_in_tf_record(
     edge_ids: bool = False,
     container_type: Literal["TF_RECORD", "BAGZ"] = "TF_RECORD",
     variable_length: bool = False,
+    edge_features: bool = False,
 ):
   """Generates a set of graph samples in a tf record."""
   sample = generate_tf_graph_sample(
-      node_ids, edge_ids, variable_length=variable_length
+      node_ids,
+      edge_ids,
+      variable_length=variable_length,
+      edge_features=edge_features,
   )
   if container_type == "TF_RECORD":
     with tf.io.TFRecordWriter(path, options="GZIP") as writer:
@@ -1263,6 +1331,7 @@ def generate_in_memory_graph(
     variable_length: bool = True,
     bytes_feature: bool = True,
     if_spanner_graph: bool = False,
+    edge_features: bool = False,
 ) -> in_memory_graph_lib.InMemoryGraph:
   """Generates an in-memory graph.
 
@@ -1275,6 +1344,8 @@ def generate_in_memory_graph(
     bytes_feature: Generate the f1 bytes feature.
     if_spanner_graph: If true, memory graph is generated assuming it is coming
       from a Spanner graph.
+    edge_features: If true, adds the edge features "weight" and "kind" on "e1"
+      and "pair" on "e2".
 
   Returns:
     An in-memory graph.
@@ -1308,6 +1379,10 @@ def generate_in_memory_graph(
   if edge_ids:
     e1_features["#id"] = np.array([b"a", b"b"])
     e2_features["#id"] = np.array([b"A", b"B"])
+  if edge_features:
+    e1_features["weight"] = np.array([0.5, 1.5], dtype=np.float32)
+    e1_features["kind"] = np.array([3, 7], dtype=np.int64)
+    e2_features["pair"] = np.array([[1, 2], [3, 4]], dtype=np.int64)
 
   if if_spanner_graph:
     # Add source and target id features to the edge sets.
@@ -1344,6 +1419,7 @@ def generate_tf_in_memory_graph(
     num_nodes_as_tensor: bool,
     node_ids: bool = False,
     edge_ids: bool = False,
+    edge_features: bool = False,
 ) -> tf_in_memory_graph_lib.TFInMemoryGraph:
   """Generates a TF in-memory graph.
 
@@ -1357,6 +1433,8 @@ def generate_tf_in_memory_graph(
       keeps the natural representation of each feature i.e. dense tensors for
       the fixed-shape features and ragged tensors for the variable-length ones.
     num_nodes_as_tensor: If true, num_nodes is a tf.Tensor. Otherwise, an int.
+    edge_features: If true, adds the edge features "weight" and "kind" on "e1"
+      and "pair" on "e2".
 
   Returns:
     A TF in-memory graph.
@@ -1413,6 +1491,12 @@ def generate_tf_in_memory_graph(
   if edge_ids:
     e1_features["#id"] = _convert(tf.constant([b"a", b"b"], dtype=tf.string))
     e2_features["#id"] = _convert(tf.constant([b"A", b"B"], dtype=tf.string))
+  if edge_features:
+    e1_features["weight"] = _convert(tf.constant([0.5, 1.5], dtype=tf.float32))
+    e1_features["kind"] = _convert(tf.constant([3, 7], dtype=tf.int64))
+    e2_features["pair"] = _convert(
+        tf.constant([[1, 2], [3, 4]], dtype=tf.int64)
+    )
 
   num_nodes = tf.constant(2, dtype=tf.int32) if num_nodes_as_tensor else 2
 
@@ -1439,11 +1523,19 @@ def generate_tf_in_memory_graph(
 
 
 def generate_graph_pieces(
-    schema_node_ids: bool = True, schema_edge_ids: bool = True
+    schema_node_ids: bool = True,
+    schema_edge_ids: bool = True,
+    edge_features: bool = False,
 ) -> tuple[
     dict[str, list[Node]], dict[str, list[Edge]], schema_lib.GraphSchema
 ]:
   """Generates some node sets, edge sets and a schema.
+
+  Args:
+    schema_node_ids: If true, the schema has the "#id" features of the nodes.
+    schema_edge_ids: If true, the schema has the "#id" features of the edges.
+    edge_features: If true, adds the edge features "weight" and "kind" on "e1"
+      and "pair" on "e2".
 
   Returns:
     A tuple of (node sets, edge sets, schema).
@@ -1489,21 +1581,44 @@ def generate_graph_pieces(
       ],
   }
 
+  if edge_features:
+    e1_features = [
+        {
+            "weight": np.array(0.5, dtype=np.float32),
+            "kind": np.array(3, dtype=np.int64),
+        },
+        {
+            "weight": np.array(1.5, dtype=np.float32),
+            "kind": np.array(7, dtype=np.int64),
+        },
+    ]
+    e2_features = [
+        {"pair": np.array([1, 2], dtype=np.int64)},
+        {"pair": np.array([3, 4], dtype=np.int64)},
+    ]
+  else:
+    e1_features = [None, None]
+    e2_features = [None, None]
+
   edge_sets = {
       "e1": [
-          Edge(source=b"1", target=b"1"),
-          Edge(source=b"1", target=b"2"),
+          Edge(source=b"1", target=b"1", features=e1_features[0]),
+          Edge(source=b"1", target=b"2", features=e1_features[1]),
       ],
       "e2": [
-          Edge(source=b"a", target=1),
-          Edge(source=b"b", target=2),
+          Edge(source=b"a", target=1, features=e2_features[0]),
+          Edge(source=b"b", target=2, features=e2_features[1]),
       ],
   }
 
   return (
       node_sets,
       edge_sets,
-      generate_schema(node_ids=schema_node_ids, edge_ids=schema_edge_ids),
+      generate_schema(
+          node_ids=schema_node_ids,
+          edge_ids=schema_edge_ids,
+          edge_features=edge_features,
+      ),
   )
 
 

@@ -964,6 +964,173 @@ class BatchTest(absltest.TestCase):
           ),
       )
 
+  def test_merge_edge_features_with_and_without_padding(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32, shape=()
+                    ),
+                    "tag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES, shape=()
+                    ),
+                    "flag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL, shape=()
+                    ),
+                },
+            )
+        },
+    )
+    graph1 = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n1": in_memory_graph_lib.InMemoryNodeSet(num_nodes=2)},
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={
+                    "weight": np.array([1.5, 2.5], dtype=np.float32),
+                    "tag": np.array([b"a", b"bc"]),
+                    "flag": np.array([True, False], dtype=np.bool_),
+                },
+            )
+        },
+    )
+    graph2 = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n1": in_memory_graph_lib.InMemoryNodeSet(num_nodes=1)},
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [0]], dtype=np.int64),
+                features={
+                    "weight": np.array([3.5], dtype=np.float32),
+                    "tag": np.array([b"d"]),
+                    "flag": np.array([True], dtype=np.bool_),
+                },
+            )
+        },
+    )
+    merged, _ = merge_lib.GraphMerger(schema=schema, padding=None)(
+        [graph1, graph2]
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["weight"],
+        np.array([1.5, 2.5, 3.5], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["tag"],
+        np.array([b"a", b"bc", b"d"]),
+    )
+    np.testing.assert_array_equal(
+        merged.edge_sets["e1"].features["flag"],
+        np.array([True, False, True], dtype=np.bool_),
+    )
+
+    padding = padding_lib.Padding(
+        node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=5)},
+        edge_sets={"e1": padding_lib.EdgeSetPadding(num_edges=5)},
+    )
+    padded, _ = merge_lib.GraphMerger(schema=schema, padding=padding)(
+        [graph1, graph2]
+    )
+    np.testing.assert_array_equal(
+        padded.edge_sets["e1"].features["weight"],
+        np.array([1.5, 2.5, 3.5, 0.0, 0.0], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        padded.edge_sets["e1"].features["tag"],
+        np.array([b"a", b"bc", b"d", b"", b""]),
+    )
+    np.testing.assert_array_equal(
+        padded.edge_sets["e1"].features["flag"],
+        np.array([True, False, True, False, False], dtype=np.bool_),
+    )
+
+    graph_missing = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n1": in_memory_graph_lib.InMemoryNodeSet(num_nodes=1)},
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0], [0]], dtype=np.int64),
+                features={},
+            )
+        },
+    )
+    with self.assertRaises(KeyError):
+      merge_lib.GraphMerger(schema=schema, padding=None)([graph_missing])
+
+  def test_pad_graph_tensorflow_and_remove_padding_sentinels_edge_features(
+      self,
+  ):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32, shape=()
+                    ),
+                    "tag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BYTES, shape=()
+                    ),
+                },
+            )
+        },
+    )
+    padding = padding_lib.Padding(
+        node_sets={"n1": padding_lib.NodeSetPadding(num_nodes=4)},
+        edge_sets={"e1": padding_lib.EdgeSetPadding(num_edges=4)},
+    )
+    tf_graph = tf_in_memory_graph.TFInMemoryGraph(
+        node_sets={
+            "n1": tf_in_memory_graph.TFInMemoryNodeSet(
+                num_nodes=tf.constant(2, dtype=tf.int64), features={}
+            )
+        },
+        edge_sets={
+            "e1": tf_in_memory_graph.TFInMemoryEdgeSet(
+                adjacency=tf.constant([[0, 1], [1, 0]], dtype=tf.int64),
+                features={
+                    "weight": tf.constant([1.5, 2.5], dtype=tf.float32),
+                    "tag": tf.constant([b"a", b"b"]),
+                },
+            )
+        },
+    )
+
+    @tf.function(autograph=False)
+    def pad(graph):
+      return merge_lib.pad_graph_tensorflow(graph, schema, padding)
+
+    padded_tf = pad(tf_graph)
+    np.testing.assert_array_equal(
+        padded_tf.edge_sets["e1"].features["weight"].numpy(),
+        np.array([1.5, 2.5, 0.0, 0.0], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        padded_tf.edge_sets["e1"].features["tag"].numpy(),
+        np.array([b"a", b"b", b"", b""]),
+    )
+
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n1": in_memory_graph_lib.InMemoryNodeSet(num_nodes=2)},
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={
+                    "weight": np.array([1.5, 2.5], dtype=np.float32),
+                    "tag": np.array([b"a", b"b"]),
+                },
+            )
+        },
+    )
+    merger = merge_lib.GraphMerger(schema=schema, padding=padding)
+    padded_np, offsets = merger([graph])
+    unpadded = merge_lib.remove_padding_sentinels(padded_np, schema, offsets)
+    test_util.assert_are_equal(self, unpadded, graph)
+
 
 if __name__ == "__main__":
   absltest.main()

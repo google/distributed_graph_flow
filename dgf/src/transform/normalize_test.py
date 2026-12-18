@@ -1662,7 +1662,644 @@ class AutoNormalierTest(absltest.TestCase):
         self.input_stats,
         normalize_lib.AutoNormalizeConfig(keep_raw_features={("e1", "weight")}),
     )
-    self.assertIsNotNone(normalizer)
+    test_util.assert_are_equal(
+        self,
+        normalizer.output_schema().edge_sets["e1"].features,
+        {"weight": schema_util.float32_numerical(shape=())},
+    )
+
+  def _edge_features_schema(self) -> schema_lib.GraphSchema:
+    """Gets the schema of the test graph with edge features."""
+    schema = gen_test_graph.generate_schema(
+        semantic=True, variable_length=False, edge_features=True
+    )
+    del schema.node_sets["n2"].features["f4"]
+    return schema
+
+  def _add_edge_feature_stats(self):
+    """Adds the statistics of the edge features of the test graph."""
+    self.input_stats.edge_sets = {
+        "e1": statistics_lib.FeatureSetStatistics(
+            features={
+                "weight": statistics_lib.FeatureStatistics(
+                    count=2,
+                    minimum=0.5,
+                    maximum=1.5,
+                    dictionary={},
+                    quantiles=[0.5, 1.0, 1.5],
+                ),
+                "kind": statistics_lib.FeatureStatistics(
+                    count=2,
+                    minimum=3,
+                    maximum=7,
+                    dictionary={},
+                    quantiles=[],
+                ),
+            }
+        ),
+        "e2": statistics_lib.FeatureSetStatistics(
+            features={
+                "pair": statistics_lib.FeatureStatistics(
+                    count=4,
+                    minimum=1,
+                    maximum=4,
+                    dictionary={},
+                    quantiles=[1.0, 2.0, 3.0, 4.0],
+                ),
+            }
+        ),
+    }
+
+  def test_normalize_edge_features(self):
+    self._add_edge_feature_stats()
+    normalizer = normalize_lib.auto_normalize(
+        self._edge_features_schema(), self.input_stats
+    )
+
+    test_util.assert_are_equal(
+        self,
+        normalizer.output_schema().edge_sets,
+        {
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "weight_SOFT_QUANTILE": schema_util.float32_embedding(
+                        shape=()
+                    ),
+                    "kind": schema_util.int64_categorical(
+                        shape=None, num_categorical_values=8
+                    ),
+                },
+            ),
+            "e2": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={
+                    "pair_SOFT_QUANTILE": schema_util.float32_embedding(
+                        shape=(2,)
+                    ),
+                },
+            ),
+        },
+    )
+
+    graph = gen_test_graph.generate_in_memory_graph(
+        False, False, variable_length=False, edge_features=True
+    )
+    expected_features = {
+        "e1": {
+            "weight_SOFT_QUANTILE": np.array([-0.5, 0.5], dtype=np.float32),
+            "kind": np.array([3, 7]),
+        },
+        "e2": {
+            "pair_SOFT_QUANTILE": np.array(
+                [[-0.5, -1 / 6], [1 / 6, 0.5]], dtype=np.float32
+            ),
+        },
+    }
+    numpy_graph = normalizer.normalize_numpy(graph)
+    tf_graph = normalizer.normalize_tensorflow(tf_io.graph_to_tf_graph(graph))
+    jax_graph = normalizer.normalize_numpy_to_jax(graph)
+    for edgeset_name, expected in expected_features.items():
+      test_util.assert_are_equal(
+          self,
+          numpy_graph.edge_sets[edgeset_name].features,
+          expected,
+          abs_tol=1e-6,
+      )
+      test_util.assert_are_equal(
+          self,
+          {
+              name: value.numpy()
+              for name, value in tf_graph.edge_sets[
+                  edgeset_name
+              ].features.items()
+          },
+          expected,
+          abs_tol=1e-6,
+      )
+      test_util.assert_are_equal(
+          self,
+          {
+              name: np.asarray(value)
+              for name, value in jax_graph.edge_sets[
+                  edgeset_name
+              ].features.items()
+          },
+          expected,
+          abs_tol=1e-6,
+      )
+
+  def test_edge_features_without_stats_are_skipped(self):
+    normalizer = normalize_lib.auto_normalize(
+        self._edge_features_schema(), self.input_stats
+    )
+    test_util.assert_are_equal(
+        self,
+        normalizer.output_schema().edge_sets,
+        {
+            "e1": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+            "e2": schema_lib.EdgeSchema(source="n1", target="n2", features={}),
+        },
+    )
+
+  def test_normalize_graph_without_the_edge_features(self):
+    self._add_edge_feature_stats()
+    normalizer = normalize_lib.auto_normalize(
+        self._edge_features_schema(), self.input_stats
+    )
+
+    numpy_graph = normalizer.normalize_numpy(self.input_graph)
+    tf_graph = normalizer.normalize_tensorflow(
+        tf_io.graph_to_tf_graph(self.input_graph)
+    )
+    jax_graph = normalizer.normalize_numpy_to_jax(self.input_graph)
+    for edgeset_name in ["e1", "e2"]:
+      self.assertEmpty(numpy_graph.edge_sets[edgeset_name].features)
+      self.assertEmpty(tf_graph.edge_sets[edgeset_name].features)
+      self.assertEmpty(jax_graph.edge_sets[edgeset_name].features)
+
+  def test_edge_feature_with_missing_values_raises(self):
+    self._add_edge_feature_stats()
+    self.input_stats.edge_sets["e1"].features["weight"].num_nan = 1
+    with self.assertRaisesRegex(
+        ValueError, "Feature 'weight' in edge set 'e1' has 1 NaN"
+    ):
+      normalize_lib.auto_normalize(
+          self._edge_features_schema(), self.input_stats
+      )
+
+  def test_keep_raw_features_same_name_as_nodeset_and_execution(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "shared": schema_lib.NodeSchema(
+                features={"node_feat": schema_util.float32_numerical(shape=())}
+            )
+        },
+        edge_sets={
+            "shared": schema_lib.EdgeSchema(
+                source="shared",
+                target="shared",
+                features={
+                    "edge_raw": schema_util.float32_numerical(shape=()),
+                    "edge_mask": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.MASK,
+                        shape=(),
+                    ),
+                },
+            )
+        },
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            "shared": statistics_lib.FeatureSetStatistics(
+                features={
+                    "node_feat": statistics_lib.FeatureStatistics(
+                        count=2,
+                        minimum=0.0,
+                        maximum=1.0,
+                        quantiles=[0.0, 1.0],
+                    )
+                }
+            )
+        },
+        edge_sets={
+            "shared": statistics_lib.FeatureSetStatistics(
+                features={
+                    "edge_raw": statistics_lib.FeatureStatistics(
+                        count=2, minimum=2.5, maximum=4.5
+                    )
+                }
+            )
+        },
+    )
+    normalizer = normalize_lib.auto_normalize(
+        schema,
+        stats,
+        normalize_lib.AutoNormalizeConfig(
+            keep_raw_features={("shared", "edge_raw")}
+        ),
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={
+            "shared": in_memory_graph_lib.InMemoryNodeSet(
+                num_nodes=2,
+                features={"node_feat": np.array([0.0, 1.0], dtype=np.float32)},
+            )
+        },
+        edge_sets={
+            "shared": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={
+                    "edge_raw": np.array([2.5, 4.5], dtype=np.float32),
+                    "edge_mask": np.array([True, False], dtype=np.bool_),
+                },
+            )
+        },
+    )
+    normalized = normalizer.normalize_numpy(graph)
+    np.testing.assert_array_equal(
+        normalized.edge_sets["shared"].features["edge_raw"],
+        np.array([2.5, 4.5], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        normalized.edge_sets["shared"].features["edge_mask"],
+        np.array([True, False], dtype=np.bool_),
+    )
+
+  def test_edge_features_empty_edgeset_and_json_roundtrip(self):
+    self._add_edge_feature_stats()
+    # Keep stats only for e1.weight to test partial edge stats too.
+    del self.input_stats.edge_sets["e1"].features["kind"]
+    del self.input_stats.edge_sets["e2"]
+    normalizer = normalize_lib.auto_normalize(
+        self._edge_features_schema(), self.input_stats
+    )
+    self.assertEqual(
+        list(normalizer.output_schema().edge_sets["e1"].features),
+        ["weight_SOFT_QUANTILE"],
+    )
+    self.assertEqual(normalizer.output_schema().edge_sets["e2"].features, {})
+
+    restored_config = normalize_lib.GraphNormalizerConfig.from_json(  # pyrefly: ignore[missing-attribute]
+        normalizer.config.to_json()  # pyrefly: ignore[missing-attribute]
+    )
+    restored_normalizer = normalize_lib.GraphNormalizer(config=restored_config)
+
+    graph = gen_test_graph.generate_in_memory_graph(
+        False, False, variable_length=False, edge_features=True
+    )
+    graph.edge_sets["e1"] = in_memory_graph_lib.InMemoryEdgeSet(
+        adjacency=np.zeros((2, 0), dtype=np.int64),
+        features={
+            "weight": np.zeros((0,), dtype=np.float32),
+            "kind": np.zeros((0,), dtype=np.int64),
+        },
+    )
+    out_np = restored_normalizer.normalize_numpy(graph)
+    out_tf = restored_normalizer.normalize_tensorflow(
+        tf_io.graph_to_tf_graph(graph)
+    )
+    out_jax = restored_normalizer.normalize_numpy_to_jax(graph)
+    self.assertEqual(
+        out_np.edge_sets["e1"].features["weight_SOFT_QUANTILE"].shape, (0,)
+    )
+    self.assertEqual(
+        out_tf.edge_sets["e1"].features["weight_SOFT_QUANTILE"].shape, (0,)
+    )
+    self.assertEqual(
+        out_jax.edge_sets["e1"].features["weight_SOFT_QUANTILE"].shape, (0,)
+    )
+
+  def test_edge_features_bytes_bool_timestamp(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "tag": schema_util.bytes_categorical(shape=()),
+                    "flag": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.CATEGORICAL,
+                        shape=(),
+                    ),
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        shape=(),
+                    ),
+                },
+            )
+        },
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={"n1": statistics_lib.FeatureSetStatistics(features={})},
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "tag": statistics_lib.FeatureStatistics(
+                        count=2,
+                        dictionary={
+                            "a": statistics_lib.DictionaryItem(
+                                index=0, count=1
+                            ),
+                            "b": statistics_lib.DictionaryItem(
+                                index=1, count=1
+                            ),
+                        },
+                    ),
+                    "flag": statistics_lib.FeatureStatistics(count=2),
+                    "ts": statistics_lib.FeatureStatistics(
+                        count=2, minimum=10, maximum=20
+                    ),
+                }
+            )
+        },
+    )
+    normalizer = normalize_lib.auto_normalize(
+        schema,
+        stats,
+        normalize_lib.AutoNormalizeConfig(
+            categorical_one_hot=True,
+            categorical_one_hot_drop_if_binary=False,
+            timestamp_normalize=True,
+            has_seed_timestamps=True,
+            timedelta_embedding_dim=4,
+        ),
+    )
+    graph = in_memory_graph_lib.InMemoryGraph(
+        node_sets={"n1": in_memory_graph_lib.InMemoryNodeSet(num_nodes=2)},
+        edge_sets={
+            "e1": in_memory_graph_lib.InMemoryEdgeSet(
+                adjacency=np.array([[0, 1], [1, 0]], dtype=np.int64),
+                features={
+                    "tag": np.array([b"a", b"b"]),
+                    "flag": np.array([True, False], dtype=np.bool_),
+                    "ts": np.array([10, 20], dtype=np.int64),
+                },
+            )
+        },
+    )
+    seed_timestamps = {"e1": np.array([30, 30], dtype=np.int64)}
+    out_np = normalizer.normalize_numpy(graph, seed_timestamps=seed_timestamps)
+    out_tf = normalizer.normalize_tensorflow(
+        tf_io.graph_to_tf_graph(graph),
+        seed_timestamps={
+            "e1": tf.constant([30, 30], dtype=tf.int64),
+        },
+    )
+    out_jax = normalizer.normalize_numpy_to_jax(
+        graph, seed_timestamps=seed_timestamps
+    )
+    expected_tag = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    expected_flag = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    np.testing.assert_array_equal(
+        out_np.edge_sets["e1"].features["tag_INDEX_ONE_HOT"], expected_tag
+    )
+    np.testing.assert_array_equal(
+        out_tf.edge_sets["e1"].features["tag_INDEX_ONE_HOT"].numpy(),
+        expected_tag,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_jax.edge_sets["e1"].features["tag_INDEX_ONE_HOT"]),
+        expected_tag,
+    )
+    np.testing.assert_array_equal(
+        out_np.edge_sets["e1"].features["flag_ONE_HOT"], expected_flag
+    )
+    np.testing.assert_array_equal(
+        out_tf.edge_sets["e1"].features["flag_ONE_HOT"].numpy(), expected_flag
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_jax.edge_sets["e1"].features["flag_ONE_HOT"]),
+        expected_flag,
+    )
+    ref_sinusoid = normalize_lib.SinusoidTimedeltaNormalizer(
+        input_feature="ts",
+        output_feature_name="ts_SINUSOID",
+        output_shape=(4,),
+        embedding_dim=4,
+    )
+    expected_ts = ref_sinusoid.normalize_numpy(
+        np.array([20, 10], dtype=np.int64)
+    )["ts_SINUSOID"]
+    np.testing.assert_allclose(
+        out_np.edge_sets["e1"].features["ts_seed_delta_SINUSOID"],
+        expected_ts,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        out_np.edge_sets["e1"].features["ts_seed_delta_SINUSOID"],
+        out_tf.edge_sets["e1"].features["ts_seed_delta_SINUSOID"].numpy(),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_jax.edge_sets["e1"].features["ts_seed_delta_SINUSOID"]),
+        expected_ts,
+        atol=1e-5,
+    )
+
+  def test_edge_mask_feature_skipped_when_edge_stats_absent(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "val": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.FLOAT_32,
+                        semantic=schema_lib.FeatureSemantic.NUMERICAL,
+                        group="g1",
+                    ),
+                    "val_mask": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.BOOL,
+                        semantic=schema_lib.FeatureSemantic.MASK,
+                        group="g1",
+                    ),
+                },
+            )
+        },
+    )
+    empty_stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={"n1": statistics_lib.FeatureSetStatistics(features={})},
+        edge_sets={},
+    )
+    empty_norm = normalize_lib.auto_normalize(schema, empty_stats)
+    self.assertEqual(empty_norm.output_schema().edge_sets["e1"].features, {})
+
+    observed_stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={"n1": statistics_lib.FeatureSetStatistics(features={})},
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={
+                    "val": statistics_lib.FeatureStatistics(
+                        count=2,
+                        minimum=0.0,
+                        maximum=1.0,
+                        quantiles=[0.0, 1.0],
+                        mean=0.5,
+                    )
+                }
+            )
+        },
+    )
+    observed_norm = normalize_lib.auto_normalize(schema, observed_stats)
+    self.assertEqual(
+        set(observed_norm.output_schema().edge_sets["e1"].features),
+        {"val_SOFT_QUANTILE", "val_mask"},
+    )
+
+  def test_edge_creation_time_is_skipped(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={"n1": schema_lib.NodeSchema(features={})},
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n1",
+                features={
+                    "ts": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        is_creation_time=True,
+                    ),
+                    "ts_seq": schema_lib.FeatureSchema(
+                        format=schema_lib.FeatureFormat.INTEGER_64,
+                        semantic=schema_lib.FeatureSemantic.TIMESTAMP,
+                        shape=(4,),
+                        is_creation_time=True,
+                        is_timeseries=True,
+                        group="ts_seq",
+                    ),
+                },
+            )
+        },
+    )
+    ts_stats = statistics_lib.FeatureStatistics(
+        count=2,
+        minimum=10.0,
+        maximum=20.0,
+        quantiles=[10.0, 20.0],
+        mean=15.0,
+    )
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={"n1": statistics_lib.FeatureSetStatistics(features={})},
+        edge_sets={
+            "e1": statistics_lib.FeatureSetStatistics(
+                features={"ts": ts_stats, "ts_seq": ts_stats}
+            )
+        },
+    )
+    default_normalizer = normalize_lib.auto_normalize(schema, stats)
+    self.assertEqual(
+        default_normalizer.output_schema().edge_sets["e1"].features, {}
+    )
+    ts_normalizer = normalize_lib.auto_normalize(
+        schema,
+        stats,
+        normalize_lib.AutoNormalizeConfig(
+            timestamp_normalize=True, has_seed_timestamps=True
+        ),
+    )
+    out_features = ts_normalizer.output_schema().edge_sets["e1"].features
+    self.assertTrue(
+        any(
+            name.startswith("ts_") and not name.startswith("ts_seq_")
+            for name in out_features
+        )
+    )
+    self.assertTrue(any(name.startswith("ts_seq_") for name in out_features))
+
+  def test_auto_normalize_edge_creation_time_relative_to_seed(self):
+    graph, schema = gen_test_graph.generate_temporal_in_memory_graph(False)
+    stats = statistics_lib.GraphFeatureStatistics(
+        node_sets={
+            nodeset_name: statistics_lib.FeatureSetStatistics(
+                features={
+                    feature_name: statistics_lib.FeatureStatistics(count=1)
+                    for feature_name in nodeset_schema.features
+                }
+            )
+            for nodeset_name, nodeset_schema in schema.node_sets.items()
+        },
+        edge_sets={
+            edgeset_name: statistics_lib.FeatureSetStatistics(
+                features={
+                    feature_name: statistics_lib.FeatureStatistics(count=1)
+                    for feature_name in edgeset_schema.features
+                }
+            )
+            for edgeset_name, edgeset_schema in schema.edge_sets.items()
+        },
+    )
+    normalizer = normalize_lib.auto_normalize(
+        schema,
+        stats,
+        config=normalize_lib.AutoNormalizeConfig(
+            timestamp_normalize=True,
+            calendar_normalize=True,
+            has_seed_timestamps=True,
+        ),
+    )
+    self.assertIn("seed_timestamps", normalizer.accepted_kwargs)
+    out_edge_schema = normalizer.output_schema().edge_sets["e1"].features
+    self.assertIn("timestamp_seed_delta_SINUSOID", out_edge_schema)
+    self.assertIn("timestamp_hour_CALENDAR", out_edge_schema)
+
+    seed_timestamps = {
+        nodeset_name: np.full(
+            graph.node_sets[nodeset_name].num_nodes, 500, dtype=np.int64
+        )
+        for nodeset_name in schema.node_sets
+    }
+    for edgeset_name in schema.edge_sets:
+      seed_timestamps[edgeset_name] = np.full(
+          graph.edge_sets[edgeset_name].num_edges(), 500, dtype=np.int64
+      )
+    norm_graph = normalizer.normalize_numpy(
+        graph, seed_timestamps=seed_timestamps
+    )
+    embedding = norm_graph.edge_sets["e1"].features[
+        "timestamp_seed_delta_SINUSOID"
+    ]
+    self.assertEqual(embedding.shape[0], graph.edge_sets["e1"].num_edges())
+    self.assertTrue(np.all(np.isfinite(embedding)))
+
+    # Exact parity with direct Timedelta + SinusoidTimedelta normalizers and TF.
+    timedelta_normalizer = normalize_lib.TimedeltaNormalizer.create(
+        feature_name="timestamp",
+        input_schema=schema.edge_sets["e1"].features["timestamp"],
+    )
+    timedelta_out = timedelta_normalizer.normalize_numpy(
+        graph.edge_sets["e1"].features["timestamp"],
+        seed_timestamps=seed_timestamps["e1"],
+    )["timestamp_seed_delta"]
+    sinusoid_normalizer = normalize_lib.SinusoidTimedeltaNormalizer.create(
+        feature_name="timestamp_seed_delta",
+        input_schema=timedelta_normalizer.output_schema()[
+            "timestamp_seed_delta"
+        ],
+    )
+    expected_embedding = sinusoid_normalizer.normalize_numpy(timedelta_out)[
+        "timestamp_seed_delta_SINUSOID"
+    ]
+    np.testing.assert_allclose(embedding, expected_embedding, atol=1e-6)
+
+    tf_graph = tf_io.graph_to_tf_graph(graph, schema)
+    tf_seed_timestamps = {
+        key: tf.constant(value) for key, value in seed_timestamps.items()
+    }
+    tf_norm_graph = normalizer.normalize_tensorflow(
+        tf_graph, seed_timestamps=tf_seed_timestamps
+    )
+    np.testing.assert_allclose(
+        tf_norm_graph.edge_sets["e1"]
+        .features["timestamp_seed_delta_SINUSOID"]
+        .numpy(),
+        embedding,
+        atol=1e-5,
+    )
+
+    # Without seed timestamps, creation time uses calendar encoding only.
+    no_seed_normalizer = normalize_lib.auto_normalize(
+        schema,
+        stats,
+        config=normalize_lib.AutoNormalizeConfig(
+            timestamp_normalize=True,
+            calendar_normalize=True,
+            has_seed_timestamps=False,
+        ),
+    )
+    self.assertNotIn("seed_timestamps", no_seed_normalizer.accepted_kwargs)
+    no_seed_edge_schema = (
+        no_seed_normalizer.output_schema().edge_sets["e1"].features
+    )
+    self.assertNotIn("timestamp_seed_delta_SINUSOID", no_seed_edge_schema)
+    self.assertIn("timestamp_hour_CALENDAR", no_seed_edge_schema)
 
   def test_keep_raw_features_invalid_set_raises(self):
     """A tuple with a non-existent set raises ValueError."""
@@ -1741,6 +2378,24 @@ Edge Sets:
     (No normalizers)
 """
     self.assertEqual(output, expected_output)
+
+  def test_nice_print_edge_features(self):
+    self._add_edge_feature_stats()
+    normalizer = normalize_lib.auto_normalize(
+        self._edge_features_schema(), self.input_stats
+    )
+    output = normalizer.config.nice_print(return_output=True)
+    self.assertEndsWith(
+        output,
+        """Edge Sets:
+  e1: (Source: n1, Target: n1)
+    - kind: IdentityNormalizer
+    - weight: SoftQuantileNormalizer
+
+  e2: (Source: n1, Target: n2)
+    - pair: SoftQuantileNormalizer
+""",
+    )
 
   def test_auto_normalize_timedelta(self):
     schema = schema_lib.GraphSchema(

@@ -18,10 +18,13 @@ import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dgf.src.data import in_memory_graph
+from dgf.src.data import schema as schema_lib
 from dgf.src.learning.ten_lines import analyze
 from dgf.src.learning.ten_lines import node_prediction_train
 from dgf.src.transform import perturb
 from dgf.src.util import gen_test_graph
+from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import jax
 import numpy as np
@@ -273,6 +276,173 @@ class AnalyzeNodeModelTest(parameterized.TestCase):
     self.assertEqual(analysis.task_type, "NODE_REGRESSION")
     self.assertEqual(analysis.metric_name, "rmse")
     self.assertIn("Δ RMSE", analysis.html())
+
+  def test_edge_feature_importance(self):
+    rng = np.random.default_rng(7)
+    num_nodes = 120
+    labels = (np.arange(num_nodes) % 2).astype(np.int64)
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "N": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "label": schema_util.int64_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "E": schema_lib.EdgeSchema(
+                source="N",
+                target="N",
+                features={
+                    "signal": schema_util.float32_numerical(shape=()),
+                    "noise": schema_util.float32_numerical(shape=()),
+                },
+            ),
+        },
+    )
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets={
+            "N": in_memory_graph.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={
+                    "f": rng.normal(size=num_nodes).astype(np.float32),
+                    "label": labels,
+                },
+            ),
+        },
+        edge_sets={
+            "E": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.stack([
+                    np.arange(num_nodes, dtype=np.int64),
+                    (np.arange(num_nodes, dtype=np.int64) + 1) % num_nodes,
+                ]),
+                features={
+                    "signal": np.where(labels == 1, 1.0, -1.0).astype(
+                        np.float32
+                    ),
+                    "noise": rng.normal(size=num_nodes).astype(np.float32),
+                },
+            ),
+        },
+    )
+    model = node_prediction_train.train_node_model(
+        graph,
+        schema,
+        target_nodeset="N",
+        target_column="label",
+        num_train_steps=80,
+        batch_size=16,
+        num_sampling_hops=1,
+        sampling_width=4,
+        num_layers=1,
+        node_embedding_dim=16,
+        dropout=0.0,
+        verbose=0,
+    )
+    analysis = analyze.analyze_node_model(
+        model,
+        graph,
+        analyze.AnalyzeOptions(num_seed_nodes=100, verbose=0),
+    )
+    features = {item.name: item for item in analysis.features}
+    self.assertIn("E.signal", features)
+    self.assertIn("E.noise", features)
+    self.assertEqual(
+        features["E.signal"].category, analyze.ImportanceCategory.EDGE_FEATURE
+    )
+    self.assertGreater(
+        features["E.signal"].delta_loss, features["E.noise"].delta_loss
+    )
+    self.assertGreater(features["E.signal"].gradient_importance or 0.0, 0.0)
+
+  def test_temporal_edge_creation_time_skipped_from_perturbations(self):
+    rng = np.random.default_rng(13)
+    num_nodes = 40
+    labels = rng.integers(0, 2, size=num_nodes, dtype=np.int32)
+    node_timestamps = np.arange(100, 100 + num_nodes, dtype=np.int64)
+    edge_timestamps = np.arange(50, 50 + num_nodes, dtype=np.int64)
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "N": schema_lib.NodeSchema(
+                features={
+                    "f": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                    "label": schema_util.int32_categorical(
+                        num_categorical_values=2
+                    ),
+                }
+            ),
+        },
+        edge_sets={
+            "E": schema_lib.EdgeSchema(
+                source="N",
+                target="N",
+                features={
+                    "signal": schema_util.float32_numerical(shape=()),
+                    "ts": schema_util.creation_time(),
+                },
+            ),
+        },
+    )
+    graph = in_memory_graph.InMemoryGraph(
+        node_sets={
+            "N": in_memory_graph.InMemoryNodeSet(
+                num_nodes=num_nodes,
+                features={
+                    "f": rng.normal(size=num_nodes).astype(np.float32),
+                    "ts": node_timestamps,
+                    "label": labels,
+                },
+            ),
+        },
+        edge_sets={
+            "E": in_memory_graph.InMemoryEdgeSet(
+                adjacency=np.stack([
+                    np.arange(num_nodes, dtype=np.int64),
+                    (np.arange(num_nodes, dtype=np.int64) + 1) % num_nodes,
+                ]),
+                features={
+                    "signal": np.where(labels == 1, 1.0, -1.0).astype(
+                        np.float32
+                    ),
+                    "ts": edge_timestamps,
+                },
+            ),
+        },
+    )
+    model = node_prediction_train.train_node_model(
+        graph,
+        schema,
+        target_nodeset="N",
+        target_column="label",
+        time_aware=True,
+        num_train_steps=10,
+        batch_size=8,
+        num_sampling_hops=1,
+        sampling_width=4,
+        num_layers=1,
+        node_embedding_dim=8,
+        verbose=0,
+        fast_compile=True,
+    )
+    analysis = analyze.analyze_node_model(
+        model,
+        graph,
+        analyze.AnalyzeOptions(num_seed_nodes=20, verbose=0),
+    )
+    self.assertIn(
+        "ts_seed_delta_SINUSOID",
+        model._get_live().normalizer.output_schema().edge_sets["E"].features,
+    )
+    feature_names = {item.name for item in analysis.features}
+    self.assertIn("E.signal", feature_names)
+    self.assertNotIn("E.ts", feature_names)
+    self.assertNotIn("N.ts", feature_names)
+    signal_item = {item.name: item for item in analysis.features}["E.signal"]
+    self.assertGreater(signal_item.gradient_importance or 0.0, 0.0)
 
 
 if __name__ == "__main__":

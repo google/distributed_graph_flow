@@ -24,8 +24,9 @@ The main layers are:
     TimeseriesCNNEncoder and concatenated into the final representation.
   - EmbedFeatureGroups: Embeds static features and timeseries sequence groups,
     producing named embedding and mask feature arrays alongside their schemas.
-  - EmbedGraph: Applies EmbedFeatureSet to all node sets within a graph,
-    producing a graph with embedded node features.
+  - EmbedGraph: Applies EmbedFeatureSet to all node sets and to edge sets with
+    features within a graph, producing a graph with embedded node and edge
+    features.
 
 
 All the layers follow the 3 steps:
@@ -989,14 +990,29 @@ class EmbedGraphConfig(common.ArchitectureProvider):
               )
           }
       )
-    return schema_lib.GraphSchema(
-        node_sets=node_sets,
-        edge_sets=schema.edge_sets,
-    )
+    edge_sets = {}
+    for edgeset_name, edgeset_schema in schema.edge_sets.items():
+      feature_schema = self.feature_embedder.output_schema(
+          edgeset_schema.features
+      )
+      if feature_schema is None:
+        # Edge sets without features to embed are not modified.
+        edge_sets[edgeset_name] = edgeset_schema
+      else:
+        edge_sets[edgeset_name] = schema_lib.EdgeSchema(
+            source=edgeset_schema.source,
+            target=edgeset_schema.target,
+            features={"embedding": feature_schema},
+        )
+    return schema_lib.GraphSchema(node_sets=node_sets, edge_sets=edge_sets)
 
 
 class EmbedGraph(nn.Module):
   """Computes a fixed sized dense embedding for all the features in a graph.
+
+  The features of each node set are replaced by a single "embedding" feature.
+  The same applies to the edge sets with features. The edge sets without
+  features to embed are not modified.
 
   Attributes:
     config: The configuration for this layer.
@@ -1044,7 +1060,25 @@ class EmbedGraph(nn.Module):
           num_nodes=num_nodes,
           features={"embedding": embedding},
       )
+
+    new_edgesets = dict(graph.edge_sets)
+    for edgeset_name, edgeset_schema in self.schema.edge_sets.items():
+      if (
+          self.config.feature_embedder.output_schema(edgeset_schema.features)
+          is None
+      ):
+        # Edge sets without features to embed keep their original state and
+        # create no submodule.
+        continue
+      feature_embedder = self.config.feature_embedder.make(
+          edgeset_schema.features, name=f"edge_set_{edgeset_name}"
+      )
+      edge_set = graph.edge_sets[edgeset_name]
+      embedding = feature_embedder(edge_set.features, training=training)
+      assert embedding is not None
+      new_edgesets[edgeset_name] = jax_in_memory_graph.JaxInMemoryEdgeSet(
+          adjacency=edge_set.adjacency, features={"embedding": embedding}
+      )
     return jax_in_memory_graph.JaxInMemoryGraph(
-        node_sets=new_nodesets,
-        edge_sets=graph.edge_sets,
+        node_sets=new_nodesets, edge_sets=new_edgesets
     )

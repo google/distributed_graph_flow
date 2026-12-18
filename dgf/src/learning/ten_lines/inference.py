@@ -14,7 +14,7 @@
 
 """Shared batched subgraph sampling and normalization helpers for inference."""
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 import dataclasses
 
 from dgf.src.data import in_memory_graph
@@ -36,6 +36,7 @@ import tqdm
 
 PREDICT_PREFETCH_SIZE = 2
 _HOST_COLLECT_FLUSH_BATCHES = 32
+_RAW_CREATION_TIME_FEATURE = "#raw_creation_time"
 
 
 def pad_seed_offsets(offsets: np.ndarray, padded_size: int) -> jax.Array:
@@ -53,7 +54,6 @@ def should_cache_normalized_features(
     schema: schema_lib.GraphSchema,
     *,
     normalizers: Sequence[normalize_lib.GraphNormalizer],
-    normalized_schemas: Sequence[schema_lib.GraphSchema],
     padded_nodes_per_batch: int,
     batch_size: int,
     num_examples: int,
@@ -67,10 +67,11 @@ def should_cache_normalized_features(
   has_temporal_node_timestamps = temporal_sampling and bool(
       temporal_util.nodeset_timestamp_features(schema)
   )
-  has_temporal_edge_features = temporal_sampling and any(
-      edgeset_schema.features
-      for normalized_schema in normalized_schemas
-      for edgeset_schema in normalized_schema.edge_sets.values()
+  has_empty_edgeset_with_features = any(
+      not graph.edge_sets[edgeset_name].num_edges()
+      for normalizer in normalizers
+      for edgeset_name, edgeset_schema in normalizer.output_schema().edge_sets.items()
+      if edgeset_schema.features
   )
   if (
       num_examples <= batch_size
@@ -79,15 +80,15 @@ def should_cache_normalized_features(
           for normalizer in normalizers
       )
       or has_temporal_node_timestamps
-      or has_temporal_edge_features
+      or has_empty_edgeset_with_features
       or temporal_util.schema_has_timeseries_features(schema)
       or any(
           not graph.node_sets[nodeset_name].num_nodes
           for nodeset_name in schema.node_sets
       )
   ):
-    # Pre-normalizing is either invalid (seed-relative or temporal edge/node
-    # features, or empty node sets) or slower than per-batch normalization.
+    # Pre-normalizing is either invalid (seed-relative or temporal node
+    # features, or empty sets) or slower than per-batch normalization.
     return False
   num_graph_nodes = sum(
       graph.node_sets[nodeset_name].num_nodes or 0
@@ -110,23 +111,34 @@ def prepare_prenormalized_graph(
   if not temporal_sampling:
     return norm_graph, normalized_schema
 
-  # Attach only raw creation timestamps so temporal filtering works without
-  # leaking other unnormalized edge features into sampled batches.
+  # Keep normalized edge features and attach raw creation timestamps under a
+  # dedicated internal key so temporal filtering works without colliding with
+  # normalized features.
   edgeset_ts_features = temporal_util.edgeset_timestamp_features(
       sampling_schema
   )
   temporal_edge_sets = {}
   temporal_edge_schemas = {}
   for edgeset_name, edgeset_schema in sampling_schema.edge_sets.items():
+    norm_edge_set = norm_graph.edge_sets[edgeset_name]
+    norm_edge_schema = normalized_schema.edge_sets[edgeset_name]
+    edge_features = dict(norm_edge_set.features)
+    schema_features = dict(norm_edge_schema.features)
     ts_feature = edgeset_ts_features.get(edgeset_name)
     if ts_feature is not None:
-      edge_features = {
-          ts_feature: graph.edge_sets[edgeset_name].features[ts_feature]
-      }
-      schema_features = {ts_feature: edgeset_schema.features[ts_feature]}
-    else:
-      edge_features = {}
-      schema_features = {}
+      already_raw_creation_time = (
+          ts_feature in schema_features
+          and schema_features[ts_feature].is_creation_time
+      )
+      if not already_raw_creation_time:
+        # Preserve raw timestamps for temporal filtering alongside normalized
+        # edge features.
+        edge_features[_RAW_CREATION_TIME_FEATURE] = graph.edge_sets[
+            edgeset_name
+        ].features[ts_feature]
+        schema_features[_RAW_CREATION_TIME_FEATURE] = edgeset_schema.features[
+            ts_feature
+        ]
     temporal_edge_sets[edgeset_name] = in_memory_graph.InMemoryEdgeSet(
         adjacency=graph.edge_sets[edgeset_name].adjacency,
         features=edge_features,
@@ -346,12 +358,27 @@ def sample_normalized_sub_batches(
   ):
     sub_seed_idxs = seed_node_idxs[sub_slice]
     if is_normalized:
-      if temporal_sampling:
-        # Drop raw creation timestamps attached solely for temporal sampling.
+      if temporal_sampling and any(
+          _RAW_CREATION_TIME_FEATURE in edge_set.features
+          for edge_set in merged_graph.edge_sets.values()
+      ):
+        # Drop only the internal raw creation timestamps attached for temporal
+        # filtering while preserving normalized edge features.
         normalized_graph = dataclasses.replace(
             merged_graph,
             edge_sets={
-                name: dataclasses.replace(edge_set, features={})
+                name: (
+                    dataclasses.replace(
+                        edge_set,
+                        features={
+                            feature_name: feature_value
+                            for feature_name, feature_value in edge_set.features.items()
+                            if feature_name != _RAW_CREATION_TIME_FEATURE
+                        },
+                    )
+                    if _RAW_CREATION_TIME_FEATURE in edge_set.features
+                    else edge_set
+                )
                 for name, edge_set in merged_graph.edge_sets.items()
             },
         )
@@ -404,6 +431,7 @@ def generate_normalized_batches(
     is_normalized: bool = False,
     seed_timestamps: np.ndarray | None = None,
     padded_seed_count: int | None = None,
+    strict_causal_edgesets: Collection[str] | None = None,
 ) -> Iterator[NormalizedBatch]:
   """Samples, merges, and normalizes sub-batches from an InMemoryGraph.
 
@@ -433,6 +461,8 @@ def generate_normalized_batches(
       and temporal_sampling is True, timestamps are read from the target nodeset
       creation time feature.
     padded_seed_count: Optional static length to pad JAX seed offsets to.
+    strict_causal_edgesets: Optional edge sets filtered strictly before
+      seed_timestamps without shifting their returned feature values.
 
   Yields:
     NormalizedBatch instances in seed-node order.
@@ -472,6 +502,7 @@ def generate_normalized_batches(
       batch_size=batch_size,
       padding=padding,
       seed=random_seed,
+      strict_causal_edgesets=strict_causal_edgesets,
   )
 
   batch_indices_generator = util.batch_indices_generator(
