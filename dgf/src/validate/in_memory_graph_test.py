@@ -131,6 +131,77 @@ class InMemoryGraphTest(absltest.TestCase):
         ],
     )
 
+  def test_valid_edge_features(self):
+    graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        node_ids=True, edge_ids=True, semantic=True, edge_features=True
+    )
+    issues = in_memory_graph_validate_lib.issues(graph, schema)
+    self.assertEqual(issues, [])
+
+  def test_wrong_number_of_edge_feature_values(self):
+    graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        node_ids=True, edge_ids=True, semantic=True, edge_features=True
+    )
+    # "e1" has two edges.
+    graph.edge_sets["e1"].features["weight"] = np.array(
+        [0.5, 1.5, 2.5], dtype=np.float32
+    )
+    issues = in_memory_graph_validate_lib.issues(graph, schema)
+    self.assertEqual(
+        issues,
+        [
+            Issue.error(
+                "The edgeset 'e1' has feature 'weight' with shape (3,), but"
+                " expected the first dimension to be equal to the number of"
+                " edges (2)."
+            )
+        ],
+    )
+
+  def test_zero_dim_edge_feature_array(self):
+    graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        node_ids=True, edge_ids=True, semantic=True, edge_features=True
+    )
+    graph.edge_sets["e1"].features["weight"] = np.array(0.5, dtype=np.float32)
+    issues = in_memory_graph_validate_lib.issues(graph, schema)
+    self.assertEqual(
+        issues,
+        [
+            Issue.error(
+                "The feature 'weight' in edgeset 'e1' has shape (), but the"
+                " schema expects a shape compatible with () (i.e., one more"
+                " dimension)."
+            )
+        ],
+    )
+
+  def test_empty_edgeset_with_edge_features(self):
+    graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    schema = gen_test_graph.generate_schema(
+        node_ids=True, edge_ids=True, semantic=True, edge_features=True
+    )
+    graph.edge_sets["e1"] = in_memory_graph_lib.InMemoryEdgeSet(
+        adjacency=np.zeros((2, 0), dtype=np.int64),
+        features={
+            "#id": np.zeros((0,), dtype="|S1"),
+            "weight": np.zeros((0,), dtype=np.float32),
+            "kind": np.zeros((0,), dtype=np.int64),
+        },
+    )
+    issues = in_memory_graph_validate_lib.issues(graph, schema)
+    self.assertEqual(issues, [])
+
   def test_non_existing_source(self):
     graph, schema = valid_graph()
     schema.edge_sets["e1"].source = "non_existing"

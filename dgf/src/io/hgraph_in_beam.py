@@ -234,7 +234,6 @@ class ReadFromHGraph(PTransform):
 
         edge_sets[edgeset_name] = filtered_edges
 
-    # TODO(gbm): Add support for edge features.
     # TODO(gbm): Add support for edge weights.
     return distributed_graph.Graph(
         schema=schema,
