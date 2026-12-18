@@ -34,6 +34,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.data import statistics as statistics_lib
 from dgf.src.generate import edge_neighbor_generator as edge_neighbor_generator_lib
 from dgf.src.io import jax as jax_lib
+from dgf.src.learning.ten_lines import dataset as dataset_lib
 from dgf.src.learning.ten_lines import node_prediction_dataset as node_prediction_dataset_lib
 from dgf.src.sampling import config as sampling_config_lib
 from dgf.src.sampling import in_memory_sampler as in_memory_sampler_lib
@@ -147,12 +148,12 @@ def sampling_schema(
   return schema
 
 
-def _shares_node_features(
+def _shares_features(
     first_graph: in_memory_graph_lib.InMemoryGraph,
     second_graph: in_memory_graph_lib.InMemoryGraph,
     schema: schema_lib.GraphSchema,
 ) -> bool:
-  """Returns True if both graphs share identical node-set feature buffers."""
+  """Returns True if both graphs share identical feature buffers."""
   if first_graph is second_graph:
     return True
   for nodeset_name, nodeset_schema in schema.node_sets.items():
@@ -164,6 +165,19 @@ def _shares_node_features(
       if (
           first_nodeset.features[feature_name]
           is not second_nodeset.features[feature_name]
+      ):
+        return False
+  for edgeset_name, edgeset_schema in schema.edge_sets.items():
+    if not edgeset_schema.features:
+      continue
+    first_edgeset = first_graph.edge_sets[edgeset_name]
+    second_edgeset = second_graph.edge_sets[edgeset_name]
+    if first_edgeset.num_edges() != second_edgeset.num_edges():
+      return False
+    for feature_name in edgeset_schema.features:
+      if (
+          first_edgeset.features[feature_name]
+          is not second_edgeset.features[feature_name]
       ):
         return False
   return True
@@ -340,6 +354,29 @@ class GNNLinkDatasetPreparator:
     """Number of nodes in the seed nodeset."""
     return self.get_live().num_edges_in_seed_edgeset
 
+  def _compute_cache_plans(
+      self,
+      source_normalizer: normalize_lib.GraphNormalizer,
+      target_normalizer: normalize_lib.GraphNormalizer,
+  ) -> tuple[
+      dataset_lib.NormalizedFeatureCachePlan,
+      dataset_lib.NormalizedFeatureCachePlan,
+  ]:
+    """Computes normalized feature cache plans for source and target towers."""
+    source_plan = dataset_lib.compute_normalized_feature_cache_plan(
+        self.graph,
+        self.schema,
+        source_normalizer,
+        has_sample_preprocessing=False,
+    )
+    target_plan = dataset_lib.compute_normalized_feature_cache_plan(
+        self.graph,
+        self.schema,
+        target_normalizer,
+        has_sample_preprocessing=False,
+    )
+    return source_plan, target_plan
+
   def prepare_from_existing_one(self, other: "GNNLinkDatasetPreparator"):
     """Pre-compute data (same as "prepare") but with an already computed cache.
 
@@ -354,20 +391,12 @@ class GNNLinkDatasetPreparator:
     """
     other_live = other.get_live()
 
-    # If the normalizer requires seed_timestamps or the schema has timeseries
-    # features, we cannot cache the normalized features because the
-    # normalization depends on the seed timestamps.
-    has_empty_nodeset = any(
-        not self.graph.node_sets[nodeset_name].num_nodes
-        for nodeset_name in self.schema.node_sets
+    source_cache_plan, target_cache_plan = self._compute_cache_plans(
+        other_live.source_normalizer, other_live.target_normalizer
     )
-    cannot_cache_normalized_features = (
-        "seed_timestamps" in other_live.source_normalizer.accepted_kwargs
-        or "seed_timestamps" in other_live.target_normalizer.accepted_kwargs
-        or temporal_util.schema_has_timeseries_features(self.schema)
-        or has_empty_nodeset
-    )
-    if self.cache_normalized_features and cannot_cache_normalized_features:
+    if self.cache_normalized_features and not (
+        source_cache_plan.can_cache and target_cache_plan.can_cache
+    ):
       self.cache_normalized_features = False
 
     sampling_schema = self._sampling_schema()
@@ -376,18 +405,20 @@ class GNNLinkDatasetPreparator:
     # TODO(gbm): Don't instantiate a new sampler if this is using the same data
     # as the "other" preparator.
 
-    return_features = not self.cache_normalized_features
-    return_node_idxs = self.cache_normalized_features
     sampler_graph = self._sampler_graph()
-
     source_sampler = in_memory_sampler_lib.create_sampler(
         graph=sampler_graph,
         plan=other_live.source_sampling_plan,
         schema=sampling_schema,
         batch_size=self.batch_size,
         edgeset_to_mask=edgeset_to_mask,
-        return_features=return_features,
-        return_node_idxs=return_node_idxs,
+        return_features=not self.cache_normalized_features,
+        return_node_idxs=self.cache_normalized_features,
+        return_edge_idxs=(
+            source_cache_plan.cached_edge_sets
+            if self.cache_normalized_features
+            else False
+        ),
     )
     target_sampler = in_memory_sampler_lib.create_sampler(
         graph=sampler_graph,
@@ -395,8 +426,13 @@ class GNNLinkDatasetPreparator:
         schema=sampling_schema,
         batch_size=self.batch_size * self.num_negative_nodes,
         edgeset_to_mask=edgeset_to_mask,
-        return_features=return_features,
-        return_node_idxs=return_node_idxs,
+        return_features=not self.cache_normalized_features,
+        return_node_idxs=self.cache_normalized_features,
+        return_edge_idxs=(
+            target_cache_plan.cached_edge_sets
+            if self.cache_normalized_features
+            else False
+        ),
     )
 
     self.live = LiveData(
@@ -418,8 +454,8 @@ class GNNLinkDatasetPreparator:
     )
 
     if self.cache_normalized_features:
-      if other.cache_normalized_features and _shares_node_features(
-          self.graph, other.graph, self.schema
+      if other.cache_normalized_features and _shares_features(
+          self.graph, other.graph, sampling_schema
       ):
         self.cache_normalized_features_device = (
             other.cache_normalized_features_device
@@ -975,20 +1011,12 @@ class GNNLinkDatasetPreparator:
           config=self.auto_normalize_config,
       )
 
-    # If the normalizer requires seed_timestamps or the schema has timeseries
-    # features, we cannot cache the normalized features because the
-    # normalization depends on the seed timestamps.
-    has_empty_nodeset = any(
-        not self.graph.node_sets[nodeset_name].num_nodes
-        for nodeset_name in self.schema.node_sets
+    source_cache_plan, target_cache_plan = self._compute_cache_plans(
+        source_normalizer, target_normalizer
     )
-    cannot_cache_normalized_features = (
-        "seed_timestamps" in source_normalizer.accepted_kwargs
-        or "seed_timestamps" in target_normalizer.accepted_kwargs
-        or temporal_util.schema_has_timeseries_features(self.schema)
-        or has_empty_nodeset
-    )
-    if self.cache_normalized_features and cannot_cache_normalized_features:
+    if self.cache_normalized_features and not (
+        source_cache_plan.can_cache and target_cache_plan.can_cache
+    ):
       self.cache_normalized_features = False
 
     self.live = LiveData(
@@ -1010,12 +1038,16 @@ class GNNLinkDatasetPreparator:
     )
 
     if self.cache_normalized_features:
-      # Configure samplers to return node idxs only.
+      # Configure samplers to return node idxs and cached edge-set idxs only.
       source_sampler.set_return_options(
-          return_features=False, return_node_idxs=True
+          return_features=False,
+          return_node_idxs=True,
+          return_edge_idxs=source_cache_plan.cached_edge_sets,
       )
       target_sampler.set_return_options(
-          return_features=False, return_node_idxs=True
+          return_features=False,
+          return_node_idxs=True,
+          return_edge_idxs=target_cache_plan.cached_edge_sets,
       )
       self._populate_normalized_feature_cache(
           self.live, source_normalizer, target_normalizer

@@ -1094,7 +1094,7 @@ def train_node_model(
       if verbose >= 1:
         log.info("Final model evaluation")
       valid_dataset.get_live().sample_generator.set_sampler_returns_node_idxs_only(
-          False
+          False, edge_idx_sets=frozenset()
       )
       model.data().final_evaluation = model.evaluate_generator(
           valid_dataset.get_live().sample_generator.single_iterator()

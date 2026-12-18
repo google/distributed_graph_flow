@@ -24,6 +24,7 @@ from dgf.src.data import schema as schema_lib
 from dgf.src.io import hgraph_in_beam
 from dgf.src.util import gen_test_graph
 from dgf.src.util import test_util
+import numpy as np
 
 test_util.disable_diff_truncation()
 
@@ -86,6 +87,82 @@ class ReverseEdgesTest(absltest.TestCase):
                 ),
             },
         )
+
+  def test_reverse_edges_keeps_edge_features(self):
+    node_sets, edge_sets, schema = gen_test_graph.generate_graph_pieces(
+        edge_features=True
+    )
+
+    with test_pipeline.TestPipeline() as p:
+      graph = distributed_graph.heterogeneous_graph_from_pieces(
+          p,
+          schema,
+          node_sets,
+          edge_sets,
+          edge_format=distributed_graph.EdgeFormat.FLAT,
+      )
+      reversed_graph = reverse_edges_lib.reverse_edges(graph)
+
+      util.assert_that(
+          reversed_graph.edge_sets["e1"],
+          util.equal_to(
+              [
+                  distributed_graph.Edge(
+                      source=b"1",
+                      target=b"1",
+                      features={
+                          "weight": np.array(0.5, dtype=np.float32),
+                          "kind": np.array(3, dtype=np.int64),
+                      },
+                  ),
+                  distributed_graph.Edge(
+                      source=b"2",
+                      target=b"1",
+                      features={
+                          "weight": np.array(1.5, dtype=np.float32),
+                          "kind": np.array(7, dtype=np.int64),
+                      },
+                  ),
+              ],
+              equals_fn=test_util.are_equal,
+          ),
+          label="e1",
+      )
+      self.assertEqual(
+          reversed_graph.schema.edge_sets["e1"],
+          schema_lib.EdgeSchema(
+              source="n1",
+              target="n1",
+              features=schema.edge_sets["e1"].features,
+          ),
+      )
+      util.assert_that(
+          reversed_graph.edge_sets["e2"],
+          util.equal_to(
+              [
+                  distributed_graph.Edge(
+                      source=1,
+                      target=b"a",
+                      features={"pair": np.array([1, 2], dtype=np.int64)},
+                  ),
+                  distributed_graph.Edge(
+                      source=2,
+                      target=b"b",
+                      features={"pair": np.array([3, 4], dtype=np.int64)},
+                  ),
+              ],
+              equals_fn=test_util.are_equal,
+          ),
+          label="e2",
+      )
+      self.assertEqual(
+          reversed_graph.schema.edge_sets["e2"],
+          schema_lib.EdgeSchema(
+              source="n2",
+              target="n1",
+              features=schema.edge_sets["e2"].features,
+          ),
+      )
 
 
 if __name__ == "__main__":

@@ -58,6 +58,23 @@ class ReadGfGraphTest(parameterized.TestCase):
     )
     test_util.assert_are_equal(self, graph, expected_graph)
 
+  def test_gf_graph_in_memory_edge_features(self):
+    path = os.path.join(self.create_tempdir().full_path, "gf_graph")
+    gen_test_graph.generate_gf_graph(path, edge_ids=True, edge_features=True)
+
+    graph, schema = gf_graph_in_memory.read_graph(path)
+
+    self.assertEqual(
+        schema,
+        gen_test_graph.generate_schema(
+            node_ids=True, edge_ids=True, semantic=True, edge_features=True
+        ),
+    )
+    expected_graph = gen_test_graph.generate_in_memory_graph(
+        node_ids=True, edge_ids=True, edge_features=True
+    )
+    test_util.assert_are_equal(self, graph, expected_graph)
+
   def test_gf_graph_in_memory_with_filter(self):
     tmpdir = self.create_tempdir().full_path
     # Generate some toy data
@@ -114,17 +131,26 @@ class ReadGfGraphTest(parameterized.TestCase):
     in_memory_graph_validate_lib.validate_graph(graph, schema)
     self.assertEqual(graph.edge_sets["e2"].num_edges(), 1)
 
-  @parameterized.product(edge_ids=[True, False], container=_CONTAINERS)
-  def test_write_graph(self, edge_ids: bool, container: str):
+  @parameterized.product(
+      edge_ids=[True, False],
+      edge_features=[True, False],
+      container=_CONTAINERS,
+  )
+  def test_write_graph(
+      self, edge_ids: bool, edge_features: bool, container: str
+  ):
     tmpdir = self.create_tempdir().full_path
 
     # Generate a toy in-memory graph
     output_path = os.path.join(tmpdir, "output_gf_graph")
     in_memory_graph = gen_test_graph.generate_in_memory_graph(
-        node_ids=True, edge_ids=edge_ids
+        node_ids=True, edge_ids=edge_ids, edge_features=edge_features
     )
     schema = gen_test_graph.generate_schema(
-        node_ids=True, edge_ids=edge_ids, semantic=True
+        node_ids=True,
+        edge_ids=edge_ids,
+        semantic=True,
+        edge_features=edge_features,
     )
 
     # Write and read back the graph
