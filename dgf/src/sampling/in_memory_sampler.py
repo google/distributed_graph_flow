@@ -1004,6 +1004,15 @@ def create_sampler(
   if num_threads is None:
     num_threads = min(batch_size, os.cpu_count())  # pyrefly: ignore[bad-specialization]
 
+  edgesets_with_edge_idxs = (
+      [
+          edgeset_name
+          for edgeset_name, edgeset_schema in schema.edge_sets.items()
+          if edgeset_schema.features
+      ]
+      if return_features
+      else []
+  )
   cc_sampler = _in_memory_sampler_ext.CreateSampler(
       sampling_graph,
       plan,
@@ -1013,6 +1022,7 @@ def create_sampler(
       schema,
       edgeset_to_mask,
       edgeset_timestamp_features,
+      edgesets_with_edge_idxs,
   )
   return Sampler(
       cc_sampler,
