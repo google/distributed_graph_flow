@@ -86,8 +86,8 @@ struct AdjacencyIndex {
   // Parallel array containing edge timestamps, if the edgeset has timestamps.
   // Otherwise, is empty.
   std::vector<Timestamp> timestamps;
-  // Parallel array containing edge indices, if edge masking is enabled.
-  // Otherwise, is empty.
+  // Parallel array containing edge indices, if edge masking or edge feature
+  // tracking is enabled. Otherwise, is empty.
   std::vector<InputIdx> edge_idxs;
 
   template <bool HasTimestamp, bool HasEdgeIdx>
@@ -162,26 +162,52 @@ struct AdjacencyIndex {
                                    std::vector<InputIdx>* result, Rng* rng,
                                    InputIdx masked_edge_idx = -1) const;
 
-  // Samples the first `num_samples` target nodes connected to the given
-  // `source_node` (in the order of `target_node_idxs`). The sampled target node
-  // indices are appended to the `result` vector.
+  // Same as SampleRandomUniform, but appends positions in target_node_idxs
+  // (and edge_idxs / timestamps) instead of target node indices.
+  absl::Status SampleRandomUniformPositions(
+      InputIdx source_node, std::size_t num_samples,
+      std::vector<InputIdx>* result, Rng* rng,
+      InputIdx masked_edge_idx = -1) const;
+
+  // Samples the first num_samples target nodes connected to the given
+  // source_node (in the order of target_node_idxs). The sampled target node
+  // indices are appended to the result vector.
   absl::Status SampleFirst(InputIdx source_node, std::size_t num_samples,
                            std::vector<InputIdx>* result,
                            InputIdx masked_edge_idx = -1) const;
 
-  // Samples up to `num_samples` unique target nodes anterior to
-  // `seed_timestamp` uniformly at random without replacement.
+  // Same as SampleFirst, but appends positions in target_node_idxs.
+  absl::Status SampleFirstPositions(InputIdx source_node,
+                                    std::size_t num_samples,
+                                    std::vector<InputIdx>* result,
+                                    InputIdx masked_edge_idx = -1) const;
+
+  // Samples up to num_samples unique target nodes anterior to
+  // seed_timestamp uniformly at random without replacement.
   absl::Status SampleRandomUniformWithTimestamp(InputIdx source_node,
                                                 Timestamp seed_timestamp,
                                                 std::size_t num_samples,
                                                 std::vector<InputIdx>* result,
                                                 Rng* rng) const;
 
-  // Samples the first `num_samples` target nodes anterior to `seed_timestamp`.
+  // Same as SampleRandomUniformWithTimestamp, but appends positions in
+  // target_node_idxs and supports optional edge masking.
+  absl::Status SampleRandomUniformWithTimestampPositions(
+      InputIdx source_node, Timestamp seed_timestamp, std::size_t num_samples,
+      std::vector<InputIdx>* result, Rng* rng,
+      InputIdx masked_edge_idx = -1) const;
+
+  // Samples the first num_samples target nodes anterior to seed_timestamp.
   absl::Status SampleFirstWithTimestamp(InputIdx source_node,
                                         Timestamp seed_timestamp,
                                         std::size_t num_samples,
                                         std::vector<InputIdx>* result) const;
+
+  // Same as SampleFirstWithTimestamp, but appends positions in
+  // target_node_idxs and supports optional edge masking.
+  absl::Status SampleFirstWithTimestampPositions(
+      InputIdx source_node, Timestamp seed_timestamp, std::size_t num_samples,
+      std::vector<InputIdx>* result, InputIdx masked_edge_idx = -1) const;
 
   // Samples the last (i.e., most recent) num_samples target nodes anterior to
   // seed_timestamp. Fails if the index has no timestamps.
@@ -189,6 +215,26 @@ struct AdjacencyIndex {
                                        Timestamp seed_timestamp,
                                        std::size_t num_samples,
                                        std::vector<InputIdx>* result) const;
+
+  // Same as SampleLastWithTimestamp, but appends positions in
+  // target_node_idxs and supports optional edge masking.
+  absl::Status SampleLastWithTimestampPositions(
+      InputIdx source_node, Timestamp seed_timestamp, std::size_t num_samples,
+      std::vector<InputIdx>* result, InputIdx masked_edge_idx = -1) const;
+
+ private:
+  absl::Status SampleUniformPositionsInRange(InputIdx start_idx,
+                                             InputIdx num_neighbors,
+                                             std::size_t num_samples,
+                                             std::vector<InputIdx>* result,
+                                             Rng* rng,
+                                             InputIdx masked_edge_idx) const;
+
+  absl::Status SampleFirstPositionsInRange(InputIdx start_idx,
+                                           InputIdx num_neighbors,
+                                           std::size_t num_samples,
+                                           std::vector<InputIdx>* result,
+                                           InputIdx masked_edge_idx) const;
 };
 
 // How the neighbors are selected among the valid ones during temporal sampling.
@@ -315,6 +361,7 @@ struct SamplerIndex {
     int target_nodeset = -1;
     bool need_forward = false;
     bool need_backward = false;
+    bool has_edge_idxs = false;
     std::optional<AdjacencyIndex> forward_index;
     std::optional<AdjacencyIndex> backward_index;
   };
@@ -358,6 +405,9 @@ struct SampleBuilder {
   struct EdgeSet {
     // The pair of sampled edges (i.e., src/target node index).
     std::vector<std::pair<SampleIdx, SampleIdx>> edges;
+    // Original edge indices in the input graph, parallel to edges. Empty when
+    // the edge set is indexed without edge indices.
+    std::vector<InputIdx> edge_idxs;
   };
 
   struct NodeSet {
@@ -381,9 +431,13 @@ struct SampleBuilder {
   std::vector<NodeSet> nodesets;
 
   // Cache to avoid heap allocations during recursive sampling.
-  // `recursion_cache[depth]` stores the temporary sampled node indices at that
+  // recursion_cache[depth] stores the temporary sampled node indices at that
   // depth.
   std::vector<std::vector<InputIdx>> recursion_cache;
+
+  // Scratch buffer reused across samples when sorting/deduplicating edges with
+  // edge indices.
+  std::vector<std::tuple<SampleIdx, SampleIdx, InputIdx>> dedup_scratch;
 
   // Traversal options of the current `Grow` call.
   bool with_replacement = false;

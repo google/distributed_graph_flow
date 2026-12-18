@@ -352,6 +352,7 @@ def check_supported_options(
     support_temporal_sampling: bool = False,
     support_last_temporal_strategy: bool = False,
     support_timeseries: bool = False,
+    support_edge_features: bool = False,
 ) -> None:
   """Raises a NotImplementedError if the plan uses options a sampler lacks.
 
@@ -399,6 +400,17 @@ def check_supported_options(
       and temporal_util.schema_has_timeseries_features(schema)
   ):
     issues.append("timeseries features (is_timeseries=True) in the schema")
+  if not support_edge_features and schema is not None:
+    edgesets_with_features = sorted(
+        edgeset_name
+        for edgeset_name, edgeset_schema in schema.edge_sets.items()
+        if any(
+            feature_schema.semantic != schema_lib.FeatureSemantic.PRIMARY_ID
+            for feature_schema in edgeset_schema.features.values()
+        )
+    )
+    if edgesets_with_features:
+      issues.append(f"edge features in edge sets {edgesets_with_features}")
   if issues:
     raise NotImplementedError(
         f"The {sampler_name} does not support the following options: "

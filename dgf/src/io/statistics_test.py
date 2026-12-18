@@ -91,6 +91,32 @@ class StatisticsIoTest(parameterized.TestCase):
     loaded_stats = io_stats.read_feature_statistics(path)
     test_util.assert_are_equal(self, stats, loaded_stats)
 
+  def test_feature_statistics_io_roundtrip_with_edge_sets(self):
+    stats = stats_lib.GraphFeatureStatistics(
+        node_sets={
+            "n1": stats_lib.FeatureSetStatistics(
+                features={"f1": stats_lib.FeatureStatistics(count=2)}
+            )
+        },
+        edge_sets={
+            "e1": stats_lib.FeatureSetStatistics(
+                features={
+                    "weight": stats_lib.FeatureStatistics(
+                        count=3,
+                        minimum=0.5,
+                        maximum=1.5,
+                        quantiles=[0.5, 1.0, 1.5],
+                        mean=1.0,
+                    )
+                }
+            )
+        },
+    )
+    path = os.path.join(self.create_tempdir().full_path, "feature_stats.json")
+    io_stats.write_feature_statistics(stats, path)
+    loaded_stats = io_stats.read_feature_statistics(path)
+    test_util.assert_are_equal(self, stats, loaded_stats)
+
   def test_read_legacy_feature_statistics_without_new_fields(self):
     legacy_json = {
         "node_sets": {
@@ -155,6 +181,7 @@ class StatisticsIoTest(parameterized.TestCase):
         }
     )
     test_util.assert_are_equal(self, loaded_stats, expected_stats)
+    self.assertEqual(loaded_stats.edge_sets, {})
 
 
 if __name__ == "__main__":
