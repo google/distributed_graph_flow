@@ -68,6 +68,38 @@ class TfGnnGraphSampleTest(parameterized.TestCase):
     )
     test_util.assert_are_equal(self, graph, expected_graph)
 
+  def test_tfgnn_graph_to_graph_edge_features(self):
+    expected_graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=True, edge_features=True
+    )
+    tf_sample = gen_test_graph.generate_tf_graph_sample(
+        node_ids=False,
+        edge_ids=False,
+        variable_length=True,
+        edge_features=True,
+    )
+    schema = gen_test_graph.generate_schema(
+        variable_length=True, edge_features=True
+    )
+    graph = tf_graph_sample.tfgnn_graph_to_graph(tf_sample, schema, None, None)
+    test_util.assert_are_equal(self, graph, expected_graph)
+
+  def test_graph_to_tfgnn_graph_edge_features(self):
+    schema = gen_test_graph.generate_schema(
+        variable_length=True, edge_features=True
+    )
+    graph = gen_test_graph.generate_in_memory_graph(
+        variable_length=True, edge_features=True
+    )
+    expected_tf_sample = gen_test_graph.generate_tf_graph_sample(
+        node_ids=False,
+        edge_ids=False,
+        variable_length=True,
+        edge_features=True,
+    )
+    tf_sample = tf_graph_sample.graph_to_tfgnn_graph(graph, schema=schema)
+    test_util.assert_are_equal(self, tf_sample, expected_tf_sample)
+
   @parameterized.product(node_ids=[None, "#id"], edge_ids=[None, "#id"])
   def test_graph_to_tfgnn_graph(self, node_ids, edge_ids):
     schema = gen_test_graph.generate_schema(
