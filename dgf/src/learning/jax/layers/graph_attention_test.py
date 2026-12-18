@@ -266,6 +266,141 @@ class GraphAttentionTest(parameterized.TestCase):
         "GatAttention(heads=8, negative_slope=0.2)",
     )
 
+  def _relations_with_edge_values(self) -> list[message_passing_ops.Relation]:
+    """Creates test relations where the first and third carry edge embeddings."""
+    edge_dims = 6
+    out = []
+    for idx, relation in enumerate(self.relations):
+      if idx != 1:
+        edge_values = jax.random.normal(
+            jax.random.PRNGKey(100 + idx), (relation.num_edges, edge_dims)
+        )
+        relation = dataclasses.replace(relation, edge_values=edge_values)
+      out.append(relation)
+    return out
+
+  def test_dot_product_with_edge_values_matches_reference(self):
+    relations = self._relations_with_edge_values()
+    config = graph_attention.DotProductAttentionConfig(
+        num_heads=NUM_HEADS, dims=DIMS
+    )
+    module = config.make()
+    variables = module.init(jax.random.PRNGKey(0), relations)
+    params = variables["params"]
+    logits = module.apply(variables, relations)
+    self.assertIn("k_edge_r_small_src", params)
+    self.assertNotIn("k_edge_r_small_dst", params)
+    self.assertIn("k_edge_r_few_edges", params)
+
+    head_dims = DIMS // NUM_HEADS
+    for relation in relations:
+      queries = dense(
+          params[f"q_proj_{relation.dst_nodeset}"], relation.dst_values
+      ).reshape(-1, NUM_HEADS, head_dims)
+      keys = dense(
+          params[f"k_proj_{relation.src_nodeset}"], relation.src_values
+      ).reshape(-1, NUM_HEADS, head_dims)
+      edge_keys = keys[relation.source_idxs]
+      if relation.edge_values is not None:
+        edge_keys = edge_keys + dense(
+            params[f"k_edge_{relation.name}"], relation.edge_values
+        ).reshape(relation.num_edges, NUM_HEADS, head_dims)
+      w_att = np.asarray(params[f"w_att_{relation.name}"])
+      expected = np.einsum(
+          "ehk,hdk,ehd->eh",
+          queries[relation.target_idxs],
+          w_att,
+          edge_keys,
+      ) / np.sqrt(head_dims)
+      np.testing.assert_allclose(
+          logits[relation.name], expected, rtol=1e-5, atol=1e-5
+      )
+
+  def test_gat_with_edge_values_matches_reference(self):
+    relations = self._relations_with_edge_values()
+    config = graph_attention.GatAttentionConfig(
+        num_heads=NUM_HEADS, negative_slope=0.1
+    )
+    module = config.make()
+    variables = module.init(jax.random.PRNGKey(0), relations)
+    params = variables["params"]
+    logits = module.apply(variables, relations)
+    self.assertIn("att_r_small_src_edge", params)
+    self.assertNotIn("att_r_small_dst_edge", params)
+
+    for relation in relations:
+      scores = (
+          dense(params[f"att_{relation.name}_src"], relation.src_values)[
+              relation.source_idxs
+          ]
+          + dense(params[f"att_{relation.name}_dst"], relation.dst_values)[
+              relation.target_idxs
+          ]
+      )
+      if relation.edge_values is not None:
+        scores = scores + dense(
+            params[f"att_{relation.name}_edge"], relation.edge_values
+        )
+      expected = leaky_relu(scores, config.negative_slope)
+      np.testing.assert_allclose(
+          logits[relation.name], expected, rtol=1e-5, atol=1e-5
+      )
+
+  def test_gatv2_with_edge_values_matches_reference(self):
+    relations = self._relations_with_edge_values()
+    config = graph_attention.Gatv2AttentionConfig(
+        num_heads=NUM_HEADS, dims=DIMS, negative_slope=0.1
+    )
+    module = config.make()
+    variables = module.init(jax.random.PRNGKey(0), relations)
+    params = variables["params"]
+    logits = module.apply(variables, relations)
+    self.assertIn("att_r_small_src_edge", params)
+    self.assertNotIn("att_r_small_dst_edge", params)
+
+    for relation in relations:
+      pre_act = (
+          dense(params[f"att_{relation.name}_src"], relation.src_values)[
+              relation.source_idxs
+          ]
+          + dense(params[f"att_{relation.name}_dst"], relation.dst_values)[
+              relation.target_idxs
+          ]
+      )
+      if relation.edge_values is not None:
+        pre_act = pre_act + dense(
+            params[f"att_{relation.name}_edge"], relation.edge_values
+        )
+      hidden = leaky_relu(pre_act, config.negative_slope).reshape(
+          relation.num_edges, NUM_HEADS, DIMS // NUM_HEADS
+      )
+      expected = np.einsum(
+          "ehd,hd->eh", hidden, np.asarray(params[f"att_{relation.name}"])
+      )
+      np.testing.assert_allclose(
+          logits[relation.name], expected, rtol=1e-5, atol=1e-5
+      )
+
+  @parameterized.parameters(
+      graph_attention.DotProductAttentionConfig(num_heads=NUM_HEADS, dims=DIMS),
+      graph_attention.GatAttentionConfig(num_heads=NUM_HEADS),
+      graph_attention.Gatv2AttentionConfig(num_heads=NUM_HEADS, dims=DIMS),
+  )
+  def test_zero_edges_with_edge_values(
+      self, config: graph_attention.GraphAttentionConfig
+  ):
+    empty_relation = dataclasses.replace(
+        self.relations[0],
+        source_idxs=jnp.zeros((0,), dtype=jnp.int32),
+        target_idxs=jnp.zeros((0,), dtype=jnp.int32),
+        num_edges=0,
+        edge_values=jnp.zeros((0, 6), dtype=jnp.float32),
+    )
+    module = config.make()
+    variables = module.init(jax.random.PRNGKey(0), [empty_relation])
+    logits = module.apply(variables, [empty_relation])
+    self.assertEqual(logits[empty_relation.name].shape, (0, NUM_HEADS))
+
 
 if __name__ == "__main__":
   absltest.main()

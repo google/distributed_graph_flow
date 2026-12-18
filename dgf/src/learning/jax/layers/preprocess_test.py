@@ -170,6 +170,134 @@ class LayersTest(parameterized.TestCase):
         ),
     )
 
+  def test_embed_graph_edge_features(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_embedding(shape=(2,))}
+            ),
+            "n2": schema_lib.NodeSchema(features={}),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(
+                source="n1",
+                target="n2",
+                features={
+                    "w": schema_util.float32_embedding(shape=()),
+                    "cat": schema_util.int64_categorical(
+                        num_categorical_values=5
+                    ),
+                },
+            ),
+            "e2": schema_lib.EdgeSchema(source="n2", target="n1", features={}),
+        },
+    )
+    config = lib.EmbedGraphConfig(
+        feature_embedder=lib.EmbedFeatureSetConfig(
+            categorical_feature_embedding_dim=4
+        )
+    )
+    out_schema = config.output_schema(schema)
+    self.assertEqual(
+        out_schema.edge_sets["e1"].features,
+        {"embedding": schema_util.float32_embedding(shape=(5,))},
+    )
+    self.assertEqual(out_schema.edge_sets["e2"].features, {})
+
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "n1": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2,
+                features={"f": jnp.ones((2, 2), dtype=jnp.float32)},
+            ),
+            "n2": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=3, features={}
+            ),
+        },
+        edge_sets={
+            "e1": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=jnp.array([[0, 1], [1, 2]]),
+                features={
+                    "w": jnp.array([0.5, -0.5], dtype=jnp.float32),
+                    "cat": jnp.array([1, 3], dtype=jnp.int64),
+                },
+            ),
+            "e2": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=jnp.array([[2, 0], [1, 0]]),
+                features={},
+            ),
+        },
+    )
+    embedder = config.make(schema)
+    variables = embedder.init(jax.random.PRNGKey(0), graph, training=False)
+    self.assertIn("edge_set_e1", variables["params"])
+    self.assertNotIn("edge_set_e2", variables["params"])
+    out_graph = embedder.apply(variables, graph, training=False)
+    e1_embedding = out_graph.edge_sets["e1"].features["embedding"]
+    self.assertEqual(e1_embedding.shape, (2, 5))
+    edge_embedder = config.feature_embedder.make(schema.edge_sets["e1"].features)
+    expected_e1_embedding = edge_embedder.apply(
+        {"params": variables["params"]["edge_set_e1"]},
+        graph.edge_sets["e1"].features,
+        training=False,
+    )
+    np.testing.assert_allclose(e1_embedding, expected_e1_embedding, atol=1e-6)
+    # "cat" sorts before "w", so "w" is the last column of the 5-dim embedding.
+    np.testing.assert_array_equal(e1_embedding[:, -1], [0.5, -0.5])
+    np.testing.assert_array_equal(
+        out_graph.edge_sets["e1"].adjacency, graph.edge_sets["e1"].adjacency
+    )
+    self.assertEqual(out_graph.edge_sets["e2"].features, {})
+
+    # Zero edges still produce a valid empty embedding array.
+    empty_e1_graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets=graph.node_sets,
+        edge_sets={
+            "e1": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=jnp.zeros((2, 0), dtype=jnp.int32),
+                features={
+                    "w": jnp.zeros((0,), dtype=jnp.float32),
+                    "cat": jnp.zeros((0,), dtype=jnp.int64),
+                },
+            ),
+            "e2": graph.edge_sets["e2"],
+        },
+    )
+    empty_out = embedder.apply(variables, empty_e1_graph, training=False)
+    self.assertEqual(
+        empty_out.edge_sets["e1"].features["embedding"].shape, (0, 5)
+    )
+
+  def test_embed_graph_without_edge_features_creates_no_edge_params(self):
+    schema = schema_lib.GraphSchema(
+        node_sets={
+            "n1": schema_lib.NodeSchema(
+                features={"f": schema_util.float32_embedding(shape=(2,))}
+            ),
+        },
+        edge_sets={
+            "e1": schema_lib.EdgeSchema(source="n1", target="n1", features={}),
+        },
+    )
+    graph = jax_in_memory_graph.JaxInMemoryGraph(
+        node_sets={
+            "n1": jax_in_memory_graph.JaxInMemoryNodeSet(
+                num_nodes=2,
+                features={"f": jnp.ones((2, 2), dtype=jnp.float32)},
+            ),
+        },
+        edge_sets={
+            "e1": jax_in_memory_graph.JaxInMemoryEdgeSet(
+                adjacency=jnp.array([[0], [1]]), features={}
+            ),
+        },
+    )
+    config = lib.EmbedGraphConfig()
+    embedder = config.make(schema)
+    variables = embedder.init(jax.random.PRNGKey(0), graph, training=False)
+    self.assertEqual(variables, {})
+    self.assertEqual(config.output_schema(schema).edge_sets["e1"].features, {})
+
   def test_embed_feature_set_static_and_timeseries(self):
     batch_size = 2
     seq_len = 4

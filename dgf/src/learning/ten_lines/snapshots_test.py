@@ -566,6 +566,60 @@ class GraphSnapshotsTest(absltest.TestCase):
           shuffle=False,
       )
 
+  def test_snapshots_preserve_edge_features(self):
+    graphs = [
+        gen_test_graph.generate_in_memory_graph(
+            edge_features=True, variable_length=False
+        )
+        for _ in range(2)
+    ]
+    schema = gen_test_graph.generate_schema(
+        edge_features=True, variable_length=False
+    )
+    snapshots = graph_snapshots.GraphSnapshots(
+        timestamps=np.arange(2, dtype=np.int64),
+        snapshot_ids=["0", "1"],
+        schema=schema,
+        graphs=graphs,
+    )
+    sampling_config = sampling_config_lib.SimpleSamplingConfig(
+        seed_nodeset="n1", num_hops=2
+    )
+    sample_iter_fn = snapshots_lib.sample_iterator_from_graph_snapshots(
+        snapshots=snapshots,
+        schema=schema,
+        sampling_config=sampling_config,
+        target_nodeset="n1",
+        batch_size=2,
+        shuffle=False,
+        num_snapshots_per_batch=2,
+        snapshot_reuse=2,
+    )
+    generator = dataset.SampleGeneratorFromAnything(
+        graph=sample_iter_fn,
+        schema=schema,
+        batch_size=2,
+        seed_node_idxs=None,
+        sampling_config=sampling_config,
+        drop_remainder=False,
+        shuffle=False,
+        format=dataset.GraphFormat.GRAPH_SAMPLE_GENERATOR,
+    )
+    batches = list(generator.batch_iterator())
+    self.assertNotEmpty(batches)
+    for batch_graph, _ in batches:
+      in_memory_graph_validate_lib.validate_graph(
+          batch_graph, schema, raise_on_error=True, raise_on_warning=False
+      )
+      e1_features = batch_graph.edge_sets["e1"].features
+      self.assertEqual(set(e1_features), {"weight", "kind"})
+      self.assertTrue(np.all(np.isin(e1_features["weight"], [0.5, 1.5])))
+      self.assertTrue(np.all(np.isin(e1_features["kind"], [3, 7])))
+      e2_features = batch_graph.edge_sets["e2"].features
+      self.assertEqual(set(e2_features), {"pair"})
+      self.assertGreater(e2_features["pair"].shape[0], 0)
+      self.assertTrue(np.all(np.isin(e2_features["pair"], [1, 2, 3, 4])))
+
 
 if __name__ == "__main__":
   absltest.main()
