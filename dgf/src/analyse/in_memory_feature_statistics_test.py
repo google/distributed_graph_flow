@@ -19,6 +19,7 @@ import tempfile
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import apache_beam as beam
 from apache_beam.testing import test_pipeline
 from apache_beam.testing import util
 from dgf.src.analyse import in_memory_feature_statistics
@@ -114,6 +115,91 @@ class InMemoryStatisticsTest(parameterized.TestCase):
                 [expected_stats],
                 equals_fn=functools.partial(test_util.are_equal, abs_tol=0.001),
             ),
+        )
+
+  def test_edge_feature_statistics(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # Two graph samples, each with 2 edges in "e1" and 2 edges in "e2".
+      path = os.path.join(tmpdir, "samples@1.tfr.gz")
+      gen_test_graph.generate_tf_graph_sample_in_tf_record(
+          os.path.join(tmpdir, "samples-00000-of-00001.tfr.gz"),
+          edge_features=True,
+      )
+      schema = gen_test_graph.generate_schema(
+          semantic=True, variable_length=False, edge_features=True
+      )
+
+      expected_edge_sets = {
+          "e1": statistics_lib.FeatureSetStatistics(
+              features={
+                  "weight": statistics_lib.FeatureStatistics(
+                      count=4,
+                      minimum=0.5,
+                      maximum=1.5,
+                      quantiles=[0.5, 0.5, 1.5, 1.5],
+                      mean=1.0,
+                  ),
+                  "kind": statistics_lib.FeatureStatistics(
+                      count=4, minimum=3, maximum=7, mean=5.0
+                  ),
+              }
+          ),
+          "e2": statistics_lib.FeatureSetStatistics(
+              features={
+                  "pair": statistics_lib.FeatureStatistics(
+                      count=4,
+                      minimum=1,
+                      maximum=4,
+                      quantiles=[1.0, 2.0, 3.0, 4.0],
+                      mean=2.5,
+                  ),
+              }
+          ),
+      }
+      with test_pipeline.TestPipeline() as p:
+        graphs = tf_graph_sample.read_tfgnn_graphs_beam(p, path, schema=schema)
+        stats = in_memory_feature_statistics.feature_statistics_from_graphs(
+            graphs, schema, num_quantiles=4
+        )
+        util.assert_that(
+            stats | "ExtractEdgeSets" >> beam.Map(lambda x: x.edge_sets),
+            util.equal_to(
+                [expected_edge_sets],
+                equals_fn=functools.partial(test_util.are_equal, abs_tol=0.001),
+            ),
+            label="AssertEdgeSets",
+        )
+        util.assert_that(
+            stats
+            | "ExtractNodeSetKeys" >> beam.Map(lambda x: set(x.node_sets)),
+            util.equal_to([{"n1", "n2"}]),
+            label="AssertNodeSetKeys",
+        )
+
+  def test_edge_features_missing_from_the_graphs(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      path = os.path.join(tmpdir, "samples@1.tfr.gz")
+      gen_test_graph.generate_tf_graph_sample_in_tf_record(
+          os.path.join(tmpdir, "samples-00000-of-00001.tfr.gz"),
+          edge_features=False,
+      )
+      schema = gen_test_graph.generate_schema(
+          semantic=True, variable_length=False, edge_features=True
+      )
+      with test_pipeline.TestPipeline() as p:
+        graphs = tf_graph_sample.read_tfgnn_graphs_beam(
+            p,
+            path,
+            schema=gen_test_graph.generate_schema(
+                semantic=True, variable_length=False, edge_features=False
+            ),
+        )
+        stats = in_memory_feature_statistics.feature_statistics_from_graphs(
+            graphs, schema
+        )
+        util.assert_that(
+            stats | beam.Map(lambda x: x.edge_sets),
+            util.equal_to([{}]),
         )
 
 

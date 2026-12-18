@@ -20,13 +20,11 @@ from absl.testing import parameterized
 from dgf.src.data import distributed_graph
 from dgf.src.data import schema as schema_lib
 from dgf.src.io import hgraph_in_memory
-from dgf.src.io import tfexample as tfexample_lib
 from dgf.src.util import gen_test_graph
 from dgf.src.util import proto as proto_lib
 from dgf.src.util import schema_util
 from dgf.src.util import test_util
 import numpy as np
-import tensorflow as tf
 from tensorflow_gnn import proto as tf_gnn_proto
 
 test_util.disable_diff_truncation()
@@ -124,22 +122,30 @@ class ReadHGraphInMemoryTest(absltest.TestCase):
 class WriteHGraphTest(parameterized.TestCase):
 
   # NOTE: node_ids is required for in-memory graph to HGraph writing.
-  @parameterized.product(node_ids=[True], edge_ids=[True, False])
+  @parameterized.product(
+      node_ids=[True], edge_ids=[True, False], edge_features=[True, False]
+  )
   def test_write_in_memory_graph_to_hgraph_tf_record(
-      self, node_ids: bool, edge_ids: bool
+      self, node_ids: bool, edge_ids: bool, edge_features: bool
   ):
     with tempfile.TemporaryDirectory() as tmpdir:
       # Generate a toy in-memory graph
       output_path = os.path.join(tmpdir, "output_hgraph_in_memory")
       in_memory_graph = gen_test_graph.generate_in_memory_graph(
-          node_ids=node_ids, edge_ids=edge_ids, variable_length=False
+          node_ids=node_ids,
+          edge_ids=edge_ids,
+          variable_length=False,
+          edge_features=edge_features,
       )
       hgraph_in_memory.write_graphai_hgraph(
           in_memory_graph,
           # Set variable_length to False because read_graphai_hgraph
           # does not support shape of (None,).
           gen_test_graph.generate_schema(
-              node_ids=node_ids, edge_ids=edge_ids, variable_length=False
+              node_ids=node_ids,
+              edge_ids=edge_ids,
+              variable_length=False,
+              edge_features=edge_features,
           ),
           output_path,
       )
@@ -150,7 +156,10 @@ class WriteHGraphTest(parameterized.TestCase):
       )
       test_util.assert_are_equal(self, output_in_memory_graph, in_memory_graph)
       expected_schema = gen_test_graph.generate_schema(
-          node_ids=node_ids, edge_ids=edge_ids, variable_length=False
+          node_ids=node_ids,
+          edge_ids=edge_ids,
+          variable_length=False,
+          edge_features=edge_features,
       )
       for nodeset_def in expected_schema.node_sets.values():
         if "#id" in nodeset_def.features:
@@ -179,22 +188,30 @@ class WriteHGraphTest(parameterized.TestCase):
           )
       self.assertSameElements(sorted(actual_files), sorted(expected_files))
 
-  @parameterized.product(node_ids=[True], edge_ids=[True, False])
+  @parameterized.product(
+      node_ids=[True], edge_ids=[True, False], edge_features=[True, False]
+  )
   def test_write_in_memory_graph_to_hgraph_avro(
-      self, node_ids: bool, edge_ids: bool
+      self, node_ids: bool, edge_ids: bool, edge_features: bool
   ):
     with tempfile.TemporaryDirectory() as tmpdir:
       # Generate a toy in-memory graph
       output_path = os.path.join(tmpdir, "output_hgraph_in_memory_avro")
       in_memory_graph = gen_test_graph.generate_in_memory_graph(
-          node_ids=node_ids, edge_ids=edge_ids, variable_length=False
+          node_ids=node_ids,
+          edge_ids=edge_ids,
+          variable_length=False,
+          edge_features=edge_features,
       )
       hgraph_in_memory.write_graphai_hgraph(
           in_memory_graph,
           # Set variable_length to False because read_graphai_hgraph
           # does not support shape of (None,).
           gen_test_graph.generate_schema(
-              node_ids=node_ids, edge_ids=edge_ids, variable_length=False
+              node_ids=node_ids,
+              edge_ids=edge_ids,
+              variable_length=False,
+              edge_features=edge_features,
           ),
           output_path,
           container_type=hgraph_in_memory.HGraphContainerType.AVRO,
@@ -208,7 +225,10 @@ class WriteHGraphTest(parameterized.TestCase):
       )
       test_util.assert_are_equal(self, output_in_memory_graph, in_memory_graph)
       expected_schema = gen_test_graph.generate_schema(
-          node_ids=True, edge_ids=edge_ids, variable_length=False
+          node_ids=True,
+          edge_ids=edge_ids,
+          variable_length=False,
+          edge_features=edge_features,
       )
       for nodeset_def in expected_schema.node_sets.values():
         if "#id" in nodeset_def.features:
