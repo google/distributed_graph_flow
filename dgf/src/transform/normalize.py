@@ -43,6 +43,11 @@ normalizer_registry = normalize_base.normalizer_registry
 AbstractFeatureNormalizer = normalize_base.AbstractFeatureNormalizer
 TextEmbeddingNormalizer = normalize_text.TextEmbeddingNormalizer
 
+# Default cap on the width of OneHotNormalizer outputs. 1024 float32 columns
+# take 4 KiB per entity and timestep. Wider vocabularies are better served by an
+# index and a learned embedding.
+DEFAULT_MAX_ONE_HOT_CATEGORIES = 1024
+
 
 class NumericalMissingValuePolicy(enum.StrEnum):
   """What `auto_normalize` does when float features have NaN/±inf values.
@@ -965,26 +970,19 @@ def _day_of_month_from_days_tensorflow(days: tf.Tensor) -> tf.Tensor:
   return day_of_year - tf.math.floordiv(153 * shifted_month + 2, 5) + 1
 
 
-# Default cap on the one-hot width inferred by `OneHotNormalizer.create`. At
-# 1024 categories the dense float32 output is 4 KiB per entity (and per
-# timestep), which is already larger than typical node feature vectors; wider
-# vocabularies (e.g. hashed IDs) are better served by an index plus a learned
-# embedding (`DictionaryIndexNormalizer`). The cap only guards against
-# accidental blow-ups and can be raised or disabled by the caller.
-DEFAULT_MAX_ONE_HOT_CATEGORIES = 1024
-
-
 @normalizer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(kw_only=True)
 class OneHotNormalizer(AbstractFeatureNormalizer):
   """One-hot encodes integer or boolean categorical features into float32 vectors.
 
-  Categories in `[0, num_categories)` are mapped to unit basis vectors, while
-  out-of-vocabulary or out-of-range indices encode as all zeros. With
-  `drop_if_binary=True`, a feature with `num_categories == 2` is instead
-  committed to a single indicator column (`value == 1`); a value outside
-  `[0, 2)` then raises in `normalize_numpy` and `normalize_tensorflow`.
+  A category in [0, num_categories) gets a 1 in its own column. Any other value,
+  e.g. one that was not seen in training, is encoded as all zeros.
+
+  Warning: With drop_if_binary=True, a feature with two categories is encoded as
+  a single column (value == 1). An unseen value is then encoded as 0, exactly
+  like category 0, and no error is raised. Use drop_if_binary=False to tell them
+  apart.
 
   Usage example:
 
@@ -1002,14 +1000,12 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
   ```
 
   Attributes:
-    num_categories: Number of known categories in `[0, num_categories)`.
+    num_categories: Number of known categories.
     output_shape: Static output feature shape (excluding the leading entity
-      dimension), ending in `1` for dropped binary features or `num_categories`.
+      dimension). Ends in num_categories, or in 1 for a single binary column.
     output_feature_name: Name of the emitted float32 embedding feature.
-    drop_if_binary: If True, a feature with `num_categories == 2` emits a single
-      `(..., 1)` column (`index == 1`) and values outside `[0, 2)` raise. If
-      False (default), it emits a `(..., 2)` vector and unseen values encode as
-      zeros like any other out-of-range index.
+    drop_if_binary: If True, a feature with two categories is encoded as a
+      single column, where an unseen value looks like category 0.
     is_timeseries: Whether the feature is a timeseries.
     group: Feature group of the output. Required for a timeseries; the
       factories set it to the input's group, or else the input feature name.
@@ -1068,10 +1064,9 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
         from `round(input_stats.maximum) + 1` when neither `num_categories` nor
         `input_schema.num_categorical_values` is set.
       num_categories: Explicit category count overriding schema/stats inference.
-      drop_if_binary: If True, a feature with `num_categories == 2` emits a
-        single indicator column (`value == 1`) and values outside `[0, 2)`
-        raise. If False (default), it emits a 2-element vector and unseen values
-        encode as zeros.
+      drop_if_binary: If True, a feature with two categories is encoded as a
+        single column, where an unseen value looks like category 0. Raises if
+        input_stats has values outside [0, 2).
       max_one_hot_categories: Maximum allowed category count before raising a
         `ValueError` to guard against accidentally creating very wide dense
         arrays (e.g., from hashed integer IDs). Pass `None` to disable.
@@ -1194,21 +1189,9 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
         )
     }
 
-  def _binary_range_message(self) -> str:
-    return (
-        f"Feature '{self.input_feature}' is encoded as a single binary column"
-        " (drop_if_binary=True), so values must be in [0, 2)."
-    )
-
   def normalize_numpy(self, value: np.ndarray) -> dict[str, np.ndarray]:
-    idx = np.asarray(value, dtype=np.int64)
+    idx = value.astype(np.int64)
     if self.drop_if_binary and self.num_categories == 2:
-      out_of_range = (idx < 0) | (idx >= 2)
-      if out_of_range.any():
-        raise ValueError(
-            f"{self._binary_range_message()} Got"
-            f" {np.unique(idx[out_of_range]).tolist()}."
-        )
       encoded = (idx[..., None] == 1).astype(np.float32)
     else:
       categories = np.arange(self.num_categories, dtype=np.int64)
@@ -1218,14 +1201,7 @@ class OneHotNormalizer(AbstractFeatureNormalizer):
   def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
     idx = tf.cast(value, tf.int64)
     if self.drop_if_binary and self.num_categories == 2:
-      in_range = tf.reduce_all((idx >= 0) & (idx < 2))
-      check = tf.debugging.Assert(
-          in_range, [self._binary_range_message(), idx]
-      )
-      with tf.control_dependencies([check]):
-        encoded = tf.cast(
-            tf.equal(tf.expand_dims(idx, axis=-1), 1), tf.float32
-        )
+      encoded = tf.cast(tf.equal(tf.expand_dims(idx, axis=-1), 1), tf.float32)
     else:
       encoded = tf.one_hot(idx, depth=self.num_categories, dtype=tf.float32)
     return {self.output_feature_name: encoded}
@@ -1712,9 +1688,9 @@ class AutoNormalizeConfig:
       non-empty finite statistics (empty BYTES categorical features emit a
       1-column all-zero vector).
     categorical_one_hot_drop_if_binary: If True and `categorical_one_hot` is
-      True, categorical features with exactly two categories emit a single
-      indicator column and raise on an unseen value. If False (default), they
-      emit a 2-element vector and unseen values encode as zeros.
+      True, categorical features with exactly two categories are encoded as a
+      single column, where an unseen value looks like category 0. If False
+      (default), they get two columns and unseen values are all zeros.
     max_one_hot_categories: Maximum category count allowed by `OneHotNormalizer`
       when `categorical_one_hot` is True (defaults to
       `DEFAULT_MAX_ONE_HOT_CATEGORIES`). Pass `None` to disable.

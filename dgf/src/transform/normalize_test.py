@@ -2800,7 +2800,7 @@ class OneHotNormalizerTest(parameterized.TestCase):
     self.assertEqual(np_out.dtype, np.float32)
     self.assertEqual(tf_out.dtype, np.float32)
 
-  def test_binary_drop_enforces_binary_numpy_tf_and_graph_mode(self):
+  def test_binary_drop_encodes_unseen_values_as_zero(self):
     input_schema = schema_util.int64_categorical(
         shape=(), num_categorical_values=2
     )
@@ -2812,16 +2812,19 @@ class OneHotNormalizerTest(parameterized.TestCase):
     def _tf_fn(tensor):
       return normalizer.normalize_tensorflow(tensor)["flag_ONE_HOT"]
 
-    for bad_values in (
-        np.array([0, 1, 2], dtype=np.int64),
-        np.array([0, -1], dtype=np.int64),
+    values = np.array([0, 1, 2, -1], dtype=np.int64)
+    expected = np.array([[0.0], [1.0], [0.0], [0.0]], dtype=np.float32)
+    for out in (
+        normalizer.normalize_numpy(values)["flag_ONE_HOT"],
+        normalizer.normalize_tensorflow(tf.constant(values))[
+            "flag_ONE_HOT"
+        ].numpy(),
+        _tf_fn(tf.constant(values)).numpy(),
     ):
-      with self.assertRaisesRegex(ValueError, r"must be in \[0, 2\)"):
-        normalizer.normalize_numpy(bad_values)
-      with self.assertRaises(tf.errors.InvalidArgumentError):
-        normalizer.normalize_tensorflow(tf.constant(bad_values))
-      with self.assertRaises(tf.errors.InvalidArgumentError):
-        _tf_fn(tf.constant(bad_values))
+      np.testing.assert_array_equal(out, expected)
+
+    graph = _tf_fn.get_concrete_function(tf.TensorSpec([None], tf.int64)).graph
+    self.assertNotIn("Assert", {op.type for op in graph.get_operations()})
 
   def test_invalid_output_shape_rejected(self):
     with self.assertRaisesRegex(ValueError, "trailing output_shape"):
@@ -3664,7 +3667,7 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
       np.testing.assert_array_equal(out_tf[key].numpy(), expected)
       np.testing.assert_array_equal(np.asarray(out_jax[key]), expected)
 
-    # Committed binary features fail fast if a third class / OOV appears.
+    # In a single binary column, an unseen value looks like category 0.
     oov_graph = in_memory_graph_lib.InMemoryGraph(
         node_sets={
             "nodes": in_memory_graph_lib.InMemoryNodeSet(
@@ -3679,10 +3682,17 @@ class AutoNormalizeOneHotTest(absltest.TestCase):
         },
         edge_sets={},
     )
-    with self.assertRaisesRegex(ValueError, r"must be in \[0, 2\)"):
-      normalizer.normalize_numpy(oov_graph)
-    with self.assertRaises(tf.errors.InvalidArgumentError):
-      normalizer.normalize_tensorflow(tf_io.graph_to_tf_graph(oov_graph))
+    oov_np = normalizer.normalize_numpy(oov_graph).node_sets["nodes"].features
+    oov_tf = (
+        normalizer.normalize_tensorflow(tf_io.graph_to_tf_graph(oov_graph))
+        .node_sets["nodes"]
+        .features
+    )
+    for out in (
+        oov_np["shape_INDEX_ONE_HOT"],
+        oov_tf["shape_INDEX_ONE_HOT"].numpy(),
+    ):
+      np.testing.assert_array_equal(out, np.array([[0.0]], dtype=np.float32))
 
     # Default drop_if_binary=False encodes 2-class features as vectors so
     # OOV/third-class inputs encode cleanly as all zeros.
