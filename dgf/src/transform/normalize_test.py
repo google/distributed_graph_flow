@@ -3507,6 +3507,81 @@ class ImputeNanNormalizerTest(parameterized.TestCase):
       # The same feature declared as numerical is accepted.
       fit(numerical)
 
+  def test_mismatched_item_shape_raises_instead_of_broadcasting(self):
+    norm = normalize_lib.ImputeNanNormalizer(
+        input_feature="x",
+        output_feature_name="x_IMPUTED",
+        output_shape=(4,),
+        fill_values=np.zeros((4,), dtype=np.float32),
+    )
+    (name,) = norm.output_schema()
+    mismatched = np.ones((2, 1), dtype=np.float32)
+    matching = np.array([[1.0, np.nan, 3.0, 4.0]] * 2, dtype=np.float32)
+
+    @tf.function(input_signature=[tf.TensorSpec([None, None], tf.float32)])
+    def unknown_shape_fn(v):
+      return norm.normalize_tensorflow(v)[name]
+
+    for normalize in (
+        norm.normalize_numpy,
+        lambda v: norm.normalize_tensorflow(tf.constant(v)),
+    ):
+      with self.assertRaisesRegex(ValueError, r"per-entity shape \(4,\)"):
+        normalize(mismatched)
+    np_out = norm.normalize_numpy(matching)[name]
+    self.assertEqual(np_out.shape, (2, 4))
+    for out in (
+        norm.normalize_tensorflow(tf.constant(matching))[name].numpy(),
+        unknown_shape_fn(tf.constant(matching)).numpy(),
+    ):
+      np.testing.assert_array_equal(out, np_out)
+
+  @parameterized.named_parameters(
+      ("unknown_item_dimension", (1,), [None, None]),
+      ("unknown_rank_vector", (1,), None),
+      ("unknown_rank_scalar", (), None),
+  )
+  def test_mismatched_item_shape_unknown_at_trace_time_raises(
+      self, output_shape, signature
+  ):
+    norm = normalize_lib.ImputeNanNormalizer(
+        input_feature="x",
+        output_feature_name="x_IMPUTED",
+        output_shape=output_shape,
+        fill_values=np.zeros(output_shape, dtype=np.float32),
+    )
+
+    @tf.function(input_signature=[tf.TensorSpec(signature, tf.float32)])
+    def fn(v):
+      return norm.normalize_tensorflow(v)["x_IMPUTED"]
+
+    # The fill could be broadcast to this shape.
+    with self.assertRaises(tf.errors.InvalidArgumentError):
+      fn(tf.ones((2, 4)))
+    matching = np.full((2, *output_shape), np.nan, dtype=np.float32)
+    np.testing.assert_array_equal(
+        fn(tf.constant(matching)).numpy(), np.zeros_like(matching)
+    )
+
+  @parameterized.parameters(
+      dict(output_shape=(), fill_values=0.0),
+      dict(output_shape=(4,), fill_values=[0.0, 0.0, 0.0, 0.0]),
+  )
+  def test_rank_zero_input_raises(self, output_shape, fill_values):
+    norm = normalize_lib.ImputeNanNormalizer(
+        input_feature="x",
+        output_feature_name="x_IMPUTED",
+        output_shape=output_shape,
+        fill_values=np.asarray(fill_values, dtype=np.float32),
+    )
+    scalar = np.array(1.0, dtype=np.float32)
+    for normalize in (
+        norm.normalize_numpy,
+        lambda v: norm.normalize_tensorflow(tf.constant(v)),
+    ):
+      with self.assertRaisesRegex(ValueError, "leading entity dimension"):
+        normalize(scalar)
+
 
 class AutoNormalizeOneHotTest(absltest.TestCase):
 
