@@ -1324,6 +1324,103 @@ class LinkPredictionPredictibleModelTest(absltest.TestCase):
         tf_predict_fn.__call__.structured_outputs.shape.as_list(), [None]
     )
 
+    both_sig, both_pred = self.model._extract_serving_schemata(
+        model_encoder="both"
+    )
+    self.assertEqual(both_pred, {"type": "number"})
+    self.assertDictEqual(both_sig, expected_dict)
+
+    src_sig, src_pred = self.model._extract_serving_schemata(
+        model_encoder="source"
+    )
+    self.assertEqual(src_pred, {"type": "array", "items": {"type": "number"}})
+    self.assertDictEqual(
+        src_sig,
+        {
+            "x-google-gnn-input-graphs": [{
+                "input_node": "A",
+                "sampling_plan": [],
+            }],
+            "title": f"LinkPrediction_A_{self.model.metadata.uuid}",
+            "type": "object",
+            "required": [
+                "seed_node_idxs",
+                "nodes_A_reserved_size",
+                "nodes_A_f",
+            ],
+            "properties": {
+                "seed_node_idxs": {
+                    "type": "array",
+                    "items": {"type": "integer", "format": "int32"},
+                    "input_node": "A",
+                    "field_kind": "seed_node_idxs",
+                },
+                "nodes_A_reserved_size": {
+                    "type": "integer",
+                    "format": "int32",
+                    "input_node": "A",
+                    "node_label": "A",
+                    "field_kind": "size",
+                },
+                "nodes_A_f": {
+                    "type": "array",
+                    "items": {"type": "number", "format": "float"},
+                    "input_node": "A",
+                    "node_label": "A",
+                    "property": "f",
+                    "field_kind": "feature",
+                },
+            },
+        },
+    )
+
+    dst_sig, dst_pred = self.model._extract_serving_schemata(
+        model_encoder="target"
+    )
+    self.assertEqual(dst_pred, {"type": "array", "items": {"type": "number"}})
+    self.assertDictEqual(
+        dst_sig,
+        {
+            "x-google-gnn-input-graphs": [{
+                "input_node": "B",
+                "sampling_plan": [],
+            }],
+            "title": f"LinkPrediction_B_{self.model.metadata.uuid}",
+            "type": "object",
+            "required": [
+                "seed_node_idxs",
+                "nodes_B_reserved_size",
+                "nodes_B_f",
+            ],
+            "properties": {
+                "seed_node_idxs": {
+                    "type": "array",
+                    "items": {"type": "integer", "format": "int32"},
+                    "input_node": "B",
+                    "field_kind": "seed_node_idxs",
+                },
+                "nodes_B_reserved_size": {
+                    "type": "integer",
+                    "format": "int32",
+                    "input_node": "B",
+                    "node_label": "B",
+                    "field_kind": "size",
+                },
+                "nodes_B_f": {
+                    "type": "array",
+                    "items": {"type": "number", "format": "float"},
+                    "input_node": "B",
+                    "node_label": "B",
+                    "property": "f",
+                    "field_kind": "feature",
+                },
+            },
+        },
+    )
+
+    with self.assertRaisesRegex(ValueError, "Invalid model_encoder"):
+      self.model._extract_serving_schemata(model_encoder="invalid")
+
   def test_predict(self):
     predictions = self.model.predict(
         self.graph, source_node_idxs=[0, 1], target_node_idxs=[0, 1, 1, 2]

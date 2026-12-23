@@ -418,6 +418,11 @@ class NodePredictionRealLookingGraphAttentionNetwork(parameterized.TestCase):
           "age"
       ].shape = original_shape
 
+    with self.assertRaisesRegex(
+        ValueError, "model_encoder is not supported for NodePredictionModel"
+    ):
+      self.model._extract_serving_schemata(model_encoder="source")
+
   def test_predict(self):
     predictions = self.model.predict(graph=self.graph, seed_node_idxs=[0, 1, 2])
     self.assertEqual(predictions.shape, (3, self.model.num_label_classes()))

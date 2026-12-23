@@ -327,8 +327,16 @@ class NodeEmbeddingModel(common.Model):
   def _internal_load(self, path: str) -> None:
     self._data.model_params = common.load_params(path)
 
-  def _extract_serving_schemata(self) -> tuple[dict[str, Any], dict[str, Any]]:
+  def _extract_serving_schemata(
+      self,
+      *,
+      model_encoder: str | None = None,
+  ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Returns the Vertex AI `(instance, prediction)` serving schemas."""
+    if model_encoder is not None:
+      raise ValueError(
+          f"model_encoder is not supported for {type(self).__name__}."
+      )
     if not self.metadata.uuid:
       raise ValueError("Model UUID is not set.")
     instance_schema = common.schema_to_serving_signature_dict(
