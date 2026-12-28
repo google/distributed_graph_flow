@@ -18,6 +18,7 @@ from dgf.src.learning.jax.layers import graph_attention
 from dgf.src.learning.jax.layers import graph_masking
 from dgf.src.learning.jax.layers import graphdae
 from dgf.src.learning.jax.layers import graphmae
+from dgf.src.learning.jax.layers import hetero_att
 from dgf.src.learning.jax.layers import hetero_gnn
 from dgf.src.learning.jax.layers import hetero_graph_attention_network
 from dgf.src.learning.jax.layers import preprocess
