@@ -16,6 +16,7 @@
 
 import json
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -563,6 +564,46 @@ class TenLines(parameterized.TestCase):
     }
     common.save_params(params, path)
     test_util.assert_are_equal(self, common.load_params(path), params)
+
+  @parameterized.parameters(
+      *("", ".", "./", "..", "/", "//", "foo/..", "a/../.."),
+      *("gs://", "gs://bucket", "gs://bucket/a/.."),
+      *("/gs", "/gs/", "/gs/bucket", "/gs/bucket/a/.."),
+      *("/s3/bucket", "/az/container", "/hf/org"),
+  )
+  def test_save_model_rejects_unsafe_path(self, path):
+    # The mocks make sure that a regression cannot delete real files.
+    with (
+        mock.patch.object(common.fs, "exists", return_value=True) as exists,
+        mock.patch.object(
+            common.fs, "rmtree", side_effect=AssertionError("rmtree called")
+        ) as rmtree,
+        self.assertRaisesRegex(ValueError, "Cannot save a model to"),
+    ):
+      common.save_model(mock.create_autospec(common.Model, instance=True), path)
+    exists.assert_not_called()
+    rmtree.assert_not_called()
+
+  def test_save_model_allows_valid_uri_and_abs_path_without_cwd(self):
+    common._check_save_path("gs://bucket/model")
+    common._check_save_path("/gs/bucket/model")
+    common._check_save_path("/s3/bucket/model")
+    with mock.patch.object(
+        common.pathlib.Path,
+        "cwd",
+        side_effect=FileNotFoundError,
+        autospec=True,
+    ):
+      common._check_save_path("/tmp/model")
+
+  def test_save_model_replaces_existing_model(self):
+    path = self.create_tempdir()
+    old_file = path.create_file("old_file")
+    model = mock.create_autospec(common.Model, instance=True)
+    model.metadata = model.data.return_value = common.Metadata(name="new")
+    common.save_model(model, path.full_path)
+    self.assertFalse(os.path.exists(old_file.full_path))
+    self.assertTrue(os.path.exists(os.path.join(path, common.FILENAME_DONE)))
 
   def test_load_params_saved_on_another_accelerator(self):
     # A model trained on a GPU should be loadable on a CPU-only machine.

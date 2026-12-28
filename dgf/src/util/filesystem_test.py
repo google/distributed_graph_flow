@@ -34,6 +34,14 @@ class FilesystemGcsTest(absltest.TestCase):
     self.assertFalse(fs.is_gcs_path("/tmp/path"))
     self.assertFalse(fs.is_gcs_path("local/path"))
 
+  def test_canonicalize_path(self):
+    self.assertEqual(fs.canonicalize_path("/gs/bucket"), "gs://bucket")
+    self.assertEqual(fs.canonicalize_path("gs://bucket/m"), "gs://bucket/m")
+    self.assertEqual(
+        fs.canonicalize_path("unknown://bucket"), "unknown://bucket"
+    )
+    self.assertEqual(fs.canonicalize_path("/tmp/path"), "/tmp/path")
+
   def test_is_url(self):
     self.assertTrue(fs.is_url("https://example.com/data.zip"))
     self.assertTrue(fs.is_url("http://example.com/data.zip"))

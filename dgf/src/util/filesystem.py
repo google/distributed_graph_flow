@@ -49,6 +49,15 @@ def _unnormalize_io_path(path: str) -> str:
   return path
 
 
+def canonicalize_path(path: str) -> str:
+  """Returns the string form `epath` assigns to `path`."""
+  try:
+    canonical = str(epath.Path(path))
+  except KeyError:
+    canonical = path
+  return canonical
+
+
 def glob(pattern: str) -> list[str]:
   """Returns a list of files and directories matching a pattern.
 

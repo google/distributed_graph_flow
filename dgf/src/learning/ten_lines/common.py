@@ -21,6 +21,8 @@ import copy
 import dataclasses
 import enum
 import os
+import pathlib
+import posixpath
 from typing import Any, Literal, Optional, TypeAlias
 import uuid
 import dataclasses_json
@@ -793,6 +795,29 @@ class HParam:
   pbld: bool = False
 
 
+def _check_save_path(path: str) -> None:
+  """Raises if replacing path would delete a root or the working directory."""
+  canonical = fs.canonicalize_path(path)
+  if "://" in canonical:  # The bucket is the root, e.g. gs://bucket.
+    key = posixpath.normpath("/" + canonical.split("://", 1)[1]).strip("/")
+    is_unsafe = "/" not in key
+  else:
+    resolved = pathlib.Path(canonical).resolve()
+    is_unsafe = resolved == resolved.parent
+    if not is_unsafe:
+      try:
+        cwd = pathlib.Path.cwd()
+      except FileNotFoundError:
+        pass
+      else:
+        is_unsafe = resolved in (cwd, *cwd.parents)
+  if is_unsafe:
+    raise ValueError(
+        f"Cannot save a model to {path!r}: Saving replaces the directory, which"
+        " must not be a root, the working directory, or one of its parents."
+    )
+
+
 def save_model(model: Model, path: str) -> None:
   """Save the model to disk.
 
@@ -804,6 +829,7 @@ def save_model(model: Model, path: str) -> None:
     path: The directory path where the model should be saved.
   """
 
+  _check_save_path(path)
   if fs.exists(path):
     fs.rmtree(path)
   fs.makedirs(path)
