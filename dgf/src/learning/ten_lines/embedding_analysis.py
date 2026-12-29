@@ -296,7 +296,7 @@ def _category_name(category: np.generic) -> str:
   elif isinstance(category, str):
     return category or "(empty)"
   elif isinstance(category, (float, np.floating)):
-    return str(int(category)) if category.is_integer() else str(category)
+    return str(int(category)) if category.is_integer() else str(category)  # pyrefly: ignore[missing-attribute]
   elif isinstance(category, (int, np.integer, np.bool_)):
     return str(category)
   else:

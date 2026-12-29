@@ -149,7 +149,7 @@ def compute_ranking_metrics(
   # Per-positive-edge AUC, reduced over the positive edges.
   auc = reduce_fn(xp.mean(auc_matrix, axis=-1))
 
-  invalid = xp.any(xp.isnan(pos_scores)) | xp.any(xp.isnan(neg_scores))
+  invalid = xp.any(xp.isnan(pos_scores)) | xp.any(xp.isnan(neg_scores))  # pyrefly: ignore[no-matching-overload]
 
   return {
       "mrr": xp.where(invalid, xp.nan, mrr),

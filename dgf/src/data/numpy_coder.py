@@ -63,7 +63,7 @@ class NDArrayCoder(CoderBase):
       if len(value) > 0:
         sub_dtype = value[0].dtype.str
       else:
-        sub_dtype = np.int32.str
+        sub_dtype = np.int32.str  # pyrefly: ignore[missing-attribute]
       flat_values = self._sub_array_coder.encode(
           (sub_dtype, ((x.shape, x.tobytes()) for x in value.flat))
       )
