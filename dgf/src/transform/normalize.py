@@ -1328,6 +1328,39 @@ def _validate_fixed_numeric_schema(
   return tuple(int(dim) for dim in input_schema.shape if dim is not None)
 
 
+def _check_item_shape(
+    shape: tuple[int | None, ...],
+    expected: tuple[int, ...],
+    normalizer: AbstractFeatureNormalizer,
+) -> None:
+  """Raises if the per-entity shape of a value does not match `expected`.
+
+  Giving (n, 1)-shaped feature to a normalizer trained on a (n, 4)-shaped
+  feature raises instead of producing an output (unknown/none matches anything).
+
+  Args:
+    shape: Shape of the value, including the leading entity dimension.
+    expected: Expected per-entity shape.
+    normalizer: The calling normalizer, used in the error message.
+  """
+  if not shape:
+    raise ValueError(
+        f"{type(normalizer).__name__} for feature"
+        f" '{normalizer.input_feature}' expects values with a leading entity"
+        " dimension, got a scalar of shape ()."
+    )
+  item_shape = shape[1:]
+  if len(item_shape) != len(expected) or any(
+      a is not None and a != b for a, b in zip(item_shape, expected)
+  ):
+    raise ValueError(
+        f"{type(normalizer).__name__} for feature"
+        f" '{normalizer.input_feature}' expects values of per-entity shape"
+        f" {expected}, got {item_shape}. Check that the feature matches"
+        " the schema the normalizer was created with."
+    )
+
+
 @normalizer_registry.register
 @dataclasses_json.dataclass_json
 @dataclasses.dataclass(kw_only=True)
@@ -1361,8 +1394,8 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
       inputs are NaN or ±inf.
     output_semantic: Semantic of the output feature, taken from the input.
     is_timeseries: Whether the feature is a timeseries.
-    group: Feature group of the output. Required for a timeseries; `create`
-      sets it to the input's group, or else the input feature name.
+    group: Feature group of the output. Required for a timeseries; `create` sets
+      it to the input's group, or else the input feature name.
   """
 
   output_feature_name: str
@@ -1512,6 +1545,7 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
     # float32 range becomes ±inf and is filled, so the output stays finite.
     with np.errstate(over="ignore"):
       val = value.astype(np.float32)
+    _check_item_shape(val.shape, self.output_shape, self)
     return {
         self.output_feature_name: np.where(
             np.isfinite(val), val, self.fill_values
@@ -1520,6 +1554,12 @@ class ImputeNanNormalizer(AbstractFeatureNormalizer):
 
   def normalize_tensorflow(self, value: tf.Tensor) -> dict[str, tf.Tensor]:
     val = tf.cast(value, tf.float32)
+    # Dimensions known at trace time are checked here with a clear message.
+    if val.shape.rank is not None:
+      _check_item_shape(tuple(val.shape.as_list()), self.output_shape, self)
+    # Dimensions unknown at trace time are checked when the graph runs.
+    if not val.shape[1:].is_fully_defined():
+      val = tf.ensure_shape(val, (None, *self.output_shape))
     fill = tf.broadcast_to(
         tf.constant(self.fill_values, dtype=tf.float32), tf.shape(val)
     )
