@@ -20,6 +20,7 @@ py_library(
         ":graph_masking",
         ":graphdae",
         ":graphmae",
+        ":hetero_att",
         ":hetero_gnn",
         ":hetero_graph_attention_network",
         ":preprocess",
@@ -195,6 +196,22 @@ py_library(
         "//dgf/src/util:log",
         # flax:core dep,
         # jax dep,
+    ],
+)
+
+py_library(
+    name = "hetero_att",
+    srcs = ["hetero_att.py"],
+    deps = [
+        ":registry",
+        ":standard",
+        # dataclasses_json dep,
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:schema",
+        "//dgf/src/learning/jax:common",
+        # flax:core dep,
+        # jax dep,
+        # jaxtyping dep,
     ],
 )
 
@@ -409,6 +426,30 @@ py_test(
         # jax dep,
         # numpy dep,
         # optax dep,
+    ],
+)
+
+py_test(
+    name = "hetero_att_test",
+    srcs = ["hetero_att_test.py"],
+    deps = [
+        ":hetero_att",
+        ":hetero_gnn",
+        ":registry",
+        ":standard",
+        # absl/testing:absltest dep,
+        # absl/testing:parameterized dep,
+        # dataclasses_json dep,
+        "//dgf/src/data:in_memory_graph",
+        "//dgf/src/data:jax_in_memory_graph",
+        "//dgf/src/data:padding",
+        "//dgf/src/data:schema",
+        "//dgf/src/io:jax",
+        "//dgf/src/transform:merge",
+        "//dgf/src/util:test_util",
+        # flax:core dep,
+        # jax dep,
+        # numpy dep,
     ],
 )
 

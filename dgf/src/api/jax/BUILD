@@ -25,6 +25,7 @@ py_library(
         "//dgf/src/learning/jax/layers:graph_masking",
         "//dgf/src/learning/jax/layers:graphdae",
         "//dgf/src/learning/jax/layers:graphmae",
+        "//dgf/src/learning/jax/layers:hetero_att",
         "//dgf/src/learning/jax/layers:hetero_gnn",
         "//dgf/src/learning/jax/layers:hetero_graph_attention_network",
         "//dgf/src/learning/jax/layers:preprocess",

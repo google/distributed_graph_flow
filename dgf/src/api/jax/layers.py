@@ -37,6 +37,9 @@ from dgf.src.learning.jax.layers.hetero_gnn import MessageAggregation
 from dgf.src.learning.jax.layers.hetero_gnn import RelationAggregation
 from dgf.src.learning.jax.layers.hetero_gnn import Combine
 
+from dgf.src.learning.jax.layers.hetero_att import HeterogeneousGraphTransformer
+from dgf.src.learning.jax.layers.hetero_att import HeterogeneousGraphTransformerConfig
+
 from dgf.src.learning.jax.layers.graph_attention import GraphAttentionConfig
 from dgf.src.learning.jax.layers.graph_attention import DotProductAttentionConfig
 from dgf.src.learning.jax.layers.graph_attention import GatAttentionConfig
